@@ -20,6 +20,199 @@ inline int64_t sextBW(uint64_t v, unsigned bw) {
                        : static_cast<int64_t>(v);
 }
 
+// Bounded O(1) sound bit-level known-bits analysis (knownZero & knownOne == 0).
+static void computeKnownBits(Z3_context c, Z3_ast ast, unsigned bw,
+                             uint64_t &knownZero, uint64_t &knownOne,
+                             unsigned depth = 0) {
+  knownZero = 0;
+  knownOne = 0;
+  if (bw == 0 || bw > 64 || depth > 6)
+    return;
+  uint64_t fullMask = maskBW(~0ULL, bw);
+  Z3_ast_kind ak = Z3_get_ast_kind(c, ast);
+  if (ak == Z3_NUMERAL_AST) {
+    uint64_t v = 0;
+    if (Z3_get_numeral_uint64(c, ast, &v)) {
+      v = maskBW(v, bw);
+      knownOne = v;
+      knownZero = maskBW(~v, bw);
+    }
+    return;
+  }
+  if (ak != Z3_APP_AST)
+    return;
+  Z3_app app = Z3_to_app(c, ast);
+  Z3_func_decl decl = Z3_get_app_decl(c, app);
+  Z3_decl_kind dk = Z3_get_decl_kind(c, decl);
+  unsigned nargs = Z3_get_app_num_args(c, app);
+
+  switch (dk) {
+  case Z3_OP_CONCAT: {
+    if (nargs != 2)
+      return;
+    Z3_ast hi = Z3_get_app_arg(c, app, 0);
+    Z3_ast lo = Z3_get_app_arg(c, app, 1);
+    unsigned wHi = Z3_get_bv_sort_size(c, Z3_get_sort(c, hi));
+    unsigned wLo = Z3_get_bv_sort_size(c, Z3_get_sort(c, lo));
+    if (wHi + wLo != bw || wLo >= 64)
+      return;
+    uint64_t zH = 0, oH = 0, zL = 0, oL = 0;
+    computeKnownBits(c, hi, wHi, zH, oH, depth + 1);
+    computeKnownBits(c, lo, wLo, zL, oL, depth + 1);
+    knownZero = maskBW((zH << wLo) | zL, bw);
+    knownOne = maskBW((oH << wLo) | oL, bw);
+    return;
+  }
+  case Z3_OP_ZERO_EXT: {
+    if (nargs != 1)
+      return;
+    Z3_ast in = Z3_get_app_arg(c, app, 0);
+    unsigned wIn = Z3_get_bv_sort_size(c, Z3_get_sort(c, in));
+    if (wIn >= bw)
+      return;
+    uint64_t zI = 0, oI = 0;
+    computeKnownBits(c, in, wIn, zI, oI, depth + 1);
+    uint64_t hiMask = fullMask & ~maskBW(~0ULL, wIn);
+    knownZero = zI | hiMask;
+    knownOne = oI;
+    return;
+  }
+  case Z3_OP_SIGN_EXT: {
+    if (nargs != 1)
+      return;
+    Z3_ast in = Z3_get_app_arg(c, app, 0);
+    unsigned wIn = Z3_get_bv_sort_size(c, Z3_get_sort(c, in));
+    if (wIn == 0 || wIn >= bw)
+      return;
+    uint64_t zI = 0, oI = 0;
+    computeKnownBits(c, in, wIn, zI, oI, depth + 1);
+    uint64_t signBit = 1ULL << (wIn - 1);
+    uint64_t hiMask = fullMask & ~maskBW(~0ULL, wIn);
+    knownZero = zI | ((zI & signBit) ? hiMask : 0ULL);
+    knownOne = oI | ((oI & signBit) ? hiMask : 0ULL);
+    return;
+  }
+  case Z3_OP_EXTRACT: {
+    if (nargs != 1)
+      return;
+    Z3_ast in = Z3_get_app_arg(c, app, 0);
+    unsigned wIn = Z3_get_bv_sort_size(c, Z3_get_sort(c, in));
+    if (wIn > 64)
+      return;
+    unsigned lo = static_cast<unsigned>(Z3_get_decl_int_parameter(c, decl, 1));
+    uint64_t zI = 0, oI = 0;
+    computeKnownBits(c, in, wIn, zI, oI, depth + 1);
+    knownZero = maskBW(zI >> lo, bw);
+    knownOne = maskBW(oI >> lo, bw);
+    return;
+  }
+  case Z3_OP_BAND: {
+    if (nargs != 2)
+      return;
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(c, Z3_get_app_arg(c, app, 0), bw, zA, oA, depth + 1);
+    computeKnownBits(c, Z3_get_app_arg(c, app, 1), bw, zB, oB, depth + 1);
+    knownZero = (zA | zB) & fullMask;
+    knownOne = (oA & oB) & fullMask;
+    return;
+  }
+  case Z3_OP_BOR: {
+    if (nargs != 2)
+      return;
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(c, Z3_get_app_arg(c, app, 0), bw, zA, oA, depth + 1);
+    computeKnownBits(c, Z3_get_app_arg(c, app, 1), bw, zB, oB, depth + 1);
+    knownZero = (zA & zB) & fullMask;
+    knownOne = (oA | oB) & fullMask;
+    return;
+  }
+  case Z3_OP_BXOR: {
+    if (nargs != 2)
+      return;
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(c, Z3_get_app_arg(c, app, 0), bw, zA, oA, depth + 1);
+    computeKnownBits(c, Z3_get_app_arg(c, app, 1), bw, zB, oB, depth + 1);
+    knownZero = ((zA & zB) | (oA & oB)) & fullMask;
+    knownOne = ((zA & oB) | (oA & zB)) & fullMask;
+    return;
+  }
+  case Z3_OP_BNOT: {
+    if (nargs != 1)
+      return;
+    uint64_t zA = 0, oA = 0;
+    computeKnownBits(c, Z3_get_app_arg(c, app, 0), bw, zA, oA, depth + 1);
+    knownZero = oA & fullMask;
+    knownOne = zA & fullMask;
+    return;
+  }
+  case Z3_OP_BADD: {
+    if (nargs != 2)
+      return;
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(c, Z3_get_app_arg(c, app, 0), bw, zA, oA, depth + 1);
+    computeKnownBits(c, Z3_get_app_arg(c, app, 1), bw, zB, oB, depth + 1);
+    // Low bits below trailing known-zeros of one addend have zero incoming carry.
+    unsigned tzA = (zA == fullMask) ? bw : static_cast<unsigned>(std::countr_zero(~zA));
+    unsigned tzB = (zB == fullMask) ? bw : static_cast<unsigned>(std::countr_zero(~zB));
+    if (tzA > 0) {
+      uint64_t m = maskBW(~0ULL, std::min(tzA, bw));
+      knownZero |= (zB & m);
+      knownOne |= (oB & m);
+    }
+    if (tzB > 0) {
+      uint64_t m = maskBW(~0ULL, std::min(tzB, bw));
+      knownZero |= (zA & m);
+      knownOne |= (oA & m);
+    }
+    // High zero bits above MSB(maxA + maxB) when no unsigned overflow occurs.
+    uint64_t maxA = maskBW(~zA, bw);
+    uint64_t maxB = maskBW(~zB, bw);
+    __uint128_t maxSum = static_cast<__uint128_t>(maxA) + static_cast<__uint128_t>(maxB);
+    if (bw < 64 && maxSum < (static_cast<__uint128_t>(1) << bw)) {
+      unsigned used = (maxSum == 0) ? 0u : static_cast<unsigned>(std::bit_width(static_cast<uint64_t>(maxSum)));
+      if (used < bw)
+        knownZero |= (fullMask & ~maskBW(~0ULL, used));
+    } else if (bw == 64 && maxSum <= ~uint64_t(0)) {
+      unsigned used = (maxSum == 0) ? 0u : static_cast<unsigned>(std::bit_width(static_cast<uint64_t>(maxSum)));
+      if (used < 64)
+        knownZero |= (~maskBW(~0ULL, used));
+    }
+    knownZero &= fullMask;
+    knownOne &= fullMask;
+    return;
+  }
+  case Z3_OP_BMUL: {
+    if (nargs != 2)
+      return;
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(c, Z3_get_app_arg(c, app, 0), bw, zA, oA, depth + 1);
+    computeKnownBits(c, Z3_get_app_arg(c, app, 1), bw, zB, oB, depth + 1);
+    // Exact known bits when multiplying by a power-of-two constant, or general trailing zeros.
+    uint64_t cv = 0;
+    if (Z3_get_ast_kind(c, Z3_get_app_arg(c, app, 1)) == Z3_NUMERAL_AST &&
+        Z3_get_numeral_uint64(c, Z3_get_app_arg(c, app, 1), &cv) &&
+        cv > 0 && (cv & (cv - 1)) == 0) {
+      unsigned tz = static_cast<unsigned>(std::countr_zero(cv));
+      if (tz < bw) {
+        knownZero = maskBW((zA << tz) | maskBW(~0ULL, tz), bw);
+        knownOne = maskBW(oA << tz, bw);
+      } else {
+        knownZero = fullMask;
+      }
+      return;
+    }
+    unsigned tzA = (zA == fullMask) ? bw : static_cast<unsigned>(std::countr_zero(~zA));
+    unsigned tzB = (zB == fullMask) ? bw : static_cast<unsigned>(std::countr_zero(~zB));
+    unsigned tz = std::min(bw, tzA + tzB);
+    if (tz > 0)
+      knownZero = maskBW(~0ULL, tz);
+    return;
+  }
+  default:
+    return;
+  }
+}
+
 } // namespace
 
 Z3Expr Z3Expr::mkBV(uint64_t v, unsigned bits) const {
@@ -94,6 +287,16 @@ Z3Expr Z3Expr::eq(const Z3Expr &o) const {
   uint64_t a = 0, b = 0;
   if (isBVNumeral(a) && o.isBVNumeral(b))
     return Z3Expr(ctx_, a == b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+  if (sort().isBV()) {
+    unsigned bw = bvSize();
+    if (bw <= 64) {
+      uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+      computeKnownBits(ctx_, ast_, bw, zA, oA);
+      computeKnownBits(ctx_, o.ast_, bw, zB, oB);
+      if ((zA & oB) != 0 || (oA & zB) != 0)
+        return Z3Expr(ctx_, Z3_mk_false(ctx_));
+    }
+  }
   return Z3Expr(ctx_, Z3_mk_eq(ctx_, ast_, o.ast_));
 }
 
@@ -146,17 +349,15 @@ Z3Expr Z3Expr::bvsub(const Z3Expr &o) const {
 Z3Expr Z3Expr::bvmul(const Z3Expr &o) const {
   uint64_t a = 0, b = 0;
   bool ca = isBVNumeral(a), cb = o.isBVNumeral(b);
+  unsigned bw = bvSize();
   if ((ca && a == 0) || (cb && b == 0))
-    return mkBV(0, bvSize());
+    return mkBV(0, bw);
   if (cb && b == 1)
     return *this;
   if (ca && a == 1)
     return o;
-  if (ca && cb) {
-    unsigned bw = bvSize();
-    if (bw <= 64)
-      return mkBV(maskBW(a * b, bw), bw);
-  }
+  if (ca && cb && bw <= 64)
+    return mkBV(maskBW(a * b, bw), bw);
   return Z3Expr(ctx_, Z3_mk_bvmul(ctx_, ast_, o.ast_));
 }
 
@@ -187,6 +388,23 @@ Z3Expr Z3Expr::bvand(const Z3Expr &o) const {
         return *this;
       if (ca && cb)
         return mkBV(a & b, bw);
+      if (cb) {
+        uint64_t zA = 0, oA = 0;
+        computeKnownBits(ctx_, ast_, bw, zA, oA);
+        if ((zA & b) == b)
+          return mkBV(0, bw);
+        uint64_t cleared = maskBW(~b, bw);
+        if ((zA & cleared) == cleared)
+          return *this;
+      } else if (ca) {
+        uint64_t zB = 0, oB = 0;
+        computeKnownBits(ctx_, o.ast_, bw, zB, oB);
+        if ((zB & a) == a)
+          return mkBV(0, bw);
+        uint64_t cleared = maskBW(~a, bw);
+        if ((zB & cleared) == cleared)
+          return o;
+      }
     }
   }
   return Z3Expr(ctx_, Z3_mk_bvand(ctx_, ast_, o.ast_));
@@ -242,14 +460,52 @@ Z3Expr Z3Expr::bvnot() const {
 }
 
 Z3Expr Z3Expr::bvshl(const Z3Expr &o) const {
+  uint64_t a = 0, b = 0;
+  unsigned bw = bvSize();
+  if (bw <= 64 && o.isBVNumeral(b)) {
+    if (b == 0)
+      return *this;
+    if (b >= bw)
+      return mkBV(0, bw);
+    if (isBVNumeral(a))
+      return mkBV(maskBW(a << b, bw), bw);
+    unsigned sh = static_cast<unsigned>(b);
+    return extract(bw - 1 - sh, 0).concat(mkBV(0, sh));
+  }
   return Z3Expr(ctx_, Z3_mk_bvshl(ctx_, ast_, o.ast_));
 }
 
 Z3Expr Z3Expr::bvlshr(const Z3Expr &o) const {
+  uint64_t a = 0, b = 0;
+  unsigned bw = bvSize();
+  if (bw <= 64 && o.isBVNumeral(b)) {
+    if (b == 0)
+      return *this;
+    if (b >= bw)
+      return mkBV(0, bw);
+    if (isBVNumeral(a))
+      return mkBV(maskBW(a, bw) >> b, bw);
+    unsigned sh = static_cast<unsigned>(b);
+    return extract(bw - 1, sh).zext(sh);
+  }
   return Z3Expr(ctx_, Z3_mk_bvlshr(ctx_, ast_, o.ast_));
 }
 
 Z3Expr Z3Expr::bvashr(const Z3Expr &o) const {
+  uint64_t a = 0, b = 0;
+  unsigned bw = bvSize();
+  if (bw <= 64 && o.isBVNumeral(b)) {
+    if (b == 0)
+      return *this;
+    if (isBVNumeral(a)) {
+      unsigned sh = static_cast<unsigned>(std::min<uint64_t>(b, bw - 1));
+      return mkBV(maskBW(static_cast<uint64_t>(sextBW(a, bw) >> sh), bw), bw);
+    }
+    if (b >= bw)
+      return extract(bw - 1, bw - 1).sext(bw - 1);
+    unsigned sh = static_cast<unsigned>(b);
+    return extract(bw - 1, sh).sext(sh);
+  }
   return Z3Expr(ctx_, Z3_mk_bvashr(ctx_, ast_, o.ast_));
 }
 
@@ -336,11 +592,27 @@ Z3Expr Z3Expr::bvsgt(const Z3Expr &o) const {
 Z3Expr Z3Expr::bvsge(const Z3Expr &o) const {
   if (ast_ == o.ast_)
     return Z3Expr(ctx_, Z3_mk_true(ctx_));
+  unsigned bw = bvSize();
   uint64_t a = 0, b = 0;
-  if (isBVNumeral(a) && o.isBVNumeral(b)) {
-    unsigned bw = bvSize();
-    if (bw <= 64)
-      return Z3Expr(ctx_, sextBW(a, bw) >= sextBW(b, bw) ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+  if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
+    return Z3Expr(ctx_, sextBW(a, bw) >= sextBW(b, bw) ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+  if (bw <= 64) {
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(ctx_, ast_, bw, zA, oA);
+    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
+    uint64_t sb = 1ULL << (bw - 1);
+    if ((zA & sb) && (oB & sb))
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    if ((oA & sb) && (zB & sb))
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+    if (((zA & sb) && (zB & sb)) || ((oA & sb) && (oB & sb))) {
+      uint64_t minA = oA, maxA = maskBW(~zA, bw);
+      uint64_t minB = oB, maxB = maskBW(~zB, bw);
+      if (minA >= maxB)
+        return Z3Expr(ctx_, Z3_mk_true(ctx_));
+      if (maxA < minB)
+        return Z3Expr(ctx_, Z3_mk_false(ctx_));
+    }
   }
   return Z3Expr(ctx_, Z3_mk_bvsge(ctx_, ast_, o.ast_));
 }
@@ -348,36 +620,84 @@ Z3Expr Z3Expr::bvsge(const Z3Expr &o) const {
 Z3Expr Z3Expr::bvult(const Z3Expr &o) const {
   if (ast_ == o.ast_)
     return Z3Expr(ctx_, Z3_mk_false(ctx_));
+  unsigned bw = bvSize();
   uint64_t a = 0, b = 0;
-  if (isBVNumeral(a) && o.isBVNumeral(b) && bvSize() <= 64)
+  if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
     return Z3Expr(ctx_, a < b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+  if (bw <= 64) {
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(ctx_, ast_, bw, zA, oA);
+    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
+    uint64_t minA = oA, maxA = maskBW(~zA, bw);
+    uint64_t minB = oB, maxB = maskBW(~zB, bw);
+    if (maxA < minB)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    if (minA >= maxB)
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+  }
   return Z3Expr(ctx_, Z3_mk_bvult(ctx_, ast_, o.ast_));
 }
 
 Z3Expr Z3Expr::bvule(const Z3Expr &o) const {
   if (ast_ == o.ast_)
     return Z3Expr(ctx_, Z3_mk_true(ctx_));
+  unsigned bw = bvSize();
   uint64_t a = 0, b = 0;
-  if (isBVNumeral(a) && o.isBVNumeral(b) && bvSize() <= 64)
+  if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
     return Z3Expr(ctx_, a <= b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+  if (bw <= 64) {
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(ctx_, ast_, bw, zA, oA);
+    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
+    uint64_t minA = oA, maxA = maskBW(~zA, bw);
+    uint64_t minB = oB, maxB = maskBW(~zB, bw);
+    if (maxA <= minB)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    if (minA > maxB)
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+  }
   return Z3Expr(ctx_, Z3_mk_bvule(ctx_, ast_, o.ast_));
 }
 
 Z3Expr Z3Expr::bvugt(const Z3Expr &o) const {
   if (ast_ == o.ast_)
     return Z3Expr(ctx_, Z3_mk_false(ctx_));
+  unsigned bw = bvSize();
   uint64_t a = 0, b = 0;
-  if (isBVNumeral(a) && o.isBVNumeral(b) && bvSize() <= 64)
+  if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
     return Z3Expr(ctx_, a > b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+  if (bw <= 64) {
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(ctx_, ast_, bw, zA, oA);
+    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
+    uint64_t minA = oA, maxA = maskBW(~zA, bw);
+    uint64_t minB = oB, maxB = maskBW(~zB, bw);
+    if (minA > maxB)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    if (maxA <= minB)
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+  }
   return Z3Expr(ctx_, Z3_mk_bvugt(ctx_, ast_, o.ast_));
 }
 
 Z3Expr Z3Expr::bvuge(const Z3Expr &o) const {
   if (ast_ == o.ast_)
     return Z3Expr(ctx_, Z3_mk_true(ctx_));
+  unsigned bw = bvSize();
   uint64_t a = 0, b = 0;
-  if (isBVNumeral(a) && o.isBVNumeral(b) && bvSize() <= 64)
+  if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
     return Z3Expr(ctx_, a >= b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+  if (bw <= 64) {
+    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+    computeKnownBits(ctx_, ast_, bw, zA, oA);
+    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
+    uint64_t minA = oA, maxA = maskBW(~zA, bw);
+    uint64_t minB = oB, maxB = maskBW(~zB, bw);
+    if (minA >= maxB)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    if (maxA < minB)
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+  }
   return Z3Expr(ctx_, Z3_mk_bvuge(ctx_, ast_, o.ast_));
 }
 
@@ -410,6 +730,14 @@ Z3Expr Z3Expr::extract(unsigned hi, unsigned lo) const {
     unsigned outW = hi - lo + 1;
     return mkBV(maskBW(a >> lo, outW), outW);
   }
+  if (bw <= 64) {
+    uint64_t z = 0, o = 0;
+    computeKnownBits(ctx_, ast_, bw, z, o);
+    unsigned outW = hi - lo + 1;
+    uint64_t outMask = maskBW(~0ULL, outW);
+    if ((((z | o) >> lo) & outMask) == outMask)
+      return mkBV((o >> lo) & outMask, outW);
+  }
   if (Z3_get_ast_kind(ctx_, ast_) == Z3_APP_AST) {
     Z3_app app = Z3_to_app(ctx_, ast_);
     Z3_func_decl decl = Z3_get_app_decl(ctx_, app);
@@ -435,6 +763,7 @@ Z3Expr Z3Expr::extract(unsigned hi, unsigned lo) const {
         return inner.extract(hi, lo);
       if (lo >= wIn)
         return mkBV(0, hi - lo + 1);
+      return inner.extract(wIn - 1, lo).zext(hi - wIn + 1);
     }
     if (dk == Z3_OP_SIGN_EXT) {
       Z3Expr inner(ctx_, Z3_get_app_arg(ctx_, app, 0));
