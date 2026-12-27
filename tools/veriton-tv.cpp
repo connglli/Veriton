@@ -1,4 +1,5 @@
 #include "veriton/Common.h"
+#include "veriton/Eval.h"
 #include "RegisterTritonDialects.h"
 #include "veriton/Verifier.h"
 
@@ -55,6 +56,11 @@ static llvm::cl::opt<bool> CheckAxisInfo(
 
 static llvm::cl::opt<bool> ListOps(
     "list-ops", llvm::cl::desc("List all supported MLIR operations and exit"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<bool> ConcretePrecheck(
+    "concrete-precheck",
+    llvm::cl::desc("Run fast zero-Z3 concrete probes before SMT solving"),
     llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
 
 static void printVerifyResult(const std::string &label, const veriton::VerifyResult &res) {
@@ -151,6 +157,18 @@ int main(int argc, char **argv) {
     }
   };
 
+  auto verifyPair = [&](Operation *sf, Operation *tf) -> veriton::VerifyResult {
+    if (ConcretePrecheck && !opts.allowPoisonInput) {
+      unsigned su = opts.srcUnroll ? opts.srcUnroll : opts.maxUnroll;
+      unsigned tu = opts.tgtUnroll ? opts.tgtUnroll : opts.maxUnroll;
+      auto ref = veriton::tryConcretePrecheck(sf, tf, su, tu, opts.checkMemory);
+      if (ref.found)
+        return {veriton::VerifyStatus::Incorrect, std::move(ref.reason),
+                std::move(ref.counterexample), 0.0};
+    }
+    return veriton::verifyFunctions(sf, tf, opts);
+  };
+
   auto verifyPairModules = [&](ModuleOp srcMod, ModuleOp tgtMod) {
     for (const auto &[nm, sf] : veriton::listDefinedFuncs(srcMod, FuncArg)) {
       Operation *tf = veriton::findFuncByName(tgtMod, nm);
@@ -158,7 +176,7 @@ int main(int argc, char **argv) {
         tally(nm, {veriton::VerifyStatus::Error, "Function missing in tgt", {}, 0.0});
         continue;
       }
-      tally(nm, veriton::verifyFunctions(sf, tf, opts));
+      tally(nm, verifyPair(sf, tf));
     }
   };
 
@@ -192,7 +210,7 @@ int main(int argc, char **argv) {
       llvm::errs() << "VERITON_ERROR: Expected @src and @tgt in " << InputFiles[0] << "\n";
       return 2;
     }
-    tally("src => tgt", veriton::verifyFunctions(sf, tf, opts));
+    tally("src => tgt", verifyPair(sf, tf));
   }
 
   llvm::outs() << "\nSummary:\n"

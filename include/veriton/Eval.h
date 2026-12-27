@@ -108,6 +108,21 @@ std::string fmtEvalElem(const CElem &e, mlir::Type ty);
 CTensor parseArgTensor(const std::string &raw, mlir::Type ty);
 std::vector<std::string> getSupportedEvalOps();
 
+// Fast concrete pre-check for translation validation: probes a few deterministic
+// inputs without Z3 to refute obvious miscompiles in <1ms. Always bails out
+// conservatively on unsupported ops/types, arg hints, unroll bounds, or src UB.
+struct ConcreteRefutation {
+  bool found = false;
+  std::string reason;
+  std::map<std::string, std::string> counterexample;
+};
+
+ConcreteRefutation tryConcretePrecheck(mlir::Operation *srcFunc,
+                                       mlir::Operation *tgtFunc,
+                                       unsigned srcUnroll,
+                                       unsigned tgtUnroll,
+                                       bool checkMemory = true);
+
 class ConcreteExec {
   friend struct EvalContext;
 

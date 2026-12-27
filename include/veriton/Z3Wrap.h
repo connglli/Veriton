@@ -383,4 +383,17 @@ private:
   Z3_solver s_;
 };
 
+// Sound-for-UNSAT uninterpreted FP abstraction: replaces heavy IEEE-754 ops
+// (add/sub/mul/div/fma/sqrt/rem/round) with uninterpreted functions (with
+// canonicalized operand order for commutative add/mul/fma). If the abstracted
+// query is UNSAT, the exact IEEE-754 query is guaranteed UNSAT.
+struct FPAbstractor {
+  Z3Ctx &ctx;
+  std::vector<std::pair<std::string, Z3_func_decl>> ufTable;
+  bool abstractedAny = false;
+
+  explicit FPAbstractor(Z3Ctx &c) : ctx(c) {}
+  Z3Expr abstractExpr(const Z3Expr &e);
+};
+
 } // namespace veriton

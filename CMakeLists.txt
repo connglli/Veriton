@@ -67,6 +67,7 @@ add_library(veriton_eval OBJECT
   lib/Eval/EvalMath.cpp
   lib/Eval/EvalTriton.cpp
   lib/Eval/EvalGpu.cpp
+  lib/Eval/ConcretePrecheck.cpp
 )
 target_include_directories(veriton_eval PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS})
 target_compile_definitions(veriton_eval PRIVATE ${TRITON_TOOL_DEFINES})
@@ -74,7 +75,7 @@ target_compile_options(veriton_eval PRIVATE -O2 -fno-exceptions -fno-rtti -D__ST
 
 function(add_veriton_tool name src use_smt)
   if(use_smt)
-    add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common> $<TARGET_OBJECTS:veriton_smt>)
+    add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common> $<TARGET_OBJECTS:veriton_smt> $<TARGET_OBJECTS:veriton_eval>)
     target_include_directories(${name} PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
     target_link_options(${name} PRIVATE -fuse-ld=lld "-Wl,-rpath,${Z3_LIB_DIR}")
     target_link_libraries(${name} PRIVATE ${TRITON_TOOL_OBJECTS} ${TRITON_TOOL_LINK_LIBS} ${Z3_LIBRARY})

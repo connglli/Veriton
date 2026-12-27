@@ -1,0 +1,7 @@
+# Verify --concrete-precheck handles value, UB, memory, volatile refutations, and arg-hint bailouts cleanly.
+# RUN: bash -c '%veriton-tv --concrete-precheck %S/../eval/concrete_mismatch.srctgt.mlir | grep -q "ERROR: Value mismatch"'
+# RUN: bash -c '%veriton-tv --concrete-precheck %S/../eval/mem_mismatch.srctgt.mlir | grep -q "ERROR: Mismatch in global memory"'
+# RUN: bash -c '%veriton-tv --concrete-precheck %S/../tv/memory/volatile_load_elim_bug.srctgt.mlir | grep -q "ERROR: Volatile memory access mismatch"'
+# RUN: bash -c '%veriton-tv --concrete-precheck %S/../tv/arith/known_bits_shift_oob_poison_bug.srctgt.mlir | grep -q "ERROR: Target is more poisonous than source"'
+# RUN: bash -c '%veriton-tv --concrete-precheck %S/../tv/triton/arg_constancy_ok.srctgt.mlir | grep -q "Transformation seems to be correct!"'
+# RUN: bash -c '%veriton-tv --concrete-precheck %S/../tv/fp/uf_fastpath_f64_heavy_ok.srctgt.mlir | grep -q "Transformation seems to be correct!"'

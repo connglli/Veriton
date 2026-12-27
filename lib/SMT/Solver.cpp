@@ -4,6 +4,9 @@
 
 #include "veriton/Z3Wrap.h"
 
+#include <algorithm>
+#include <unordered_map>
+
 namespace veriton {
 
 namespace {
@@ -79,11 +82,20 @@ static Z3_solver buildTacticSolver(Z3_context c) {
 
   ProbeRef isQFBV(c, Z3_mk_probe(c, "is-qfbv"));
   ProbeRef isQFFPBV(c, Z3_mk_probe(c, "is-qffpbv"));
+  ProbeRef goalSize(c, Z3_mk_probe(c, "size"));
+  ProbeRef thresh(c, Z3_probe_const(c, 2000.0));
+  ProbeRef isLargeGoal(c, Z3_probe_gt(c, goalSize.p, thresh.p));
+
+  // For very large QFBV goals (e.g. 1024-lane tensors), try word-level smt
+  // briefly before eager bit-blasting in qfbv.
+  TacticRef smtFast(c, Z3_tactic_try_for(c, smt.t, 1500));
+  TacticRef largeQFBV(c, Z3_tactic_or_else(c, smtFast.t, qfbv.t));
+  TacticRef qfbvDispatch = condTactic(c, isLargeGoal, largeQFBV, qfbv);
 
   // General fallback for arrays/UFs: solve-eqs + simplify -> smt.
   TacticRef arrayFallback = andThen(c, andThen(c, solveEqs, simp), smt);
   TacticRef fpOrFallback = condTactic(c, isQFFPBV, qffpbv, arrayFallback);
-  TacticRef dispatch = condTactic(c, isQFBV, qfbv, fpOrFallback);
+  TacticRef dispatch = condTactic(c, isQFBV, qfbvDispatch, fpOrFallback);
   TacticRef pipeline = andThen(c, andThen(c, simp, propVals), dispatch);
 
   return Z3_mk_solver_from_tactic(c, pipeline.t);
@@ -108,6 +120,88 @@ void Z3Solver::setTimeout(unsigned timeoutMs) {
   Z3_params_set_uint(ctx_, p, Z3_mk_string_symbol(ctx_, "timeout"), timeoutMs);
   Z3_solver_set_params(ctx_, s_, p);
   Z3_params_dec_ref(ctx_, p);
+}
+
+Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
+  Z3_context c = ctx.raw();
+  std::unordered_map<Z3_ast, Z3_ast> memo;
+  std::vector<Z3_ast> owned;
+
+  auto getOrMakeUF = [&](Z3_decl_kind dk, const std::vector<Z3_ast> &args,
+                         Z3_sort retSort) -> Z3_func_decl {
+    std::string key = "fpa_" + std::to_string(static_cast<int>(dk));
+    for (Z3_ast a : args) {
+      key += "_";
+      key += std::to_string(Z3_get_sort_id(c, Z3_get_sort(c, a)));
+    }
+    key += "->";
+    key += std::to_string(Z3_get_sort_id(c, retSort));
+    for (const auto &[k, decl] : ufTable)
+      if (k == key)
+        return decl;
+    std::vector<Z3_sort> dom;
+    dom.reserve(args.size());
+    for (Z3_ast a : args)
+      dom.push_back(Z3_get_sort(c, a));
+    Z3_symbol sym = Z3_mk_string_symbol(c, ("uf_abs_" + std::to_string(ufTable.size())).c_str());
+    Z3_func_decl d = Z3_mk_func_decl(c, sym, static_cast<unsigned>(dom.size()), dom.data(), retSort);
+    ufTable.emplace_back(std::move(key), d);
+    return d;
+  };
+
+  auto rec = [&](auto &self, Z3_ast a) -> Z3_ast {
+    if (auto it = memo.find(a); it != memo.end())
+      return it->second;
+    if (Z3_get_ast_kind(c, a) != Z3_APP_AST) {
+      memo[a] = a;
+      return a;
+    }
+    Z3_app app = Z3_to_app(c, a);
+    Z3_func_decl decl = Z3_get_app_decl(c, app);
+    Z3_decl_kind dk = Z3_get_decl_kind(c, decl);
+    unsigned nargs = Z3_get_app_num_args(c, app);
+    std::vector<Z3_ast> newArgs(nargs);
+    bool changed = false;
+    for (unsigned i = 0; i < nargs; ++i) {
+      Z3_ast orig = Z3_get_app_arg(c, app, i);
+      Z3_ast mapped = self(self, orig);
+      newArgs[i] = mapped;
+      if (mapped != orig)
+        changed = true;
+    }
+
+    bool isHeavyFP = (dk == Z3_OP_FPA_ADD || dk == Z3_OP_FPA_SUB ||
+                      dk == Z3_OP_FPA_MUL || dk == Z3_OP_FPA_DIV ||
+                      dk == Z3_OP_FPA_FMA || dk == Z3_OP_FPA_SQRT ||
+                      dk == Z3_OP_FPA_REM || dk == Z3_OP_FPA_ROUND_TO_INTEGRAL);
+    Z3_ast out = a;
+    if (isHeavyFP) {
+      abstractedAny = true;
+      // IEEE-754 add/mul are commutative in value (and fma(rm, a, b, c) in a, b).
+      if ((dk == Z3_OP_FPA_ADD || dk == Z3_OP_FPA_MUL) && nargs == 3) {
+        if (Z3_get_ast_id(c, newArgs[1]) > Z3_get_ast_id(c, newArgs[2]))
+          std::swap(newArgs[1], newArgs[2]);
+      } else if (dk == Z3_OP_FPA_FMA && nargs == 4) {
+        if (Z3_get_ast_id(c, newArgs[1]) > Z3_get_ast_id(c, newArgs[2]))
+          std::swap(newArgs[1], newArgs[2]);
+      }
+      Z3_func_decl uf = getOrMakeUF(dk, newArgs, Z3_get_sort(c, a));
+      out = Z3_mk_app(c, uf, nargs, newArgs.data());
+      Z3_inc_ref(c, out);
+      owned.push_back(out);
+    } else if (changed) {
+      out = Z3_update_term(c, a, nargs, newArgs.data());
+      Z3_inc_ref(c, out);
+      owned.push_back(out);
+    }
+    memo[a] = out;
+    return out;
+  };
+
+  Z3Expr res(c, rec(rec, e.raw()));
+  for (Z3_ast o : owned)
+    Z3_dec_ref(c, o);
+  return res;
 }
 
 } // namespace veriton

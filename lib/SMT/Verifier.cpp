@@ -469,42 +469,86 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
       return {VerifyStatus::Unknown, "Solver unknown on UB: " + solver.reasonUnknown(), {}, elapsed()};
   }
 
-  // Check 2: Return values (single combined query for speed; if a value mismatch is found
-  // and poison mismatch is syntactically possible, briefly probe poison first to match Alive2 priority).
+  // Check 2: Return values (with sound-for-UNSAT uninterpreted FP fast path before
+  // exact IEEE-754 bit-blasting; if a value mismatch is found and poison mismatch is
+  // syntactically possible, briefly probe poison first to match Alive2 priority).
   if (needRetCheck) {
-    prepareSolver(opts.timeoutMs);
-    solver.add(anyRetViol);
-    Z3_lbool rVal = solver.check();
-    if (rVal == Z3_L_TRUE) {
-      Z3Model m = solver.model();
-      auto cex = extractCex(m, symArgs, srcRets, tgtRets);
-      bool isPoison = false;
-      for (size_t i = 0; i < srcRets.size(); ++i) {
-        if (std::holds_alternative<TensorVal>(srcRets[i])) {
-          const auto &sr = std::get<TensorVal>(srcRets[i]);
-          const auto &tr = std::get<TensorVal>(tgtRets[i]);
-          for (size_t k = 0; k < sr.numel(); ++k)
-            if (m.eval(sr.elems[k].np).isTrue() && m.eval(tr.elems[k].np).isFalse())
-              isPoison = true;
+    bool provenByUF = false;
+    {
+      FPAbstractor fpAbs(ctx);
+      Z3Expr absRetViol = fpAbs.abstractExpr(anyRetViol);
+      if (fpAbs.abstractedAny) {
+        Z3Expr simpViol = absRetViol.simplify();
+        if (simpViol.isFalse()) {
+          provenByUF = true;
+        } else {
+          Z3Solver ufSolver(ctx, std::min<unsigned>(opts.timeoutMs, 80));
+          for (const auto &p : preconds)
+            if (!p.isTrue())
+              ufSolver.add(fpAbs.abstractExpr(p));
+          if (!srcSt.hitUnrollBound.isFalse())
+            ufSolver.add(fpAbs.abstractExpr(srcSt.hitUnrollBound.lnot()));
+          if (!tgtSt.hitUnrollBound.isFalse())
+            ufSolver.add(fpAbs.abstractExpr(tgtSt.hitUnrollBound.lnot()));
+          if (!srcSt.ub.isFalse())
+            ufSolver.add(fpAbs.abstractExpr(srcSt.ub.lnot()));
+          ufSolver.add(simpViol);
+          if (ufSolver.check() == Z3_L_FALSE)
+            provenByUF = true;
         }
       }
-      if (!isPoison) {
-        Z3Expr anyPoison = ctx.mkOr(poisonViols);
-        if (!anyPoison.isFalse()) {
-          prepareSolver(std::min<unsigned>(opts.timeoutMs, 500));
-          solver.add(anyPoison);
-          if (solver.check() == Z3_L_TRUE) {
-            cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
-            isPoison = true;
+    }
+    if (!provenByUF) {
+      Z3_lbool rVal = Z3_L_UNDEF;
+      // Fast single-lane probe for large multi-lane tensors: if lane 0 already
+      // violates refinement, avoid bit-blasting all N lanes just to find SAT.
+      if (viols.size() > 16) {
+        for (const auto &v : viols) {
+          if (!v.isFalse()) {
+            prepareSolver(std::min<unsigned>(opts.timeoutMs, 200));
+            solver.add(v);
+            if (solver.check() == Z3_L_TRUE)
+              rVal = Z3_L_TRUE;
+            break;
           }
         }
       }
-      return {VerifyStatus::Incorrect,
-              isPoison ? "Target is more poisonous than source" : "Value mismatch",
-              std::move(cex), elapsed()};
+      if (rVal != Z3_L_TRUE) {
+        prepareSolver(opts.timeoutMs);
+        solver.add(anyRetViol);
+        rVal = solver.check();
+      }
+      if (rVal == Z3_L_TRUE) {
+        Z3Model m = solver.model();
+        auto cex = extractCex(m, symArgs, srcRets, tgtRets);
+        bool isPoison = false;
+        for (size_t i = 0; i < srcRets.size(); ++i) {
+          if (std::holds_alternative<TensorVal>(srcRets[i])) {
+            const auto &sr = std::get<TensorVal>(srcRets[i]);
+            const auto &tr = std::get<TensorVal>(tgtRets[i]);
+            for (size_t k = 0; k < sr.numel(); ++k)
+              if (m.eval(sr.elems[k].np).isTrue() && m.eval(tr.elems[k].np).isFalse())
+                isPoison = true;
+          }
+        }
+        if (!isPoison) {
+          Z3Expr anyPoison = ctx.mkOr(poisonViols);
+          if (!anyPoison.isFalse()) {
+            prepareSolver(std::min<unsigned>(opts.timeoutMs, 500));
+            solver.add(anyPoison);
+            if (solver.check() == Z3_L_TRUE) {
+              cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
+              isPoison = true;
+            }
+          }
+        }
+        return {VerifyStatus::Incorrect,
+                isPoison ? "Target is more poisonous than source" : "Value mismatch",
+                std::move(cex), elapsed()};
+      }
+      if (rVal == Z3_L_UNDEF)
+        return {VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown(), {}, elapsed()};
     }
-    if (rVal == Z3_L_UNDEF)
-      return {VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown(), {}, elapsed()};
   }
 
   // Check 3: Global memory
