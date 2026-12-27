@@ -200,6 +200,25 @@ size_t numelFromShape(llvm::ArrayRef<int64_t> shape) {
   return n;
 }
 
+bool numelFromShapeChecked(llvm::ArrayRef<int64_t> shape, size_t &out,
+                           size_t limit) {
+  size_t n = 1;
+  for (int64_t d : shape) {
+    if (d < 0)
+      return false;
+    size_t ud = static_cast<size_t>(d);
+    if (ud == 0) {
+      out = 0;
+      return true;
+    }
+    if (ud > limit / n)
+      return false;
+    n *= ud;
+  }
+  out = n;
+  return true;
+}
+
 void coordsFromFlat(size_t flat, llvm::ArrayRef<int64_t> shape,
                     llvm::SmallVectorImpl<int64_t> &coords) {
   coords.assign(shape.size(), 0);

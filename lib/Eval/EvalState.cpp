@@ -11,10 +11,19 @@ using namespace mlir;
 namespace veriton {
 
 bool isSupportedEvalType(Type ty) {
-  if (auto tdTy = dyn_cast<triton::TensorDescType>(ty))
+  if (auto tdTy = dyn_cast<triton::TensorDescType>(ty)) {
+    size_t n = 0;
+    if (!numelFromShapeChecked(tdTy.getShape(), n))
+      return false;
     return isSupportedEvalType(tdTy.getSignlessBlockType().getElementType());
+  }
   if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(ty))
     return false;
+  if (auto st = dyn_cast<ShapedType>(ty)) {
+    size_t n = 0;
+    if (!numelFromShapeChecked(st.getShape(), n))
+      return false;
+  }
   Type ety = getElemType(ty);
   if (auto it = dyn_cast<IntegerType>(ety))
     return it.getWidth() <= 64;
@@ -293,6 +302,33 @@ bool EvalState::hasPendingWrite(int bid) const {
   for (const auto &g : pendingAsync)
     for (const auto &c : g)
       if (c.bufId == bid)
+        return true;
+  return false;
+}
+
+static bool flatIndicesOverlap(llvm::ArrayRef<int64_t> a,
+                               llvm::ArrayRef<int64_t> b) {
+  if (a.empty() || b.empty())
+    return false;
+  auto [aMinIt, aMaxIt] = std::minmax_element(a.begin(), a.end());
+  auto [bMinIt, bMaxIt] = std::minmax_element(b.begin(), b.end());
+  if (*aMaxIt < *bMinIt || *bMaxIt < *aMinIt)
+    return false;
+  std::vector<int64_t> sorted(a.begin(), a.end());
+  std::sort(sorted.begin(), sorted.end());
+  for (int64_t v : b)
+    if (std::binary_search(sorted.begin(), sorted.end(), v))
+      return true;
+  return false;
+}
+
+bool EvalState::hasPendingWrite(int bid, llvm::ArrayRef<int64_t> idxs) const {
+  for (const auto &c : curAsync)
+    if (c.bufId == bid && flatIndicesOverlap(c.idxs, idxs))
+      return true;
+  for (const auto &g : pendingAsync)
+    for (const auto &c : g)
+      if (c.bufId == bid && flatIndicesOverlap(c.idxs, idxs))
         return true;
   return false;
 }

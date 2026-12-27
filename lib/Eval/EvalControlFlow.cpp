@@ -152,6 +152,10 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
       cur.push_back(env[v]);
     uint64_t iv = maskU(lb.bits, bw);
     uint64_t ubU = maskU(ub.bits, bw), stU = maskU(st.bits, bw);
+    if (isU ? (stU == 0) : (toS(stU, bw) <= 0)) {
+      st_.setUB("scf.for non-positive step");
+      return true;
+    }
     unsigned iters = 0;
     Block &body = o.getRegion().front();
     while (isU ? (iv < ubU) : (toS(iv, bw) < toS(ubU, bw))) {
@@ -237,6 +241,13 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
 bool ConcreteExec::execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
                           std::vector<std::pair<Value, CVal>> *rec) {
   auto checkScalarTy = [&](Type ty) -> bool {
+    if (auto st = dyn_cast<ShapedType>(ty)) {
+      size_t n = 0;
+      if (!numelFromShapeChecked(st.getShape(), n)) {
+        st_.err = "Unsupported tensor/memdesc shape (dynamic or exceeds element limit)";
+        return false;
+      }
+    }
     Type ety = getElemType(ty);
     if (auto it = dyn_cast<IntegerType>(ety); it && it.getWidth() > 64) {
       st_.err = "Unsupported integer width > 64";

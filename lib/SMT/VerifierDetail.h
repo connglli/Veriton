@@ -150,6 +150,11 @@ inline std::optional<SymVal> makeSymbolicArg(
     bool allowPoisonInput, unsigned ptrBits, bool trackFPRawBits,
     std::vector<Z3Expr> &preconds, std::string &errOut) {
   if (auto tdTy = mlir::dyn_cast<mlir::triton::TensorDescType>(ty)) {
+    size_t tdNumel = 0;
+    if (!numelFromShapeChecked(tdTy.getShape(), tdNumel)) {
+      errOut = "Unsupported tensor descriptor shape (dynamic or exceeds element limit)";
+      return std::nullopt;
+    }
     mlir::Type ety = tdTy.getSignlessBlockType().getElementType();
     if (!mlirScalarToZ3Sort(ctx, ety, ptrBits)) {
       errOut = "Unsupported tensor descriptor element type";
@@ -186,10 +191,12 @@ inline std::optional<SymVal> makeSymbolicArg(
   mlir::Type ety = ty;
   size_t numel = 1;
   if (auto st = mlir::dyn_cast<mlir::ShapedType>(ty)) {
-    for (int64_t d : st.getShape()) {
-      shape.push_back(d);
-      numel *= static_cast<size_t>(d);
+    if (!numelFromShapeChecked(st.getShape(), numel)) {
+      errOut = "Unsupported tensor shape (dynamic or exceeds element limit)";
+      return std::nullopt;
     }
+    for (int64_t d : st.getShape())
+      shape.push_back(d);
     ety = st.getElementType();
   }
   auto sortOpt = mlirScalarToZ3Sort(ctx, ety, ptrBits);

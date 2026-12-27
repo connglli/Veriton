@@ -76,7 +76,7 @@ template <> struct OpSMT<triton::gpu::LocalLoadOp> {
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
     if (!idxs)
       return false;
-    auto elems = ec.st.mem.readBuffer(md.bufId, *idxs, ec.pathCond, ec.st.ub, /*checkAsyncHazard=*/true);
+    auto elems = ec.st.mem.readBuffer(md.bufId, *idxs, ec.pathCond, ec.st.ub, &md);
     ec.setRes(*o, 0, TensorVal{getShapeVec(o.getType()), md.elemType, std::move(elems)});
     return true;
   }
@@ -89,7 +89,7 @@ template <> struct OpSMT<triton::gpu::LocalStoreOp> {
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
     if (!idxs)
       return false;
-    ec.st.mem.writeBuffer(md.bufId, *idxs, valT.elems, ec.pathCond, ec.st.ub, /*checkAsyncHazard=*/true);
+    ec.st.mem.writeBuffer(md.bufId, *idxs, valT.elems, ec.pathCond, ec.st.ub, &md);
     return true;
   }
 };
@@ -222,7 +222,7 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
         vals.push_back(loaded);
       }
     }
-    ec.st.mem.enqueueAsyncCopy(md.bufId, std::move(*idxs), std::move(vals), ec.pathCond, ec.st.ub);
+    ec.st.mem.enqueueAsyncCopy(md, std::move(*idxs), std::move(vals), ec.pathCond, ec.st.ub);
     ec.setRes(*o, 0, AsyncTokenVal{});
     return true;
   }
@@ -299,7 +299,7 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
     if (!idxs)
       return false;
-    auto elems = ec.st.mem.readBuffer(md.bufId, *idxs, ec.pathCond, ec.st.ub, /*checkAsyncHazard=*/false);
+    auto elems = ec.st.mem.readBuffer(md.bufId, *idxs, ec.pathCond, ec.st.ub, nullptr);
     TensorVal out{getShapeVec(o.getResult().getType()), md.elemType, std::move(elems)};
     if (o.getRed()) {
       int64_t M = out.shape[0], N = out.shape[1];
@@ -382,7 +382,7 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMStoreOp> {
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
     if (!idxs)
       return false;
-    ec.st.mem.writeBuffer(md.bufId, *idxs, valT.elems, active, ec.st.ub, /*checkAsyncHazard=*/false);
+    ec.st.mem.writeBuffer(md.bufId, *idxs, valT.elems, active, ec.st.ub, nullptr);
     if (o.getToken())
       ec.setVal(o.getToken(), AsyncTokenVal{});
     return true;
@@ -408,9 +408,9 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     if (!idxA || !idxB || !idxD)
       return false;
 
-    auto elemsA = ec.st.mem.readBuffer(mdA.bufId, *idxA, active, ec.st.ub, /*checkAsyncHazard=*/false);
-    auto elemsB = ec.st.mem.readBuffer(mdB.bufId, *idxB, active, ec.st.ub, /*checkAsyncHazard=*/false);
-    auto elemsD = ec.st.mem.readBuffer(mdD.bufId, *idxD, active, ec.st.ub, /*checkAsyncHazard=*/false);
+    auto elemsA = ec.st.mem.readBuffer(mdA.bufId, *idxA, active, ec.st.ub, nullptr);
+    auto elemsB = ec.st.mem.readBuffer(mdB.bufId, *idxB, active, ec.st.ub, nullptr);
+    auto elemsD = ec.st.mem.readBuffer(mdD.bufId, *idxD, active, ec.st.ub, nullptr);
 
     int64_t M = mdA.shape[0], K = mdA.shape[1], N = mdB.shape[1];
     Type tyA = o.getAElementType();
@@ -510,7 +510,7 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
         newElems.push_back(iteElem(ctx, useDBool, withD, prod));
       }
     }
-    ec.st.mem.writeBuffer(mdD.bufId, *idxD, newElems, active, ec.st.ub, /*checkAsyncHazard=*/false);
+    ec.st.mem.writeBuffer(mdD.bufId, *idxD, newElems, active, ec.st.ub, nullptr);
     if (o.getToken())
       ec.setVal(o.getToken(), AsyncTokenVal{});
     return true;

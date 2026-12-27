@@ -110,6 +110,7 @@ struct EvalState {
   CElem loadVolatileBytes(uint64_t addr, unsigned nb, mlir::Type ety);
   void storeBytes(uint64_t addr, const CElem &e, mlir::Type ety);
   bool hasPendingWrite(int bid) const;
+  bool hasPendingWrite(int bid, llvm::ArrayRef<int64_t> idxs) const;
 };
 
 bool isSupportedEvalType(mlir::Type ty);

@@ -379,7 +379,13 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
     if (auto st = dyn_cast<ShapedType>(ty)) {
       if (isa<triton::PointerType>(st.getElementType())) {
         anyTensorPtrArg = true;
-        totalPtrElems += static_cast<unsigned>(numelFromShape(getShapeVec(ty)));
+        size_t n = 0;
+        if (!numelFromShapeChecked(st.getShape(), n)) {
+          ptrEscapes = true;
+          unsafeGranPtrOrigin = true;
+        } else {
+          totalPtrElems += static_cast<unsigned>(std::min<size_t>(n, kMaxTensorElements));
+        }
       }
       continue;
     }

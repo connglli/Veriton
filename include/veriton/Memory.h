@@ -109,6 +109,7 @@ struct SharedBuffer {
 
 struct PendingAsyncCopy {
   int bufId = -1;
+  MemDescVal dstView;
   std::vector<SymIdx> flatIndices;
   std::vector<Elem> values;
   Z3Expr pathCond;
@@ -231,20 +232,22 @@ public:
                                                         std::string &errOut) const;
   std::vector<Elem> readBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
                                const Z3Expr &active, Z3Expr &ubOut,
-                               bool checkAsyncHazard = true) const;
+                               const MemDescVal *asyncHazardView = nullptr) const;
   void writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
                    const std::vector<Elem> &vals, const Z3Expr &active,
-                   Z3Expr &ubOut, bool checkAsyncHazard = true);
+                   Z3Expr &ubOut,
+                   const MemDescVal *asyncHazardView = nullptr);
 
   Z3Expr bufferAlive(int bufId) const { return smem_.at(bufId).alive; }
 
   // ---- Asynchronous global-to-SMEM copy queue ----
-  void enqueueAsyncCopy(int bufId, std::vector<SymIdx> flatIdxs,
+  void enqueueAsyncCopy(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,
                         std::vector<Elem> vals, const Z3Expr &pathCond,
                         Z3Expr &ubOut);
   void commitAsyncGroup();
   void waitAsyncGroups(int32_t keepNum);
   Z3Expr hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const;
+  Z3Expr hasPendingWriteTo(const MemDescVal &md, const Z3Expr &pathCond) const;
 
   // ---- Control-flow snapshot / restore / conditional merge ----
   MemorySnapshot snapshot() const;

@@ -280,9 +280,9 @@ std::optional<std::vector<SymIdx>> MemoryState::resolveViewIndices(
 
 std::vector<Elem> MemoryState::readBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
                                           const Z3Expr &active, Z3Expr &ubOut,
-                                          bool checkAsyncHazard) const {
-  if (checkAsyncHazard)
-    recordUB(ctx(), ubOut, hasPendingWriteTo(bufId, active));
+                                          const MemDescVal *asyncHazardView) const {
+  if (asyncHazardView)
+    recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active));
   auto &buf = smem_.at(bufId);
   recordUB(ctx(), ubOut, active.land(buf.alive.lnot()));
 
@@ -360,9 +360,10 @@ static void writeSharedBufferElems(Z3Ctx &ctx, SharedBuffer &buf,
 
 void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
                               const std::vector<Elem> &vals, const Z3Expr &active,
-                              Z3Expr &ubOut, bool checkAsyncHazard) {
-  if (checkAsyncHazard)
-    recordUB(ctx(), ubOut, hasPendingWriteTo(bufId, active));
+                              Z3Expr &ubOut,
+                              const MemDescVal *asyncHazardView) {
+  if (asyncHazardView)
+    recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active));
   auto &buf = smem_.at(bufId);
   recordUB(ctx(), ubOut, active.land(buf.alive.lnot()));
   if (active.isFalse())
@@ -374,11 +375,14 @@ void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
 // Asynchronous Global-to-SMEM Copy Queue
 //===----------------------------------------------------------------------===//
 
-void MemoryState::enqueueAsyncCopy(int bufId, std::vector<SymIdx> flatIdxs,
+void MemoryState::enqueueAsyncCopy(const MemDescVal &dstView,
+                                   std::vector<SymIdx> flatIdxs,
                                    std::vector<Elem> vals, const Z3Expr &pathCond,
                                    Z3Expr &ubOut) {
-  recordUB(ctx(), ubOut, pathCond.land(smem_.at(bufId).alive.lnot()));
-  curAsyncGroup_.push_back(PendingAsyncCopy{bufId, std::move(flatIdxs), std::move(vals), pathCond});
+  recordUB(ctx(), ubOut, pathCond.land(smem_.at(dstView.bufId).alive.lnot()));
+  curAsyncGroup_.push_back(PendingAsyncCopy{dstView.bufId, dstView,
+                                            std::move(flatIdxs), std::move(vals),
+                                            pathCond});
 }
 
 void MemoryState::commitAsyncGroup() {
@@ -403,6 +407,51 @@ void MemoryState::applyAsyncCopy(const PendingAsyncCopy &copy) {
                          copy.pathCond, env_.ptrBits, env_.trackFPRawBits);
 }
 
+static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a,
+                                     const MemDescVal &b) {
+  if (a.bufId != b.bufId)
+    return ctx.boolVal(false);
+  if (a.baseShape != b.baseShape)
+    return ctx.boolVal(true);
+  std::vector<Z3Expr> conds;
+  size_t commonPrefix = std::min(a.prefixIndices.size(), b.prefixIndices.size());
+  for (size_t k = 0; k < commonPrefix; ++k) {
+    const SymIdx &ia = a.prefixIndices[k];
+    const SymIdx &ib = b.prefixIndices[k];
+    if (ia.isStatic && ib.isStatic) {
+      if (ia.staticVal != ib.staticVal)
+        return ctx.boolVal(false);
+    } else {
+      Z3Expr va = ia.isStatic ? ctx.bvVal(ia.staticVal, 64) : ia.symVal;
+      Z3Expr vb = ib.isStatic ? ctx.bvVal(ib.staticVal, 64) : ib.symVal;
+      if (va.bvSize() < 64) va = va.zext(64 - va.bvSize());
+      if (vb.bvSize() < 64) vb = vb.zext(64 - vb.bvSize());
+      conds.push_back(va.eq(vb));
+    }
+  }
+  if (a.prefixIndices.size() == b.prefixIndices.size() &&
+      a.shape.size() == b.shape.size()) {
+    size_t rank = a.shape.size();
+    llvm::SmallVector<int64_t, 4> aLen(rank, 0), bLen(rank, 0);
+    for (size_t od = 0; od < rank; ++od) {
+      size_t ad = a.perm.empty() ? od : static_cast<size_t>(a.perm[od]);
+      size_t bd = b.perm.empty() ? od : static_cast<size_t>(b.perm[od]);
+      if (ad < rank) aLen[ad] = a.shape[od];
+      if (bd < rank) bLen[bd] = b.shape[od];
+    }
+    for (size_t d = 0; d < rank; ++d) {
+      SymIdx oa = (d < a.subviewOffsets.size()) ? a.subviewOffsets[d] : SymIdx::fromConst(0);
+      SymIdx ob = (d < b.subviewOffsets.size()) ? b.subviewOffsets[d] : SymIdx::fromConst(0);
+      if (oa.isStatic && ob.isStatic) {
+        if (oa.staticVal + aLen[d] <= ob.staticVal ||
+            ob.staticVal + bLen[d] <= oa.staticVal)
+          return ctx.boolVal(false);
+      }
+    }
+  }
+  return conds.empty() ? ctx.boolVal(true) : ctx.mkAnd(conds);
+}
+
 Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
   std::vector<Z3Expr> conds;
   for (const auto &c : curAsyncGroup_)
@@ -412,6 +461,24 @@ Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
     for (const auto &c : g)
       if (c.bufId == bufId)
         conds.push_back(pathCond.land(c.pathCond));
+  return ctx().mkOr(conds);
+}
+
+Z3Expr MemoryState::hasPendingWriteTo(const MemDescVal &md,
+                                      const Z3Expr &pathCond) const {
+  std::vector<Z3Expr> conds;
+  auto checkEntry = [&](const PendingAsyncCopy &c) {
+    if (c.bufId != md.bufId)
+      return;
+    Z3Expr ov = memDescViewsMayOverlap(ctx(), c.dstView, md);
+    if (!ov.isFalse())
+      conds.push_back(pathCond.land(c.pathCond).land(ov));
+  };
+  for (const auto &c : curAsyncGroup_)
+    checkEntry(c);
+  for (const auto &g : pendingAsyncGroups_)
+    for (const auto &c : g)
+      checkEntry(c);
   return ctx().mkOr(conds);
 }
 

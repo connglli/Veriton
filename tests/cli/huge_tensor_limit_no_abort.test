@@ -1,0 +1,6 @@
+// Verify oversized tensors exceeding element limits fail cleanly with exit 2
+// instead of aborting via std::bad_alloc across veriton-tv, veriton-exec, and veriton-eval.
+// RUN: bash -c 'printf "module {\n  tt.func public @huge(%%x: tensor<1024x1024x1024xi32>) -> tensor<1024x1024x1024xi32> {\n    tt.return %%x : tensor<1024x1024x1024xi32>\n  }\n}\n" > %t.mlir'
+// RUN: bash -c '%veriton-tv %t.mlir %t.mlir >/dev/null 2>&1; test $? -eq 2'
+// RUN: bash -c '%veriton-exec %t.mlir >/dev/null 2>&1; test $? -eq 2'
+// RUN: bash -c '%veriton-eval --eval %t.mlir >/dev/null 2>&1; test $? -eq 2'

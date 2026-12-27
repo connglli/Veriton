@@ -115,7 +115,14 @@ bool SymbolicExecutor::execOp(Operation &op,
                               llvm::DenseMap<Value, SymVal> &env,
                               const Z3Expr &pathCond,
                               std::vector<RecordedVal> *recorded) {
-  auto checkFloatTy = [&](Type ty) -> bool {
+  auto checkOpTy = [&](Type ty) -> bool {
+    if (auto st = dyn_cast<ShapedType>(ty)) {
+      size_t n = 0;
+      if (!numelFromShapeChecked(st.getShape(), n)) {
+        st_.errorMsg = "Unsupported tensor/memdesc shape (dynamic or exceeds element limit)";
+        return false;
+      }
+    }
     Type ety = getElemType(ty);
     if (isa<FloatType>(ety) &&
         !isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
@@ -126,10 +133,10 @@ bool SymbolicExecutor::execOp(Operation &op,
     return true;
   };
   for (Type rty : op.getResultTypes())
-    if (!checkFloatTy(rty))
+    if (!checkOpTy(rty))
       return false;
   for (Type oty : op.getOperandTypes())
-    if (!checkFloatTy(oty))
+    if (!checkOpTy(oty))
       return false;
   ExecContext ec{*this, st_, env, pathCond, recorded};
   if (auto res = SMTOpRegistry::instance().dispatch(op, ec))

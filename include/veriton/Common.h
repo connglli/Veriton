@@ -52,9 +52,13 @@ bool parseDouble(llvm::StringRef s, double &out);
 // Shared scalar / tensor shape & indexing helpers
 //===----------------------------------------------------------------------===//
 
+inline constexpr size_t kMaxTensorElements = 1u << 20;
+
 mlir::Type getElemType(mlir::Type ty);
 llvm::SmallVector<int64_t, 4> getShapeVec(mlir::Type ty);
 size_t numelFromShape(llvm::ArrayRef<int64_t> shape);
+bool numelFromShapeChecked(llvm::ArrayRef<int64_t> shape, size_t &out,
+                           size_t limit = kMaxTensorElements);
 void coordsFromFlat(size_t flat, llvm::ArrayRef<int64_t> shape,
                     llvm::SmallVectorImpl<int64_t> &coords);
 size_t flatFromCoords(llvm::ArrayRef<int64_t> coords,

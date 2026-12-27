@@ -61,12 +61,12 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMWaitOp> {
 template <> struct OpEval<triton::gpu::LocalLoadOp> {
   static bool eval(triton::gpu::LocalLoadOp o, EvalContext &ec) {
     const auto &md = std::get<CMemDesc>(ec.env[o.getSrc()]);
-    if (ec.st.hasPendingWrite(md.bufId) || !ec.st.smem[md.bufId].alive) {
+    auto idxs = resolveMD(md);
+    if (!idxs) { ec.st.err = "Invalid memdesc view rank"; return false; }
+    if (ec.st.hasPendingWrite(md.bufId, *idxs) || !ec.st.smem[md.bufId].alive) {
       ec.st.setUB("local_load race or UAF");
       return true;
     }
-    auto idxs = resolveMD(md);
-    if (!idxs) { ec.st.err = "Invalid memdesc view rank"; return false; }
     const auto &buf = ec.st.smem[md.bufId];
     CTensor out{getShapeVec(o.getType()), md.elemTy, {}};
     for (int64_t k : *idxs)
@@ -82,12 +82,12 @@ template <> struct OpEval<triton::gpu::LocalStoreOp> {
   static bool eval(triton::gpu::LocalStoreOp o, EvalContext &ec) {
     const auto &vt = std::get<CTensor>(ec.env[o.getSrc()]);
     const auto &md = std::get<CMemDesc>(ec.env[o.getDst()]);
-    if (ec.st.hasPendingWrite(md.bufId) || !ec.st.smem[md.bufId].alive) {
+    auto idxs = resolveMD(md);
+    if (!idxs) { ec.st.err = "Invalid memdesc view rank"; return false; }
+    if (ec.st.hasPendingWrite(md.bufId, *idxs) || !ec.st.smem[md.bufId].alive) {
       ec.st.setUB("local_store race or UAF");
       return true;
     }
-    auto idxs = resolveMD(md);
-    if (!idxs) { ec.st.err = "Invalid memdesc view rank"; return false; }
     auto &buf = ec.st.smem[md.bufId];
     for (size_t i = 0; i < idxs->size(); ++i) {
       int64_t k = (*idxs)[i];

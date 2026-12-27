@@ -263,6 +263,11 @@ bool SymbolicExecutor::execStructuredControlFlow(
     Z3Expr boundsDef = lbE.np.land(ubE.np).land(stE.np);
     st_.addUB(pathCond.land(boundsDef.lnot()));
     Z3Expr loopPath = pathCond.land(boundsDef);
+    unsigned stepBW = stE.val.bvSize();
+    Z3Expr stepNonPos = isUnsigned ? stE.val.eq(ctx.bvVal(0, stepBW))
+                                   : stE.val.bvsle(ctx.bvVal(0, stepBW));
+    st_.addUB(loopPath.land(stepNonPos));
+    loopPath = loopPath.land(stepNonPos.lnot());
 
     std::vector<SymVal> curArgs;
     for (Value init : o.getInitArgs())
