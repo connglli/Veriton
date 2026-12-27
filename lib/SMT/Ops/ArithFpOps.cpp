@@ -144,6 +144,17 @@ template <> struct OpSMT<arith::NegFOp> {
     const auto &a = std::get<TensorVal>(ec.env[o.getOperand()]);
     auto fmf = o.getFastmath();
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
+    if (isFP8E4M3FN(a.elemType)) {
+      auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
+        Z3Expr r = e.val.bvxor(ctx.bvVal(0x80, 8));
+        Z3Expr np = e.np;
+        ec.checkFMF1(*o, fmf, fp8E4M3FNToF16(ctx, e.val), fp8E4M3FNToF16(ctx, r), np);
+        std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : e.anyZero;
+        return Elem{r, np, std::nullopt, az};
+      });
+      ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
+      return true;
+    }
     auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr r = e.val.fpNeg();
       Z3Expr np = e.np;
@@ -169,13 +180,16 @@ template <> struct OpSMT<arith::CmpFOp> {
     const auto &b = std::get<TensorVal>(ec.env[o.getRhs()]);
     Type ety = getElemType(o.getType());
     auto fmf = o.getFastmath();
+    bool isE4 = isFP8E4M3FN(a.elemType);
     auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
-      Z3Expr c = evalCmpF(ctx, o.getPredicate(), ea.val, eb.val);
+      Z3Expr fa = isE4 ? fp8E4M3FNToF16(ctx, ea.val) : ea.val;
+      Z3Expr fb = isE4 ? fp8E4M3FNToF16(ctx, eb.val) : eb.val;
+      Z3Expr c = evalCmpF(ctx, o.getPredicate(), fa, fb);
       Z3Expr np = ea.np.land(eb.np);
       if (arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nnan))
-        np = np.land(ea.val.fpIsNaN().lnot()).land(eb.val.fpIsNaN().lnot());
+        np = np.land(fa.fpIsNaN().lnot()).land(fb.fpIsNaN().lnot());
       if (arith::bitEnumContainsAny(fmf, arith::FastMathFlags::ninf))
-        np = np.land(ea.val.fpIsInf().lnot()).land(eb.val.fpIsInf().lnot());
+        np = np.land(fa.fpIsInf().lnot()).land(fb.fpIsInf().lnot());
       return Elem{ctx.ite(c, ctx.bvVal(1, 1), ctx.bvVal(0, 1)), np};
     });
     ec.setRes(*o, 0, TensorVal{a.shape, ety, std::move(elems)});

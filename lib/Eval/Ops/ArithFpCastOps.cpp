@@ -37,9 +37,20 @@ static bool evalIntWidthCast(Operation &op, EvalContext &ec, bool isU,
   return true;
 }
 
-static bool evalFPWidthCast(Operation &op, EvalContext &ec, arith::FastMathFlags fmf) {
+static bool evalFPWidthCast(Operation &op, EvalContext &ec, arith::FastMathFlags fmf,
+                            std::optional<arith::RoundingMode> rmode = std::nullopt) {
   if (hasApproxFMF(fmf))
     ec.st.approxHit = true;
+  auto rm = llvm::APFloat::rmNearestTiesToEven;
+  if (rmode) {
+    switch (*rmode) {
+    case arith::RoundingMode::toward_zero: rm = llvm::APFloat::rmTowardZero; break;
+    case arith::RoundingMode::downward: rm = llvm::APFloat::rmTowardNegative; break;
+    case arith::RoundingMode::upward: rm = llvm::APFloat::rmTowardPositive; break;
+    case arith::RoundingMode::to_nearest_away: rm = llvm::APFloat::rmNearestTiesToAway; break;
+    default: rm = llvm::APFloat::rmNearestTiesToEven; break;
+    }
+  }
   const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
@@ -48,7 +59,7 @@ static bool evalFPWidthCast(Operation &op, EvalContext &ec, arith::FastMathFlags
     if (e.poison) { out.elems.push_back({true, 0}); continue; }
     llvm::APFloat orig = toAPF(e.bits, a.elemTy), f = orig;
     bool loses = false;
-    f.convert(fpSem(dstEt), llvm::APFloat::rmNearestTiesToEven, &loses);
+    f.convert(fpSem(dstEt), rm, &loses);
     out.elems.push_back((fmfViol(fmf, orig) || fmfViol(fmf, f))
                             ? CElem{true, 0}
                             : CElem{false, fromAPFCanon(f), hasNsz && f.isZero()});
@@ -246,7 +257,8 @@ template <> struct OpEval<arith::ExtFOp> {
 };
 template <> struct OpEval<arith::TruncFOp> {
   static bool eval(arith::TruncFOp o, EvalContext &ec) {
-    return evalFPWidthCast(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none));
+    return evalFPWidthCast(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none),
+                           o.getRoundingmode());
   }
 };
 template <> struct OpEval<arith::SIToFPOp> {

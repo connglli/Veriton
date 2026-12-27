@@ -82,8 +82,12 @@ template <> struct OpSMT<triton::DotOp> {
             const Elem &eb = b.elems[static_cast<size_t>(bi * K * N + ki * N + ni)];
             if (isFP) {
               Z3Sort s = acc.val.sort();
-              Z3Expr va = (ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s);
-              Z3Expr vb = (eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s);
+              Z3Expr va = isFP8E4M3FN(a.elemType)
+                              ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, s)
+                              : ((ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s));
+              Z3Expr vb = isFP8E4M3FN(b.elemType)
+                              ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, s)
+                              : ((eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s));
               acc = Elem{ctx.fpAdd(ctx.rne(), acc.val, ctx.fpMul(ctx.rne(), va, vb)),
                          acc.np.land(ea.np).land(eb.np)};
             } else {

@@ -19,7 +19,8 @@ bool isSupportedEvalType(Type ty) {
   if (auto it = dyn_cast<IntegerType>(ety))
     return it.getWidth() <= 64;
   if (isa<FloatType>(ety))
-    return isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type>(ety);
+    return isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
+               Float8E5M2Type, Float8E4M3FNType>(ety);
   return isa<IndexType, triton::PointerType>(ety);
 }
 

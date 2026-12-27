@@ -88,14 +88,22 @@ template <> struct OpSMT<triton::FpToFpOp> {
     const auto &a = std::get<TensorVal>(ec.env[o.getSrc()]);
     Type dstEt = getElemType(o.getType());
     auto dstSortOpt = mlirScalarToZ3Sort(ctx, dstEt);
-    if (!dstSortOpt || !dstSortOpt->isFP()) {
+    if (!dstSortOpt || (!dstSortOpt->isFP() && !isFP8E4M3FN(dstEt))) {
       ec.st.errorMsg = "Unsupported FP cast target type";
       return false;
     }
-    Z3Expr rm = (o.getRounding() && *o.getRounding() == triton::RoundingMode::RTZ)
-                    ? ctx.rtz()
-                    : ctx.rne();
+    bool isRTZ = (o.getRounding() && *o.getRounding() == triton::RoundingMode::RTZ);
+    Z3Expr rm = isRTZ ? ctx.rtz() : ctx.rne();
+    FP8OverflowMode ovMode = isRTZ ? FP8OverflowMode::SatBoth : FP8OverflowMode::NaN;
+    bool srcIsE4 = isFP8E4M3FN(a.elemType);
+    bool dstIsE4 = isFP8E4M3FN(dstEt);
     auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
+      if (srcIsE4 && dstIsE4)
+        return Elem{e.val, e.np};
+      if (dstIsE4)
+        return Elem{fpToFP8E4M3FN(ctx, rm, e.val, ovMode), e.np};
+      if (srcIsE4)
+        return Elem{fp8E4M3FNToSort(ctx, rm, e.val, *dstSortOpt), e.np};
       return Elem{ctx.fpToFP(rm, e.val, *dstSortOpt), e.np};
     });
     ec.setRes(*o, 0, TensorVal{a.shape, dstEt, std::move(elems)});
@@ -157,9 +165,13 @@ template <> struct OpSMT<triton::ClampFOp> {
     const auto &lot = std::get<TensorVal>(ec.env[o.getMin()]);
     const auto &hit = std::get<TensorVal>(ec.env[o.getMax()]);
     bool propNan = (o.getPropagateNan() == triton::PropagateNan::ALL);
+    bool isE4 = isFP8E4M3FN(xt.elemType);
     auto elems = mapTernaryElems(xt.elems, lot.elems, hit.elems, false,
                                  [&](const Elem &ex, const Elem &elo, const Elem &ehi) {
-      Z3Sort s = ex.val.sort();
+      Z3Expr vx = isE4 ? fp8E4M3FNToF16(ctx, ex.val) : ex.val;
+      Z3Expr vlo = isE4 ? fp8E4M3FNToF16(ctx, elo.val) : elo.val;
+      Z3Expr vhi = isE4 ? fp8E4M3FNToF16(ctx, ehi.val) : ehi.val;
+      Z3Sort s = vx.sort();
       auto fpMax = [&](const Z3Expr &a, const Z3Expr &b) {
         Z3Expr posZ = a.fpIsZero().land(b.fpIsZero()).land(a.fpIsPos().lor(b.fpIsPos()));
         Z3Expr ord = ctx.ite(posZ, ctx.fpZero(s, false), ctx.ite(a.fpGt(b), a, b));
@@ -174,7 +186,8 @@ template <> struct OpSMT<triton::ClampFOp> {
           return ctx.ite(a.fpIsNaN().lor(b.fpIsNaN()), ctx.fpNaN(s), ord);
         return ctx.ite(a.fpIsNaN(), b, ctx.ite(b.fpIsNaN(), a, ord));
       };
-      return Elem{fpMin(fpMax(ex.val, elo.val), ehi.val), ex.np.land(elo.np).land(ehi.np)};
+      Z3Expr res = fpMin(fpMax(vx, vlo), vhi);
+      return Elem{isE4 ? fpToFP8E4M3FN(ctx, ctx.rne(), res) : res, ex.np.land(elo.np).land(ehi.np)};
     });
     ec.setRes(*o, 0, TensorVal{xt.shape, xt.elemType, std::move(elems)});
     return true;

@@ -427,8 +427,12 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
         for (int64_t k = 0; k < K; ++k) {
           const Elem &ea = elemsA[static_cast<size_t>(m * K + k)];
           const Elem &eb = elemsB[static_cast<size_t>(k * N + n)];
-          Z3Expr va = (ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s);
-          Z3Expr vb = (eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s);
+          Z3Expr va = isFP8E4M3FN(mdA.elemType)
+                          ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, s)
+                          : ((ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s));
+          Z3Expr vb = isFP8E4M3FN(mdB.elemType)
+                          ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, s)
+                          : ((eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s));
           Z3Expr prod = ctx.fpMul(ctx.rne(), va, vb);
           acc = (k == 0) ? Elem{prod, ea.np.land(eb.np)}
                          : Elem{ctx.fpAdd(ctx.rne(), acc.val, prod), acc.np.land(ea.np).land(eb.np)};

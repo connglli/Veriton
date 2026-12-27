@@ -33,6 +33,8 @@ inline Z3Expr fpValueRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt) {
 }
 
 inline Z3Expr elemValRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt, mlir::Type ty) {
+  if (isFP8E4M3FN(ty))
+    return fp8E4M3FNRefines(ctx, src, tgt);
   return mlir::isa<mlir::FloatType>(ty) ? fpValueRefines(ctx, src, tgt) : src.val.eq(tgt.val);
 }
 
@@ -121,9 +123,11 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv,
       if (cons > 1 && (cd % cons) != 0) {
         int64_t baseCd = cd - (cd % cons);
         size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
-        Z3Expr valEq = mlir::isa<mlir::FloatType>(tv.elemType)
-                           ? fpEqual(tv.elems[f].val, tv.elems[baseF].val)
-                           : tv.elems[f].val.eq(tv.elems[baseF].val);
+        Z3Expr valEq = isFP8E4M3FN(tv.elemType)
+                           ? fp8E4M3FNEqual(ctx, tv.elems[f].val, tv.elems[baseF].val)
+                           : (mlir::isa<mlir::FloatType>(tv.elemType)
+                                  ? fpEqual(tv.elems[f].val, tv.elems[baseF].val)
+                                  : tv.elems[f].val.eq(tv.elems[baseF].val));
         if (!isTargetUB) {
           outConds.push_back(tv.elems[f].np.eq(tv.elems[baseF].np));
           outConds.push_back(valEq);

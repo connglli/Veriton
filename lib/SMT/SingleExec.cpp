@@ -1,6 +1,7 @@
 #include "VerifierDetail.h"
 
 #include "mlir/Interfaces/FunctionInterfaces.h"
+#include "llvm/Support/Error.h"
 
 #include <chrono>
 #include <limits>
@@ -23,6 +24,30 @@ static std::optional<Z3Expr> parsePinnedScalar(Z3Ctx &ctx, const std::string &ra
   if (a == std::string::npos)
     return std::nullopt;
   s = s.substr(a, b - a + 1);
+  if (isFP8E4M3FN(ety)) {
+    if (s == "nan" || s == "NaN") return ctx.bvVal(0x7F, 8);
+    if (s == "-0.0" || s == "-0") return ctx.bvVal(0x80, 8);
+    if (s == "0.0" || s == "+0.0" || s == "0") return ctx.bvVal(0x00, 8);
+    if (s.rfind("#x", 0) == 0 || s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0) {
+      uint64_t bits = 0;
+      if (!parseU64(llvm::StringRef(s).substr(2), bits, 16))
+        return std::nullopt;
+      return ctx.bvVal(bits & 0xFFULL, 8);
+    }
+    if (s.rfind("#b", 0) == 0 || s.rfind("0b", 0) == 0) {
+      uint64_t bits = 0;
+      if (!parseU64(llvm::StringRef(s).substr(2), bits, 2))
+        return std::nullopt;
+      return ctx.bvVal(bits & 0xFFULL, 8);
+    }
+    llvm::APFloat f(llvm::APFloat::Float8E4M3FN());
+    auto res = f.convertFromString(s, llvm::APFloat::rmNearestTiesToEven);
+    if (!res) {
+      llvm::consumeError(res.takeError());
+      return std::nullopt;
+    }
+    return ctx.bvVal(f.bitcastToAPInt().getZExtValue(), 8);
+  }
   if (sortOpt->isBV()) {
     unsigned bw = sortOpt->bvSize();
     uint64_t val = 0;
@@ -143,7 +168,11 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
         }
         for (const auto &e : tv.elems) {
           preconds.push_back(e.np);
-          preconds.push_back(isa<FloatType>(tv.elemType) ? fpEqual(e.val, *lit) : e.val.eq(*lit));
+          Z3Expr eq = isFP8E4M3FN(tv.elemType)
+                          ? fp8E4M3FNEqual(ctx, e.val, *lit)
+                          : (isa<FloatType>(tv.elemType) ? fpEqual(e.val, *lit)
+                                                         : e.val.eq(*lit));
+          preconds.push_back(eq);
         }
       }
     }

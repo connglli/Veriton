@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FP8E4M3FN.h"
 #include "veriton/Semantics.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -227,6 +228,8 @@ inline Z3Expr apIntToBV(Z3Ctx &ctx, const llvm::APInt &ap) {
 }
 
 inline Z3Expr apFloatToFP(Z3Ctx &ctx, const llvm::APFloat &apf, mlir::Type ty) {
+  if (isFP8E4M3FN(ty))
+    return apIntToBV(ctx, apf.bitcastToAPInt());
   auto sortOpt = mlirScalarToZ3Sort(ctx, ty);
   assert(sortOpt && sortOpt->isFP());
   return ctx.fpFromBV(apIntToBV(ctx, apf.bitcastToAPInt()), *sortOpt);
@@ -342,9 +345,25 @@ struct ExecContext {
 
   template <typename Fn>
   bool runFPBinOp(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+    Z3Ctx &c = ctx();
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+    if (isFP8E4M3FN(a.elemType)) {
+      Z3Sort f32 = c.fpSort(8, 24);
+      auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+        Z3Expr fa = fp8E4M3FNToSort(c, c.rne(), ea.val, f32);
+        Z3Expr fb = fp8E4M3FNToSort(c, c.rne(), eb.val, f32);
+        Z3Expr rf32 = fn(fa, fb);
+        Z3Expr r8 = fpToFP8E4M3FN(c, c.rne(), rf32);
+        Z3Expr np = ea.np.land(eb.np);
+        checkFMF2(op, fmf, fa, fb, fp8E4M3FNToF16(c, r8), np);
+        std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(c, r8)) : std::nullopt;
+        return Elem{r8, np, std::nullopt, az};
+      });
+      setRes(op, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
+      return true;
+    }
     auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
       Z3Expr r = fn(ea.val, eb.val);
       Z3Expr np = ea.np.land(eb.np);
@@ -362,6 +381,31 @@ struct ExecContext {
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+    if (isFP8E4M3FN(a.elemType)) {
+      auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+        Z3Expr x = fp8E4M3FNToF16(c, ea.val);
+        Z3Expr y = fp8E4M3FNToF16(c, eb.val);
+        Z3Expr r16 = fn(x, y);
+        Z3Expr r8 = fpToFP8E4M3FN(c, c.rne(), r16);
+        Z3Expr np = ea.np.land(eb.np);
+        checkFMF2(op, fmf, x, y, r16, np);
+        std::optional<Z3Expr> az;
+        if (hasNsz || ea.anyZero || eb.anyZero) {
+          Z3Expr azA = elemAnyZero(c, ea);
+          Z3Expr azB = elemAnyZero(c, eb);
+          Z3Expr aZ = fp8E4M3FNIsZero(c, ea.val);
+          Z3Expr bZ = fp8E4M3FNIsZero(c, eb.val);
+          Z3Expr bothZ = aZ.land(bZ);
+          Z3Expr oppSignZ = bothZ.land(fp8E4M3FNIsNeg(c, ea.val).eq(fp8E4M3FNIsNeg(c, eb.val)).lnot());
+          az = fp8E4M3FNIsZero(c, r8).land(
+              c.ite(bothZ, azA.lor(azB).lor(hasNsz ? oppSignZ : c.boolVal(false)),
+                    c.ite(aZ, azA, azB)));
+        }
+        return Elem{r8, np, std::nullopt, az};
+      });
+      setRes(op, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
+      return true;
+    }
     auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
       const Z3Expr &x = ea.val;
       const Z3Expr &y = eb.val;

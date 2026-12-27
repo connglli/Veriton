@@ -31,6 +31,7 @@ inline const llvm::fltSemantics &fpSem(mlir::Type ty) {
   if (mlir::isa<mlir::Float32Type>(ty)) return llvm::APFloat::IEEEsingle();
   if (mlir::isa<mlir::Float64Type>(ty)) return llvm::APFloat::IEEEdouble();
   if (mlir::isa<mlir::Float8E5M2Type>(ty)) return llvm::APFloat::Float8E5M2();
+  if (mlir::isa<mlir::Float8E4M3FNType>(ty)) return llvm::APFloat::Float8E4M3FN();
   return llvm::APFloat::IEEEsingle();
 }
 

@@ -32,6 +32,8 @@ std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, Type ty, unsigned ptrBits) 
     return ctx.fpSort(11, 53);
   if (isa<Float8E5M2Type>(ty))
     return ctx.fpSort(5, 3);
+  if (isa<Float8E4M3FNType>(ty))
+    return ctx.bvSort(8);
   return std::nullopt;
 }
 
