@@ -43,7 +43,7 @@ struct SharedEnv {
   Z3Expr numProgs[3];
   std::map<std::string, Z3_func_decl> ufns;
 
-  explicit SharedEnv(Z3Ctx &c, bool allowPoisonInput = true);
+  explicit SharedEnv(Z3Ctx &c, const GlobalMemConfig &memCfg = {});
   Z3_func_decl getUF(const std::string &name, const std::vector<Z3Sort> &dom, const Z3Sort &rng);
 };
 

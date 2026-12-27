@@ -180,7 +180,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     return {VerifyStatus::Error, "Return count mismatch", {}, elapsed()};
 
   Z3Ctx ctx;
-  SharedEnv shared(ctx, opts.allowPoisonInput);
+  GlobalMemConfig memCfg = analyzeGlobalMem({srcFunc, tgtFunc}, opts.allowPoisonInput);
+  SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
   for (int i = 0; i < 3; ++i) {
     Z3Expr z = ctx.bvVal(0, 32);
@@ -356,7 +357,9 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       continue;
 
     Z3Ctx ctx;
-    SharedEnv shared(ctx);
+    GlobalMemConfig memCfg;
+    memCfg.allowPoisonInput = opts.allowPoisonInput;
+    SharedEnv shared(ctx, memCfg);
     std::vector<Z3Expr> preconds;
     for (int i = 0; i < 3; ++i) {
       Z3Expr z = ctx.bvVal(0, 32);
@@ -591,7 +594,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   }
 
   Z3Ctx ctx;
-  SharedEnv shared(ctx, opts.allowPoisonInput);
+  GlobalMemConfig memCfg = analyzeGlobalMem({funcOp}, opts.allowPoisonInput);
+  SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
   for (int i = 0; i < 3; ++i) {
     Z3Expr z = ctx.bvVal(0, 32);

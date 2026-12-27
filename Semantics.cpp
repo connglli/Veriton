@@ -112,8 +112,8 @@ TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const Tenso
   return out;
 }
 
-SharedEnv::SharedEnv(Z3Ctx &c, bool allowPoisonInput)
-    : ctx(c), mem(c, allowPoisonInput) {
+SharedEnv::SharedEnv(Z3Ctx &c, const GlobalMemConfig &memCfg)
+    : ctx(c), mem(c, memCfg) {
   for (int i = 0; i < 3; ++i) {
     progId[i] = ctx.constVar("pid_" + std::to_string(i), ctx.bvSort(32));
     numProgs[i] = ctx.constVar("nprog_" + std::to_string(i), ctx.bvSort(32));

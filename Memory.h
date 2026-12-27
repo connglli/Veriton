@@ -2,6 +2,7 @@
 
 #include "Common.h"
 #include "Z3Wrap.h"
+#include "mlir/IR/Operation.h"
 #include "mlir/IR/Types.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -85,21 +86,33 @@ struct PendingAsyncCopy {
 };
 
 struct WrittenRange {
-  Z3Expr addr;
-  unsigned nbytes;
+  Z3Expr baseSlot;
+  unsigned nSlots;
   Z3Expr active;
 };
 
-// Shared initial global memory state and byte-level read/write permissions.
+struct GlobalMemConfig {
+  bool allowPoisonInput = true;
+  unsigned granularity = 1; // power of 2 in {1, 2, 4, 8} bytes per global memory slot
+};
+
+// Statically analyze functions to pick the largest sound power-of-two global
+// memory slot granularity (1, 2, 4, or 8 bytes) with zero aliasing loss.
+GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<mlir::Operation *> funcs,
+                                 bool allowPoisonInput);
+
+// Shared initial global memory state and slot-level read/write permissions.
 // Shared between src and tgt during translation validation.
 struct GlobalMemEnv {
   Z3Ctx &ctx;
-  Z3Expr initMem;    // Array(bv64, bv8): initial global bytes
-  Z3Expr initMemNp;  // Array(bv64, bool): initial per-byte non-poison flags
-  Z3Expr validRead;  // Array(bv64, bool): byte-level read permissions
-  Z3Expr validWrite; // Array(bv64, bool): byte-level write permissions
+  unsigned granularity = 1; // bytes per memory slot (1, 2, 4, or 8)
+  unsigned granShift = 0;   // log2(granularity)
+  Z3Expr initMem;           // Array(bv(64 - granShift), bv(8 * granularity))
+  Z3Expr initMemNp;         // Array(bv(64 - granShift), bool)
+  Z3Expr validRead;         // Array(bv(64 - granShift), bool)
+  Z3Expr validWrite;        // Array(bv(64 - granShift), bool)
 
-  explicit GlobalMemEnv(Z3Ctx &c, bool allowPoisonInput = true);
+  explicit GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg = {});
 };
 
 struct MemorySnapshot {
