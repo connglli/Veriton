@@ -1,0 +1,3 @@
+# Verify 2-file mode on both veriton-tv and veriton-eval
+# RUN: %veriton-tv %S/../tv/pass_canonicalize_ok.mlir %S/../tv/pass_canonicalize_ok.mlir | grep -q "Transformation seems to be correct!"
+# RUN: %veriton-eval --arg=0=9 %S/../tv/pass_canonicalize_ok.mlir %S/../tv/pass_canonicalize_ok.mlir | grep -q "DISAGREE_EQUAL"

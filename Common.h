@@ -1,0 +1,57 @@
+#pragma once
+
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/Types.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace veriton {
+
+//===----------------------------------------------------------------------===//
+// Shared zero-Z3 MLIR / CLI utilities (used by veriton-tv, veriton-exec, veriton-eval)
+//===----------------------------------------------------------------------===//
+
+mlir::OwningOpRef<mlir::ModuleOp> parseMLIRFile(mlir::MLIRContext &ctx,
+                                                llvm::StringRef path,
+                                                std::string &errOut);
+
+mlir::Operation *findFuncByName(mlir::ModuleOp mod, llvm::StringRef name);
+
+std::vector<std::pair<std::string, mlir::Operation *>>
+listDefinedFuncs(mlir::ModuleOp mod, llvm::StringRef filter = "");
+
+// Runs an MLIR pass pipeline on `mod` (stripping an outer `builtin.module(...)`
+// wrapper if present) and verifies the resulting module.
+// Returns true iff pipeline ran and MLIR verification succeeded.
+bool runPassPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mod,
+                     llvm::StringRef pipeline, std::string &errOut,
+                     bool &verifierFailed);
+
+// Parses `--arg=<idx>=<val>` entries into a map.
+bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs,
+                         std::map<unsigned, std::string> &out,
+                         std::string &errOut);
+
+//===----------------------------------------------------------------------===//
+// Shared scalar / tensor shape & indexing helpers
+//===----------------------------------------------------------------------===//
+
+mlir::Type getElemType(mlir::Type ty);
+llvm::SmallVector<int64_t, 4> getShapeVec(mlir::Type ty);
+size_t numelFromShape(llvm::ArrayRef<int64_t> shape);
+void coordsFromFlat(size_t flat, llvm::ArrayRef<int64_t> shape,
+                    llvm::SmallVectorImpl<int64_t> &coords);
+size_t flatFromCoords(llvm::ArrayRef<int64_t> coords,
+                      llvm::ArrayRef<int64_t> shape);
+unsigned mlirScalarBitWidth(mlir::Type ty);
+unsigned mlirScalarByteWidth(mlir::Type ty);
+
+} // namespace veriton

@@ -1,0 +1,73 @@
+cmake_minimum_required(VERSION 3.20)
+project(veriton LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Path to a CMake file exporting TRITON_TOOL_INCLUDE_DIRS, TRITON_TOOL_DEFINES,
+# TRITON_TOOL_OBJECTS, TRITON_TOOL_LINK_LIBS (and optionally Z3_* variables).
+set(TRITON_LINK_CMAKE "" CACHE FILEPATH "Path to triton_link.cmake generated from a Triton build")
+
+if(NOT TRITON_LINK_CMAKE OR NOT EXISTS "${TRITON_LINK_CMAKE}")
+  message(FATAL_ERROR
+    "TRITON_LINK_CMAKE not found. Pass -DTRITON_LINK_CMAKE=/path/to/triton_link.cmake "
+    "(see README.md for instructions on generating it from a Triton build).")
+endif()
+
+include("${TRITON_LINK_CMAKE}")
+
+if(NOT Z3_INCLUDE_DIR)
+  find_path(Z3_INCLUDE_DIR NAMES z3.h)
+endif()
+if(NOT Z3_LIBRARY)
+  find_library(Z3_LIBRARY NAMES z3)
+endif()
+if(NOT Z3_INCLUDE_DIR OR NOT Z3_LIBRARY)
+  message(FATAL_ERROR "Z3 headers/library not found. Set -DZ3_INCLUDE_DIR=... -DZ3_LIBRARY=...")
+endif()
+
+if(NOT Z3_LIB_DIR)
+  get_filename_component(Z3_LIB_DIR "${Z3_LIBRARY}" DIRECTORY)
+endif()
+
+# Shared zero-Z3 MLIR / CLI helpers (compiled once, used by all three tools)
+add_library(veriton_common OBJECT Common.cpp)
+target_include_directories(veriton_common PRIVATE ${TRITON_TOOL_INCLUDE_DIRS})
+target_compile_definitions(veriton_common PRIVATE ${TRITON_TOOL_DEFINES})
+target_compile_options(veriton_common PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
+
+# Shared Z3 symbolic semantics & verification engine (compiled once, used by veriton-tv & veriton-exec)
+add_library(veriton_smt OBJECT Semantics.cpp Verifier.cpp)
+target_include_directories(veriton_smt PRIVATE ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
+target_compile_definitions(veriton_smt PRIVATE ${TRITON_TOOL_DEFINES})
+target_compile_options(veriton_smt PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
+
+function(add_veriton_tool name src use_smt)
+  if(use_smt)
+    add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common> $<TARGET_OBJECTS:veriton_smt>)
+    target_include_directories(${name} PRIVATE ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
+    target_link_options(${name} PRIVATE -fuse-ld=lld "-Wl,-rpath,${Z3_LIB_DIR}")
+    target_link_libraries(${name} PRIVATE ${TRITON_TOOL_OBJECTS} ${TRITON_TOOL_LINK_LIBS} ${Z3_LIBRARY})
+  else()
+    add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common>)
+    target_include_directories(${name} PRIVATE ${TRITON_TOOL_INCLUDE_DIRS})
+    target_link_options(${name} PRIVATE -fuse-ld=lld)
+    target_link_libraries(${name} PRIVATE ${TRITON_TOOL_OBJECTS} ${TRITON_TOOL_LINK_LIBS})
+  endif()
+  target_compile_definitions(${name} PRIVATE ${TRITON_TOOL_DEFINES})
+  target_compile_options(${name} PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
+endfunction()
+
+add_veriton_tool(veriton-tv   veriton-tv.cpp   ON)
+add_veriton_tool(veriton-exec veriton-exec.cpp ON)
+add_veriton_tool(veriton-eval veriton-eval.cpp OFF)
+
+find_program(LIT_EXECUTABLE NAMES lit llvm-lit)
+if(LIT_EXECUTABLE)
+  add_custom_target(check-veriton
+    COMMAND ${CMAKE_COMMAND} -E env VERITON_BUILD_DIR=${CMAKE_BINARY_DIR}
+            ${LIT_EXECUTABLE} -v ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    DEPENDS veriton-tv veriton-exec veriton-eval
+    COMMENT "Running Veriton lit regression suite"
+  )
+endif()

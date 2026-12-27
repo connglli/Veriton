@@ -1,0 +1,173 @@
+#include "Common.h"
+
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Parser/Parser.h"
+#include "mlir/Pass/PassManager.h"
+#include "mlir/Pass/PassRegistry.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SourceMgr.h"
+
+#include <algorithm>
+
+using namespace mlir;
+
+namespace veriton {
+
+OwningOpRef<ModuleOp> parseMLIRFile(MLIRContext &ctx, llvm::StringRef path,
+                                    std::string &errOut) {
+  auto bufOrErr = llvm::MemoryBuffer::getFileOrSTDIN(path);
+  if (!bufOrErr) {
+    errOut = "Cannot open " + path.str() + ": " + bufOrErr.getError().message();
+    return nullptr;
+  }
+  llvm::SourceMgr sm;
+  sm.AddNewSourceBuffer(std::move(*bufOrErr), llvm::SMLoc());
+  auto mod = parseSourceFile<ModuleOp>(sm, &ctx);
+  if (!mod)
+    errOut = "Failed to parse MLIR file: " + path.str();
+  return mod;
+}
+
+Operation *findFuncByName(ModuleOp mod, llvm::StringRef name) {
+  for (Operation &op : mod.getBody()->getOperations()) {
+    if (auto sym = dyn_cast<SymbolOpInterface>(op)) {
+      if (sym.getName() == name && isa<FunctionOpInterface>(op))
+        return &op;
+    }
+  }
+  return nullptr;
+}
+
+std::vector<std::pair<std::string, Operation *>>
+listDefinedFuncs(ModuleOp mod, llvm::StringRef filter) {
+  std::vector<std::pair<std::string, Operation *>> out;
+  for (Operation &op : mod.getBody()->getOperations()) {
+    auto sym = dyn_cast<SymbolOpInterface>(op);
+    auto fi = dyn_cast<FunctionOpInterface>(op);
+    if (!sym || !fi || fi.isExternal())
+      continue;
+    if (!filter.empty() && sym.getName() != filter)
+      continue;
+    out.emplace_back(sym.getName().str(), &op);
+  }
+  return out;
+}
+
+bool runPassPipeline(MLIRContext &ctx, ModuleOp mod, llvm::StringRef pipeline,
+                     std::string &errOut, bool &verifierFailed) {
+  verifierFailed = false;
+  PassManager pm(&ctx);
+  std::string pipe = pipeline.str();
+
+  // PassManager is already anchored on builtin.module; strip an outer
+  // builtin.module(...) wrapper if the caller passed triton-opt syntax.
+  const std::string prefix = "builtin.module(";
+  if (pipe.rfind(prefix, 0) == 0 && pipe.size() > prefix.size() && pipe.back() == ')') {
+    int depth = 0;
+    bool wrapsAll = true;
+    for (size_t i = prefix.size() - 1; i < pipe.size(); ++i) {
+      if (pipe[i] == '(') ++depth;
+      else if (pipe[i] == ')') {
+        --depth;
+        if (depth == 0 && i + 1 != pipe.size()) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (wrapsAll)
+      pipe = pipe.substr(prefix.size(), pipe.size() - prefix.size() - 1);
+  }
+
+  if (failed(parsePassPipeline(pipe, pm))) {
+    errOut = "Failed to parse pass pipeline: " + pipe;
+    return false;
+  }
+  if (failed(pm.run(mod))) {
+    errOut = "Pass pipeline failed on module!";
+    return false;
+  }
+  if (failed(verify(mod))) {
+    verifierFailed = true;
+    errOut = "Pass pipeline produced invalid MLIR (verifier failure)!";
+    return false;
+  }
+  return true;
+}
+
+bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs,
+                         std::map<unsigned, std::string> &out,
+                         std::string &errOut) {
+  for (const std::string &a : rawArgs) {
+    auto pos = a.find('=');
+    if (pos == std::string::npos || pos == 0) {
+      errOut = "Expected --arg=<idx>=<val>, got: " + a;
+      return false;
+    }
+    out[static_cast<unsigned>(std::stoul(a.substr(0, pos)))] = a.substr(pos + 1);
+  }
+  return true;
+}
+
+Type getElemType(Type ty) {
+  if (auto st = dyn_cast<ShapedType>(ty))
+    return st.getElementType();
+  return ty;
+}
+
+llvm::SmallVector<int64_t, 4> getShapeVec(Type ty) {
+  llvm::SmallVector<int64_t, 4> res;
+  if (auto st = dyn_cast<ShapedType>(ty)) {
+    for (int64_t d : st.getShape())
+      res.push_back(d);
+  }
+  return res;
+}
+
+size_t numelFromShape(llvm::ArrayRef<int64_t> shape) {
+  size_t n = 1;
+  for (int64_t d : shape)
+    n *= static_cast<size_t>(d);
+  return n;
+}
+
+void coordsFromFlat(size_t flat, llvm::ArrayRef<int64_t> shape,
+                    llvm::SmallVectorImpl<int64_t> &coords) {
+  coords.assign(shape.size(), 0);
+  size_t rem = flat;
+  for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
+    coords[d] = static_cast<int64_t>(rem % static_cast<size_t>(shape[d]));
+    rem /= static_cast<size_t>(shape[d]);
+  }
+}
+
+size_t flatFromCoords(llvm::ArrayRef<int64_t> coords,
+                      llvm::ArrayRef<int64_t> shape) {
+  size_t idx = 0;
+  size_t stride = 1;
+  for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
+    idx += static_cast<size_t>(coords[d]) * stride;
+    stride *= static_cast<size_t>(shape[d]);
+  }
+  return idx;
+}
+
+unsigned mlirScalarBitWidth(Type ty) {
+  if (isa<IndexType>(ty) || isa<triton::PointerType>(ty))
+    return 64;
+  if (auto it = dyn_cast<IntegerType>(ty))
+    return it.getWidth();
+  if (auto ft = dyn_cast<FloatType>(ty))
+    return ft.getWidth();
+  return 8;
+}
+
+unsigned mlirScalarByteWidth(Type ty) {
+  unsigned bits = mlirScalarBitWidth(ty);
+  return std::max(1u, (bits + 7) / 8);
+}
+
+} // namespace veriton

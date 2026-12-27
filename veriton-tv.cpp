@@ -1,0 +1,181 @@
+#include "Common.h"
+#include "RegisterTritonDialects.h"
+#include "Verifier.h"
+
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/InitLLVM.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <string>
+#include <vector>
+
+using namespace mlir;
+
+static llvm::cl::OptionCategory VeritonCategory("Veriton Options");
+
+static llvm::cl::list<std::string> InputFiles(llvm::cl::Positional,
+                                              llvm::cl::desc("<input .mlir file(s)>"),
+                                              llvm::cl::OneOrMore,
+                                              llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<std::string> PassesArg(
+    "passes", llvm::cl::desc("MLIR pass pipeline to run on input (e.g. 'triton-combine')"),
+    llvm::cl::init(""), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<std::string> FuncArg(
+    "func", llvm::cl::desc("Verify only the named function"),
+    llvm::cl::init(""), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<unsigned> UnrollArg(
+    "unroll", llvm::cl::desc("Maximum loop unroll depth"),
+    llvm::cl::init(8), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<unsigned> TimeoutArg(
+    "timeout", llvm::cl::desc("Z3 solver timeout in ms"),
+    llvm::cl::init(15000), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<bool> AllowPoisonInput(
+    "allow-poison-input", llvm::cl::desc("Allow poison values on function inputs"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<bool> CheckAxisInfo(
+    "check-axis-info", llvm::cl::desc("Check soundness of Triton's ModuleAxisInfoAnalysis in Z3"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static void printVerifyResult(const std::string &label, const veriton::VerifyResult &res) {
+  llvm::outs() << "----------------------------------------\n";
+  llvm::outs() << "Function: " << label << " (" << llvm::format("%.2f", res.elapsedSec) << "s)\n";
+  switch (res.status) {
+  case veriton::VerifyStatus::Correct:
+    llvm::outs() << res.reason << "\n";
+    break;
+  case veriton::VerifyStatus::Incorrect:
+    llvm::outs() << "Transformation doesn't verify!\n";
+    llvm::outs() << "ERROR: " << res.reason << "\n";
+    if (!res.counterexample.empty()) {
+      llvm::outs() << "Example:\n";
+      for (const auto &[k, v] : res.counterexample)
+        llvm::outs() << "  " << k << " = " << v << "\n";
+    }
+    break;
+  case veriton::VerifyStatus::Unknown:
+    llvm::outs() << "UNKNOWN: " << res.reason << "\n";
+    break;
+  case veriton::VerifyStatus::Error:
+    llvm::outs() << "VERITON_ERROR: " << res.reason << "\n";
+    break;
+  }
+}
+
+int main(int argc, char **argv) {
+  llvm::InitLLVM y(argc, argv);
+
+  DialectRegistry registry;
+  registerTritonDialects(registry);
+
+  llvm::cl::HideUnrelatedOptions(VeritonCategory);
+  llvm::cl::ParseCommandLineOptions(argc, argv, "Veriton: Z3 SMT Translation Validator for Triton MLIR\n");
+
+  MLIRContext ctx(registry);
+  ctx.loadAllAvailableDialects();
+
+  veriton::VerifyOptions opts;
+  opts.maxUnroll = UnrollArg;
+  opts.timeoutMs = TimeoutArg;
+  opts.allowPoisonInput = AllowPoisonInput;
+
+  std::string err;
+
+  // Mode A: Direct AxisInfo soundness check
+  if (CheckAxisInfo) {
+    auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
+    if (!mod) {
+      llvm::errs() << "VERITON_ERROR: " << err << "\n";
+      return 2;
+    }
+    auto res = veriton::verifyAxisInfoSoundness(*mod, opts);
+    llvm::outs() << "----------------------------------------\n";
+    llvm::outs() << "AxisInfo check (" << res.checkedValues << " values, "
+                 << llvm::format("%.2f", res.elapsedSec) << "s)\n";
+    if (res.status == veriton::VerifyStatus::Correct) {
+      llvm::outs() << res.reason << "\n";
+      return 0;
+    }
+    if (res.status == veriton::VerifyStatus::Incorrect) {
+      llvm::outs() << "Transformation doesn't verify!\n";
+      llvm::outs() << "ERROR: " << res.reason << "\n";
+      llvm::outs() << "Op: " << res.offendingOp << "\n";
+      for (const auto &[k, v] : res.counterexample)
+        llvm::outs() << "  " << k << " = " << v << "\n";
+      return 1;
+    }
+    llvm::outs() << "VERITON_ERROR: " << res.reason << "\n";
+    return 2;
+  }
+
+  unsigned nCor = 0, nInc = 0, nUnk = 0, nErr = 0;
+  auto tally = [&](const std::string &lbl, const veriton::VerifyResult &r) {
+    printVerifyResult(lbl, r);
+    switch (r.status) {
+    case veriton::VerifyStatus::Correct: ++nCor; break;
+    case veriton::VerifyStatus::Incorrect: ++nInc; break;
+    case veriton::VerifyStatus::Unknown: ++nUnk; break;
+    case veriton::VerifyStatus::Error: ++nErr; break;
+    }
+  };
+
+  auto verifyPairModules = [&](ModuleOp srcMod, ModuleOp tgtMod) {
+    for (const auto &[nm, sf] : veriton::listDefinedFuncs(srcMod, FuncArg)) {
+      Operation *tf = veriton::findFuncByName(tgtMod, nm);
+      if (!tf) {
+        tally(nm, {veriton::VerifyStatus::Error, "Function missing in tgt", {}, 0.0});
+        continue;
+      }
+      tally(nm, veriton::verifyFunctions(sf, tf, opts));
+    }
+  };
+
+  if (InputFiles.size() == 2) {
+    auto srcMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
+    if (!srcMod) { llvm::errs() << "VERITON_ERROR: " << err << "\n"; return 2; }
+    auto tgtMod = veriton::parseMLIRFile(ctx, InputFiles[1], err);
+    if (!tgtMod) { llvm::errs() << "VERITON_ERROR: " << err << "\n"; return 2; }
+    verifyPairModules(*srcMod, *tgtMod);
+  } else if (!PassesArg.empty()) {
+    auto srcMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
+    if (!srcMod) { llvm::errs() << "VERITON_ERROR: " << err << "\n"; return 2; }
+    OwningOpRef<ModuleOp> tgtMod = cast<ModuleOp>(srcMod->clone());
+    bool verifierFailed = false;
+    if (!veriton::runPassPipeline(ctx, *tgtMod, PassesArg, err, verifierFailed)) {
+      if (verifierFailed) {
+        llvm::outs() << "Transformation doesn't verify!\n";
+        llvm::outs() << "ERROR: " << err << "\n";
+        return 1;
+      }
+      llvm::errs() << "VERITON_ERROR: " << err << "\n";
+      return 2;
+    }
+    verifyPairModules(*srcMod, *tgtMod);
+  } else {
+    auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
+    if (!mod) { llvm::errs() << "VERITON_ERROR: " << err << "\n"; return 2; }
+    Operation *sf = veriton::findFuncByName(*mod, "src");
+    Operation *tf = veriton::findFuncByName(*mod, "tgt");
+    if (!sf || !tf) {
+      llvm::errs() << "VERITON_ERROR: Expected @src and @tgt in " << InputFiles[0] << "\n";
+      return 2;
+    }
+    tally("src => tgt", veriton::verifyFunctions(sf, tf, opts));
+  }
+
+  llvm::outs() << "\nSummary:\n"
+               << "  " << nCor << " correct transformations\n"
+               << "  " << nInc << " incorrect transformations\n"
+               << "  " << nUnk << " failed-to-prove transformations\n"
+               << "  " << nErr << " Veriton errors\n";
+
+  return (nInc > 0 || nErr > 0) ? 1 : 0;
+}

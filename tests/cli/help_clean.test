@@ -1,0 +1,7 @@
+# Verify -h exposes only Veriton's own options (MLIR/LLVM internal flags hidden by default).
+# RUN: %veriton-tv -h | grep -q "Veriton Options:"
+# RUN: %veriton-tv -h | not grep -q "mlir-print-ir"
+# RUN: %veriton-exec -h | grep -q "Veriton-Exec Options:"
+# RUN: %veriton-exec -h | not grep -q "mlir-print-ir"
+# RUN: %veriton-eval -h | grep -q "Veriton-Eval Options:"
+# RUN: %veriton-eval -h | not grep -q "mlir-print-ir"

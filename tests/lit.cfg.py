@@ -1,0 +1,39 @@
+"""LLVM lit configuration for Veriton (portable, zero hardcoded machine paths)."""
+import os
+import shutil
+import sys
+
+tests_dir = os.path.dirname(os.path.abspath(__file__))
+repo_root = os.path.dirname(tests_dir)
+sys.path.insert(0, tests_dir)
+
+from veriton_lit import VeritonTestFormat
+
+build_dir = os.environ.get(
+    "VERITON_BUILD_DIR",
+    getattr(config, "veriton_build_dir", os.path.join(repo_root, "build")),
+)
+
+veriton_tv = os.path.join(build_dir, "veriton-tv")
+veriton_exec = os.path.join(build_dir, "veriton-exec")
+veriton_eval = os.path.join(build_dir, "veriton-eval")
+
+filecheck = os.environ.get("FILECHECK", getattr(config, "filecheck_exe", ""))
+if not filecheck:
+    filecheck = shutil.which("FileCheck") or ""
+
+config.name = "Veriton"
+config.test_format = VeritonTestFormat(
+    veriton_tv=veriton_tv, veriton_exec=veriton_exec, veriton_eval=veriton_eval
+)
+config.suffixes = [".mlir", ".test"]
+config.excludes = ["lit.cfg.py", "veriton_lit.py", "run_tests.sh"]
+config.test_source_root = tests_dir
+config.test_exec_root = os.path.join(build_dir, "test-output")
+
+config.substitutions.append(("%veriton-tv", veriton_tv))
+config.substitutions.append(("%veriton-exec", veriton_exec))
+config.substitutions.append(("%veriton-eval", veriton_eval))
+if filecheck:
+    config.substitutions.append(("%FileCheck", filecheck))
+    config.available_features.add("filecheck")

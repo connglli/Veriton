@@ -1,0 +1,6 @@
+# Invalid pass pipeline and missing input files must cleanly return exit code 2.
+# RUN: bash -c '%veriton-tv --passes=nonexistent-pass %S/../tv/pass_canonicalize_ok.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-eval --passes=nonexistent-pass %S/../tv/pass_canonicalize_ok.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-tv %S/does_not_exist.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-exec %S/does_not_exist.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-eval %S/does_not_exist.mlir >/dev/null 2>&1; test $? -eq 2'

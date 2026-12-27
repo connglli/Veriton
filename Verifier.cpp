@@ -1,0 +1,739 @@
+#include "Verifier.h"
+
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "triton/Analysis/AxisInfo.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <chrono>
+#include <limits>
+
+using namespace mlir;
+
+namespace veriton {
+
+namespace {
+
+static Z3Expr fpEqual(const Z3Expr &a, const Z3Expr &b) {
+  return a.fpIsNaN().land(b.fpIsNaN()).lor(a.fpToIEEEBV().eq(b.fpToIEEEBV()));
+}
+
+static Z3Expr fpValueRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt) {
+  Z3Expr bothNan = src.val.fpIsNaN().land(tgt.val.fpIsNaN());
+  Z3Expr exactEq = src.val.fpToIEEEBV().eq(tgt.val.fpToIEEEBV());
+  Z3Expr srcAZ = elemAnyZero(ctx, src);
+  Z3Expr tgtAZ = elemAnyZero(ctx, tgt);
+  Z3Expr zeroAnyOk = srcAZ.land(src.val.fpIsZero()).land(tgt.val.fpIsZero());
+  Z3Expr tgtExactOk = exactEq.land(tgtAZ.land(tgt.val.fpIsZero()).lnot());
+  return bothNan.lor(zeroAnyOk).lor(tgtExactOk);
+}
+
+static Z3Expr elemValRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt, Type ty) {
+  return isa<FloatType>(ty) ? fpValueRefines(ctx, src, tgt) : src.val.eq(tgt.val);
+}
+
+static std::optional<SymVal> makeSymbolicArg(
+    Z3Ctx &ctx, unsigned idx, Type ty, DictionaryAttr argAttrs,
+    bool allowPoisonInput, std::vector<Z3Expr> &preconds,
+    std::string &errOut) {
+  if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(ty)) {
+    errOut = "Unsupported function argument type";
+    return std::nullopt;
+  }
+  llvm::SmallVector<int64_t, 4> shape;
+  Type ety = ty;
+  size_t numel = 1;
+  if (auto st = dyn_cast<ShapedType>(ty)) {
+    for (int64_t d : st.getShape()) {
+      shape.push_back(d);
+      numel *= static_cast<size_t>(d);
+    }
+    ety = st.getElementType();
+  }
+  auto sortOpt = mlirScalarToZ3Sort(ctx, ety);
+  if (!sortOpt) {
+    errOut = "Unsupported function argument type";
+    return std::nullopt;
+  }
+  TensorVal tv{shape, ety, {}};
+  tv.elems.reserve(numel);
+  for (size_t k = 0; k < numel; ++k) {
+    std::string nm = (numel == 1) ? ("arg" + std::to_string(idx))
+                                  : ("arg" + std::to_string(idx) + "_" + std::to_string(k));
+    Z3Expr np = allowPoisonInput ? ctx.constVar(nm + "_np", ctx.boolSort()) : ctx.boolVal(true);
+    if (sortOpt->isFP()) {
+      unsigned bw = mlirScalarBitWidth(ety);
+      Z3Expr rawBV = ctx.constVar(nm + "_bits", ctx.bvSort(bw));
+      Z3Expr v = ctx.fpFromBV(rawBV, *sortOpt);
+      tv.elems.push_back(Elem{v, np, rawBV, std::nullopt});
+    } else {
+      Z3Expr v = ctx.constVar(nm, *sortOpt);
+      tv.elems.push_back(Elem{v, np});
+    }
+  }
+
+  // Honor tt.divisibility / tt.contiguity / tt.constancy arg attributes
+  if (argAttrs && numel == 1 && sortOpt->isBV()) {
+    if (auto divAttr = argAttrs.getAs<IntegerAttr>("tt.divisibility")) {
+      int64_t divK = divAttr.getInt();
+      if (divK > 1) {
+        unsigned bw = sortOpt->bvSize();
+        preconds.push_back(tv.elems[0].val.bvurem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw)));
+      }
+    }
+  }
+  return SymVal{std::move(tv)};
+}
+
+static std::string fmtElem(const Z3Model &m, const Elem &e) {
+  if (m.eval(e.np).isFalse())
+    return "poison";
+  return m.eval(e.val).str();
+}
+
+static std::map<std::string, std::string> extractCex(
+    const Z3Model &m,
+    const std::vector<SymVal> &symArgs,
+    const std::vector<SymVal> &srcRets,
+    const std::vector<SymVal> &tgtRets) {
+  std::map<std::string, std::string> cex;
+  for (size_t i = 0; i < symArgs.size(); ++i) {
+    if (std::holds_alternative<TensorVal>(symArgs[i])) {
+      const auto &tv = std::get<TensorVal>(symArgs[i]);
+      if (tv.numel() == 1) {
+        cex["%arg" + std::to_string(i)] = fmtElem(m, tv.elems[0]);
+      } else {
+        std::string s = "[";
+        size_t lim = std::min<size_t>(tv.numel(), 8);
+        for (size_t k = 0; k < lim; ++k) {
+          if (k) s += ", ";
+          s += fmtElem(m, tv.elems[k]);
+        }
+        if (tv.numel() > lim) s += ", ...";
+        s += "]";
+        cex["%arg" + std::to_string(i)] = s;
+      }
+    }
+  }
+  for (size_t i = 0; i < srcRets.size() && i < tgtRets.size(); ++i) {
+    if (std::holds_alternative<TensorVal>(srcRets[i]) &&
+        std::holds_alternative<TensorVal>(tgtRets[i])) {
+      const auto &sr = std::get<TensorVal>(srcRets[i]);
+      const auto &tr = std::get<TensorVal>(tgtRets[i]);
+      auto fmtTV = [&](const TensorVal &tv) {
+        if (tv.numel() == 1) return fmtElem(m, tv.elems[0]);
+        std::string s = "[";
+        size_t lim = std::min<size_t>(tv.numel(), 8);
+        for (size_t k = 0; k < lim; ++k) {
+          if (k) s += ", ";
+          s += fmtElem(m, tv.elems[k]);
+        }
+        if (tv.numel() > lim) s += ", ...";
+        return s + "]";
+      };
+      cex["src_ret_" + std::to_string(i)] = fmtTV(sr);
+      cex["tgt_ret_" + std::to_string(i)] = fmtTV(tr);
+    }
+  }
+  return cex;
+}
+
+} // namespace
+
+VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
+                             const VerifyOptions &opts) {
+  auto t0 = std::chrono::steady_clock::now();
+  auto elapsed = [&]() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
+
+  auto srcFI = dyn_cast<FunctionOpInterface>(srcFunc);
+  auto tgtFI = dyn_cast<FunctionOpInterface>(tgtFunc);
+  if (!srcFI || !tgtFI)
+    return {VerifyStatus::Error, "Operations are not FunctionOpInterface", {}, elapsed()};
+
+  auto srcArgTys = srcFI.getArgumentTypes();
+  auto tgtArgTys = tgtFI.getArgumentTypes();
+  auto srcResTys = srcFI.getResultTypes();
+  auto tgtResTys = tgtFI.getResultTypes();
+  if (srcArgTys.size() != tgtArgTys.size())
+    return {VerifyStatus::Error, "Argument count mismatch", {}, elapsed()};
+  if (srcResTys.size() != tgtResTys.size())
+    return {VerifyStatus::Error, "Return count mismatch", {}, elapsed()};
+
+  Z3Ctx ctx;
+  SharedEnv shared(ctx, opts.allowPoisonInput);
+  std::vector<Z3Expr> preconds;
+  for (int i = 0; i < 3; ++i) {
+    Z3Expr z = ctx.bvVal(0, 32);
+    preconds.push_back(shared.numProgs[i].bvsgt(z));
+    preconds.push_back(shared.progId[i].bvsge(z).land(shared.progId[i].bvslt(shared.numProgs[i])));
+  }
+
+  std::vector<SymVal> symArgs;
+  std::string errMsg;
+  for (unsigned i = 0; i < srcArgTys.size(); ++i) {
+    auto v = makeSymbolicArg(ctx, i, srcArgTys[i], srcFI.getArgAttrDict(i),
+                             opts.allowPoisonInput, preconds, errMsg);
+    if (!v)
+      return {VerifyStatus::Error, errMsg, {}, elapsed()};
+    symArgs.push_back(std::move(*v));
+  }
+
+  SymState srcSt(shared, opts.maxUnroll, "src");
+  SymState tgtSt(shared, opts.maxUnroll, "tgt");
+  // Strengthening tt.divisibility on @tgt adds a stricter precondition (UB when violated).
+  for (unsigned i = 0; i < tgtArgTys.size(); ++i) {
+    DictionaryAttr tgtAttrs = tgtFI.getArgAttrDict(i);
+    if (!tgtAttrs || !std::holds_alternative<TensorVal>(symArgs[i]))
+      continue;
+    const auto &tv = std::get<TensorVal>(symArgs[i]);
+    if (tv.numel() == 1 && !isa<FloatType>(tv.elemType)) {
+      if (auto divAttr = tgtAttrs.getAs<IntegerAttr>("tt.divisibility")) {
+        int64_t divK = divAttr.getInt();
+        if (divK > 1) {
+          unsigned bw = tv.elems[0].val.bvSize();
+          tgtSt.addUB(tv.elems[0].np.land(
+              tv.elems[0].val.bvurem(ctx.bvVal(divK, bw)).ne(ctx.bvVal(0, bw))));
+        }
+      }
+    }
+  }
+  std::vector<SymVal> srcRets, tgtRets;
+  if (!SymbolicExecutor(srcSt).execFunction(srcFunc, symArgs, srcRets))
+    return {VerifyStatus::Error, "src: " + srcSt.errorMsg, {}, elapsed()};
+  if (!SymbolicExecutor(tgtSt).execFunction(tgtFunc, symArgs, tgtRets))
+    return {VerifyStatus::Error, "tgt: " + tgtSt.errorMsg, {}, elapsed()};
+
+  if (!srcSt.approxs.empty() || !tgtSt.approxs.empty()) {
+    std::string msg = "Approximations used:";
+    for (const auto &a : srcSt.approxs) msg += " " + a;
+    for (const auto &a : tgtSt.approxs) msg += " " + a;
+    return {VerifyStatus::Unknown, msg, {}, elapsed()};
+  }
+
+  Z3Solver solver(ctx, opts.timeoutMs);
+  for (const auto &p : preconds)
+    solver.add(p);
+  // #sink-safe unroll guard: both sides must finish within maxUnroll
+  solver.add(srcSt.hitUnrollBound.lnot());
+  solver.add(tgtSt.hitUnrollBound.lnot());
+  solver.add(srcSt.ub.lnot());
+
+  // Check 1: Target UB
+  solver.push();
+  solver.add(tgtSt.ub);
+  Z3_lbool rUB = solver.check();
+  if (rUB == Z3_L_TRUE) {
+    auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
+    return {VerifyStatus::Incorrect, "Source is more defined than target (target triggered UB)", std::move(cex), elapsed()};
+  }
+  solver.pop();
+  if (rUB == Z3_L_UNDEF)
+    return {VerifyStatus::Unknown, "Solver unknown on UB: " + solver.reasonUnknown(), {}, elapsed()};
+
+  // Check 2: Return values (single combined query for speed; if a value mismatch is found
+  // and poison mismatch is syntactically possible, briefly probe poison first to match Alive2 priority).
+  if (!srcRets.empty()) {
+    std::vector<Z3Expr> viols;
+    std::vector<Z3Expr> poisonViols;
+    for (size_t i = 0; i < srcRets.size(); ++i) {
+      if (std::holds_alternative<TensorVal>(srcRets[i]) &&
+          std::holds_alternative<TensorVal>(tgtRets[i])) {
+        const auto &sr = std::get<TensorVal>(srcRets[i]);
+        const auto &tr = std::get<TensorVal>(tgtRets[i]);
+        if (sr.numel() != tr.numel())
+          return {VerifyStatus::Incorrect, "Return element count mismatch", {}, elapsed()};
+        for (size_t k = 0; k < sr.numel(); ++k) {
+          Z3Expr pViol = sr.elems[k].np.land(tr.elems[k].np.lnot());
+          Z3Expr vViol = sr.elems[k].np.land(tr.elems[k].np)
+                             .land(elemValRefines(ctx, sr.elems[k], tr.elems[k], sr.elemType).lnot());
+          poisonViols.push_back(pViol);
+          viols.push_back(pViol.lor(vViol));
+        }
+      }
+    }
+    if (!viols.empty()) {
+      solver.push();
+      solver.add(ctx.mkOr(viols));
+      Z3_lbool rVal = solver.check();
+      if (rVal == Z3_L_TRUE) {
+        Z3Model m = solver.model();
+        auto cex = extractCex(m, symArgs, srcRets, tgtRets);
+        bool isPoison = false;
+        for (size_t i = 0; i < srcRets.size(); ++i) {
+          if (std::holds_alternative<TensorVal>(srcRets[i])) {
+            const auto &sr = std::get<TensorVal>(srcRets[i]);
+            const auto &tr = std::get<TensorVal>(tgtRets[i]);
+            for (size_t k = 0; k < sr.numel(); ++k)
+              if (m.eval(sr.elems[k].np).isTrue() && m.eval(tr.elems[k].np).isFalse())
+                isPoison = true;
+          }
+        }
+        solver.pop();
+        if (!isPoison) {
+          Z3Expr anyPoison = ctx.mkOr(poisonViols);
+          if (!anyPoison.isFalse()) {
+            solver.push();
+            solver.setTimeout(std::min<unsigned>(opts.timeoutMs, 500));
+            solver.add(anyPoison);
+            if (solver.check() == Z3_L_TRUE) {
+              cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
+              isPoison = true;
+            }
+            solver.pop();
+            solver.setTimeout(opts.timeoutMs);
+          }
+        }
+        return {VerifyStatus::Incorrect,
+                isPoison ? "Target is more poisonous than source" : "Value mismatch",
+                std::move(cex), elapsed()};
+      }
+      solver.pop();
+      if (rVal == Z3_L_UNDEF)
+        return {VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown(), {}, elapsed()};
+    }
+  }
+
+  // Check 3: Global memory
+  if (opts.checkMemory && (!srcSt.writtenAddrs.empty() || !tgtSt.writtenAddrs.empty())) {
+    Z3Expr probe = ctx.constVar("mem_probe_addr", ctx.bvSort(64));
+    std::vector<Z3Expr> writtenConds;
+    auto addRanges = [&](const std::vector<WrittenRange> &rs) {
+      for (const auto &r : rs) {
+        for (unsigned k = 0; k < r.nbytes; ++k) {
+          Z3Expr a = (k == 0) ? r.addr : r.addr.bvadd(ctx.bvVal(k, 64));
+          writtenConds.push_back(r.active.land(probe.eq(a)));
+        }
+      }
+    };
+    addRanges(srcSt.writtenAddrs);
+    addRanges(tgtSt.writtenAddrs);
+
+    Z3Expr sb = srcSt.mem.select(probe);
+    Z3Expr tb = tgtSt.mem.select(probe);
+    Z3Expr snp = srcSt.memNp.select(probe);
+    Z3Expr tnp = tgtSt.memNp.select(probe);
+    Z3Expr mismatch = ctx.mkOr(writtenConds).land(snp).land(tnp.lnot().lor(sb.ne(tb)));
+
+    solver.push();
+    solver.add(mismatch);
+    Z3_lbool rMem = solver.check();
+    if (rMem == Z3_L_TRUE) {
+      Z3Model m = solver.model();
+      auto cex = extractCex(m, symArgs, srcRets, tgtRets);
+      cex["mem_probe_addr"] = m.eval(probe).str();
+      cex["src_mem_byte"] = m.eval(sb).str();
+      cex["tgt_mem_byte"] = m.eval(tb).str();
+      cex["tgt_mem_np"] = m.eval(tnp).str();
+      return {VerifyStatus::Incorrect, "Mismatch in global memory", std::move(cex), elapsed()};
+    }
+    solver.pop();
+    if (rMem == Z3_L_UNDEF)
+      return {VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown(), {}, elapsed()};
+  }
+
+  return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};
+}
+
+//===----------------------------------------------------------------------===//
+// Direct Triton ModuleAxisInfoAnalysis Soundness Verification in Z3
+//===----------------------------------------------------------------------===//
+
+AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &opts) {
+  auto t0 = std::chrono::steady_clock::now();
+  auto elapsed = [&]() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
+
+  triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
+  unsigned checked = 0;
+
+  for (Operation &topOp : mod.getBody()->getOperations()) {
+    auto fi = dyn_cast<FunctionOpInterface>(topOp);
+    if (!fi || fi.isExternal())
+      continue;
+
+    Z3Ctx ctx;
+    SharedEnv shared(ctx);
+    std::vector<Z3Expr> preconds;
+    for (int i = 0; i < 3; ++i) {
+      Z3Expr z = ctx.bvVal(0, 32);
+      preconds.push_back(shared.numProgs[i].bvsgt(z));
+      preconds.push_back(shared.progId[i].bvsge(z).land(shared.progId[i].bvslt(shared.numProgs[i])));
+    }
+    std::vector<SymVal> symArgs;
+    std::string errMsg;
+    for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
+      auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], fi.getArgAttrDict(i),
+                               opts.allowPoisonInput, preconds, errMsg);
+      if (!v)
+        return {VerifyStatus::Error, errMsg, "", {}, checked, elapsed()};
+      symArgs.push_back(std::move(*v));
+    }
+
+    SymState st(shared, opts.maxUnroll, "ai");
+    std::vector<SymVal> rets;
+    llvm::DenseMap<Value, SymVal> recorded;
+    if (!SymbolicExecutor(st).execFunction(&topOp, symArgs, rets, &recorded))
+      return {VerifyStatus::Error, st.errorMsg, "", {}, checked, elapsed()};
+
+    Z3Solver solver(ctx, opts.timeoutMs);
+    for (const auto &p : preconds)
+      solver.add(p);
+    solver.add(st.hitUnrollBound.lnot());
+    solver.add(st.ub.lnot());
+
+    // Verify every recorded integer / pointer SSA value against AxisInfo
+    for (auto &[val, sym] : recorded) {
+      if (!std::holds_alternative<TensorVal>(sym))
+        continue;
+      const auto &tv = std::get<TensorVal>(sym);
+      if (!isa<IntegerType, IndexType, triton::PointerType>(tv.elemType))
+        continue;
+      auto *ai = axisAnalysis.getAxisInfo(val);
+      if (!ai || ai->getRank() == 0)
+        continue;
+
+      unsigned bw = mlirScalarBitWidth(tv.elemType);
+      // Skip pointer byte-stride subtlety for contiguity unless pointee is known
+      unsigned ptrStride = 1;
+      if (auto pt = dyn_cast<triton::PointerType>(tv.elemType))
+        ptrStride = mlirScalarByteWidth(pt.getPointeeType());
+
+      llvm::SmallVector<int64_t, 4> shape = tv.shape;
+      if (shape.empty())
+        shape.push_back(1);
+      if (static_cast<int>(shape.size()) != ai->getRank())
+        continue;
+
+      std::vector<Z3Expr> viols;
+      std::vector<std::string> violDesc;
+
+      // 1. Check constantValue
+      if (auto cv = ai->getConstantValue()) {
+        Z3Expr expVal = (cv->getBitWidth() <= 64)
+                            ? ctx.bvVal(cv->getZExtValue(), bw)
+                            : ctx.bvVal(0, bw);
+        for (size_t i = 0; i < tv.numel(); ++i)
+          viols.push_back(tv.elems[i].np.land(tv.elems[i].val.ne(expVal)));
+      }
+
+      // Compute strides for coordinate indexing
+      size_t rank = shape.size();
+      llvm::SmallVector<size_t, 4> strides(rank, 1);
+      for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
+        strides[d] = strides[d + 1] * static_cast<size_t>(shape[d + 1]);
+
+      // 2. Check contiguity, divisibility, and constancy per dimension
+      for (size_t d = 0; d < rank; ++d) {
+        int64_t cont = ai->getContiguity(d);
+        int64_t div = ai->getDivisibility(d);
+        int64_t cons = ai->getConstancy(d);
+        int64_t dimSz = shape[d];
+
+        // Iterate over all base coordinates along non-d dimensions
+        for (size_t f = 0; f < tv.numel(); ++f) {
+          int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(dimSz));
+
+          // Contiguity: within group [g*cont .. (g+1)*cont - 1], elem[cd] == elem[g*cont] + (cd - g*cont)*ptrStride
+          if (cont > 1 && (cd % cont) != 0) {
+            int64_t baseCd = cd - (cd % cont);
+            size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
+            uint64_t delta = static_cast<uint64_t>(cd - baseCd) * ptrStride;
+            Z3Expr expected = tv.elems[baseF].val.bvadd(ctx.bvVal(delta, bw));
+            viols.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(expected)));
+          }
+
+          // Divisibility: at group start (cd % cont == 0), elem % div == 0.
+          // Note: Triton's AxisInfo tracks pointer divisibility in BYTES (not elements).
+          if (div > 1 && (cd % cont) == 0) {
+            uint64_t modVal = static_cast<uint64_t>(div);
+            if (bw >= 64 || modVal < (1ULL << bw)) {
+              Z3Expr rem = tv.elems[f].val.bvurem(ctx.bvVal(modVal, bw));
+              viols.push_back(tv.elems[f].np.land(rem.ne(ctx.bvVal(0, bw))));
+            }
+          }
+
+          // Constancy: within group [g*cons .. (g+1)*cons - 1], elem[cd] == elem[g*cons]
+          if (cons > 1 && (cd % cons) != 0) {
+            int64_t baseCd = cd - (cd % cons);
+            size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
+            viols.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(tv.elems[baseF].val)));
+          }
+        }
+      }
+
+      if (viols.empty())
+        continue;
+      ++checked;
+
+      solver.push();
+      solver.add(ctx.mkOr(viols));
+      Z3_lbool res = solver.check();
+      if (res == Z3_L_TRUE) {
+        Z3Model m = solver.model();
+        auto cex = extractCex(m, symArgs, {}, {});
+        std::string opStr, aiStr;
+        {
+          llvm::raw_string_ostream os(opStr);
+          if (Operation *def = val.getDefiningOp())
+            def->print(os);
+          else
+            val.print(os);
+        }
+        {
+          llvm::raw_string_ostream os(aiStr);
+          ai->print(os);
+        }
+        cex["claimed_axis_info"] = aiStr;
+        // Print concrete tensor value
+        std::string tvStr = "[";
+        for (size_t k = 0; k < std::min<size_t>(tv.numel(), 16); ++k) {
+          if (k) tvStr += ", ";
+          tvStr += fmtElem(m, tv.elems[k]);
+        }
+        if (tv.numel() > 16) tvStr += ", ...";
+        tvStr += "]";
+        cex["concrete_value"] = tvStr;
+        return {VerifyStatus::Incorrect,
+                "Unsound AxisInfo claimed: " + aiStr,
+                opStr, std::move(cex), checked, elapsed()};
+      }
+      solver.pop();
+    }
+  }
+
+  return {VerifyStatus::Correct, "All checked AxisInfo facts are sound!", "", {}, checked, elapsed()};
+}
+
+//===----------------------------------------------------------------------===//
+// Symbolic Single-Function Execution in Z3 (veriton-exec, akin to alive-exec)
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+static std::optional<Z3Expr> parsePinnedScalar(Z3Ctx &ctx, const std::string &raw, Type ety) {
+  auto sortOpt = mlirScalarToZ3Sort(ctx, ety);
+  if (!sortOpt)
+    return std::nullopt;
+  std::string s = raw;
+  size_t a = s.find_first_not_of(" \t");
+  size_t b = s.find_last_not_of(" \t");
+  if (a == std::string::npos)
+    return std::nullopt;
+  s = s.substr(a, b - a + 1);
+  if (sortOpt->isBV()) {
+    unsigned bw = sortOpt->bvSize();
+    uint64_t val = 0;
+    if (s.rfind("#x", 0) == 0 || s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0)
+      val = std::stoull(s.substr(2), nullptr, 16);
+    else if (s.rfind("#b", 0) == 0 || s.rfind("0b", 0) == 0)
+      val = std::stoull(s.substr(2), nullptr, 2);
+    else
+      val = static_cast<uint64_t>(std::stoll(s, nullptr, 0));
+    return ctx.bvVal(val, bw);
+  }
+  if (sortOpt->isFP()) {
+    if (s == "nan" || s == "NaN") return ctx.fpNaN(*sortOpt);
+    if (s == "+inf" || s == "inf") return ctx.fpFromDouble(std::numeric_limits<double>::infinity(), *sortOpt);
+    if (s == "-inf") return ctx.fpFromDouble(-std::numeric_limits<double>::infinity(), *sortOpt);
+    if (s == "-0.0" || s == "-0") return ctx.fpZero(*sortOpt, true);
+    if (s == "0.0" || s == "+0.0" || s == "0") return ctx.fpZero(*sortOpt, false);
+    if (s.rfind("#x", 0) == 0 || s.rfind("0x", 0) == 0) {
+      uint64_t bits = std::stoull(s.substr(2), nullptr, 16);
+      return ctx.fpFromBV(ctx.bvVal(bits, mlirScalarBitWidth(ety)), *sortOpt);
+    }
+    return ctx.fpFromDouble(std::stod(s), *sortOpt);
+  }
+  return std::nullopt;
+}
+
+static std::map<std::string, std::string> extractSingleExecModel(
+    const Z3Model &m,
+    const std::vector<SymVal> &symArgs,
+    const std::vector<SymVal> &rets) {
+  std::map<std::string, std::string> out;
+  auto fmtTV = [&](const TensorVal &tv) {
+    if (tv.numel() == 1) return fmtElem(m, tv.elems[0]);
+    std::string s = "[";
+    size_t lim = std::min<size_t>(tv.numel(), 8);
+    for (size_t k = 0; k < lim; ++k) {
+      if (k) s += ", ";
+      s += fmtElem(m, tv.elems[k]);
+    }
+    if (tv.numel() > lim) s += ", ...";
+    return s + "]";
+  };
+  for (size_t i = 0; i < symArgs.size(); ++i)
+    if (std::holds_alternative<TensorVal>(symArgs[i]))
+      out["%arg" + std::to_string(i)] = fmtTV(std::get<TensorVal>(symArgs[i]));
+  for (size_t i = 0; i < rets.size(); ++i)
+    if (std::holds_alternative<TensorVal>(rets[i]))
+      out["ret_" + std::to_string(i)] = fmtTV(std::get<TensorVal>(rets[i]));
+  return out;
+}
+
+} // namespace
+
+ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
+  auto t0 = std::chrono::steady_clock::now();
+  auto elapsed = [&]() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
+
+  ExecResult res;
+  auto fi = dyn_cast<FunctionOpInterface>(funcOp);
+  if (!fi || fi.isExternal()) {
+    res.outcome = ExecOutcome::Error;
+    res.reason = "Operation is not a defined FunctionOpInterface";
+    res.elapsedSec = elapsed();
+    return res;
+  }
+
+  Z3Ctx ctx;
+  SharedEnv shared(ctx, opts.allowPoisonInput);
+  std::vector<Z3Expr> preconds;
+  for (int i = 0; i < 3; ++i) {
+    Z3Expr z = ctx.bvVal(0, 32);
+    preconds.push_back(shared.numProgs[i].bvsgt(z));
+    preconds.push_back(shared.progId[i].bvsge(z).land(shared.progId[i].bvslt(shared.numProgs[i])));
+  }
+
+  std::vector<SymVal> symArgs;
+  std::string errMsg;
+  auto argTys = fi.getArgumentTypes();
+  for (unsigned i = 0; i < argTys.size(); ++i) {
+    auto v = makeSymbolicArg(ctx, i, argTys[i], fi.getArgAttrDict(i),
+                             opts.allowPoisonInput, preconds, errMsg);
+    if (!v) {
+      res.outcome = ExecOutcome::Error;
+      res.reason = errMsg;
+      res.elapsedSec = elapsed();
+      return res;
+    }
+    if (opts.pinnedArgs.count(i) && std::holds_alternative<TensorVal>(*v)) {
+      const auto &tv = std::get<TensorVal>(*v);
+      const std::string &raw = opts.pinnedArgs.at(i);
+      if (raw == "poison") {
+        for (const auto &e : tv.elems)
+          preconds.push_back(e.np.lnot());
+      } else {
+        auto lit = parsePinnedScalar(ctx, raw, tv.elemType);
+        if (!lit) {
+          res.outcome = ExecOutcome::Error;
+          res.reason = "Failed to parse --arg=" + std::to_string(i) + "=" + raw;
+          res.elapsedSec = elapsed();
+          return res;
+        }
+        for (const auto &e : tv.elems) {
+          preconds.push_back(e.np);
+          preconds.push_back(isa<FloatType>(tv.elemType) ? fpEqual(e.val, *lit) : e.val.eq(*lit));
+        }
+      }
+    }
+    symArgs.push_back(std::move(*v));
+  }
+
+  SymState st(shared, opts.maxUnroll, "exec");
+  std::vector<SymVal> rets;
+  if (!SymbolicExecutor(st).execFunction(funcOp, symArgs, rets)) {
+    res.outcome = ExecOutcome::Error;
+    res.reason = st.errorMsg;
+    res.elapsedSec = elapsed();
+    return res;
+  }
+
+  if (!st.approxs.empty()) {
+    res.outcome = ExecOutcome::Unknown;
+    res.reason = "Approximations used:";
+    for (const auto &a : st.approxs) res.reason += " " + a;
+    res.elapsedSec = elapsed();
+    return res;
+  }
+
+  Z3Solver solver(ctx, opts.timeoutMs);
+  for (const auto &p : preconds)
+    solver.add(p);
+  solver.add(st.hitUnrollBound.lnot());
+
+  // 1. Check whether any defined (non-UB) execution exists
+  solver.push();
+  solver.add(st.ub.lnot());
+  Z3_lbool rDef = solver.check();
+  if (rDef == Z3_L_TRUE) {
+    res.definedReachable = true;
+    res.definedExample = extractSingleExecModel(solver.model(), symArgs, rets);
+  }
+  solver.pop();
+  if (rDef == Z3_L_UNDEF) {
+    res.outcome = ExecOutcome::Unknown;
+    res.reason = "Solver unknown on definedness: " + solver.reasonUnknown();
+    res.elapsedSec = elapsed();
+    return res;
+  }
+
+  // 2. Check whether UB is reachable
+  solver.push();
+  solver.add(st.ub);
+  Z3_lbool rUB = solver.check();
+  if (rUB == Z3_L_TRUE) {
+    res.ubReachable = true;
+    res.ubCounterexample = extractSingleExecModel(solver.model(), symArgs, rets);
+  }
+  solver.pop();
+  if (rUB == Z3_L_UNDEF) {
+    res.outcome = ExecOutcome::Unknown;
+    res.reason = "Solver unknown on UB check: " + solver.reasonUnknown();
+    res.elapsedSec = elapsed();
+    return res;
+  }
+
+  // 3. Check whether any defined execution can return poison
+  if (res.definedReachable && !rets.empty()) {
+    std::vector<Z3Expr> poisonConds;
+    for (const auto &rv : rets) {
+      if (std::holds_alternative<TensorVal>(rv)) {
+        for (const auto &e : std::get<TensorVal>(rv).elems)
+          poisonConds.push_back(e.np.lnot());
+      }
+    }
+    if (!poisonConds.empty()) {
+      solver.push();
+      solver.add(st.ub.lnot());
+      solver.add(ctx.mkOr(poisonConds));
+      Z3_lbool rP = solver.check();
+      if (rP == Z3_L_TRUE) {
+        res.poisonReturnReachable = true;
+        res.poisonCounterexample = extractSingleExecModel(solver.model(), symArgs, rets);
+      }
+      solver.pop();
+      if (rP == Z3_L_UNDEF) {
+        res.outcome = ExecOutcome::Unknown;
+        res.reason = "Solver unknown on poison check: " + solver.reasonUnknown();
+        res.elapsedSec = elapsed();
+        return res;
+      }
+    }
+  }
+
+  if (!res.definedReachable && res.ubReachable) {
+    res.outcome = ExecOutcome::AlwaysUB;
+    res.reason = "Function unconditionally triggers UB (within unroll bound)";
+  } else if (!res.definedReachable && !res.ubReachable) {
+    res.outcome = ExecOutcome::Unknown;
+    res.reason = "No terminating path within --unroll=" + std::to_string(opts.maxUnroll);
+  } else if (res.ubReachable) {
+    res.outcome = ExecOutcome::UBReachable;
+    res.reason = "Defined executions exist, but UB is reachable on some inputs";
+  } else {
+    res.outcome = ExecOutcome::DefinedAndUBFree;
+    res.reason = "Function is UB-free (within unroll bound)";
+  }
+  res.elapsedSec = elapsed();
+  return res;
+}
+
+} // namespace veriton
