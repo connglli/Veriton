@@ -122,6 +122,28 @@ void Z3Solver::setTimeout(unsigned timeoutMs) {
   Z3_params_dec_ref(ctx_, p);
 }
 
+std::string Z3Solver::toSMTLIB2() const {
+  const char *s = Z3_solver_to_string(ctx_, s_);
+  return s ? std::string(s) : "";
+}
+
+std::string Z3Solver::statsString() const {
+  Z3_stats st = Z3_solver_get_statistics(ctx_, s_);
+  if (!st)
+    return "";
+  Z3_stats_inc_ref(ctx_, st);
+  const char *s = Z3_stats_to_string(ctx_, st);
+  std::string out = s ? std::string(s) : "";
+  Z3_stats_dec_ref(ctx_, st);
+  return out;
+}
+
+std::string z3VersionString() {
+  unsigned maj = 0, min = 0, bld = 0, rev = 0;
+  Z3_get_version(&maj, &min, &bld, &rev);
+  return std::to_string(maj) + "." + std::to_string(min) + "." + std::to_string(bld);
+}
+
 Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
   Z3_context c = ctx.raw();
   std::unordered_map<Z3_ast, Z3_ast> memo;

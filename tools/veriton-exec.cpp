@@ -65,6 +65,9 @@ int main(int argc, char **argv) {
   DialectRegistry registry;
   registerTritonDialects(registry);
 
+  llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) {
+    os << "Veriton-Exec (Z3 " << veriton::z3VersionString() << ")\n";
+  });
   llvm::cl::HideUnrelatedOptions(VeritonExecCategory);
   llvm::cl::ParseCommandLineOptions(
       argc, argv, "Veriton-Exec: Z3 Symbolic Single-Function Executor for Triton MLIR\n");

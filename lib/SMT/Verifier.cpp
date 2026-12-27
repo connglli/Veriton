@@ -228,44 +228,52 @@ static std::map<std::string, std::string> extractCex(
     const Z3Model &m,
     const std::vector<SymVal> &symArgs,
     const std::vector<SymVal> &srcRets,
-    const std::vector<SymVal> &tgtRets) {
+    const std::vector<SymVal> &tgtRets,
+    bool fullTensors = false) {
   std::map<std::string, std::string> cex;
-  for (size_t i = 0; i < symArgs.size(); ++i) {
-    if (std::holds_alternative<TensorVal>(symArgs[i])) {
-      const auto &tv = std::get<TensorVal>(symArgs[i]);
-      if (tv.numel() == 1) {
-        cex["%arg" + std::to_string(i)] = fmtElem(m, tv.elems[0], /*preserveNaNBits=*/true);
-      } else {
-        std::string s = "[";
-        size_t lim = std::min<size_t>(tv.numel(), 8);
-        for (size_t k = 0; k < lim; ++k) {
-          if (k) s += ", ";
-          s += fmtElem(m, tv.elems[k], /*preserveNaNBits=*/true);
-        }
-        if (tv.numel() > lim) s += ", ...";
-        s += "]";
-        cex["%arg" + std::to_string(i)] = s;
-      }
+  auto fmtTV = [&](const TensorVal &tv, bool preserveNaNBits) {
+    if (tv.numel() == 1)
+      return fmtElem(m, tv.elems[0], preserveNaNBits);
+    std::string s = "[";
+    size_t lim = fullTensors ? tv.numel() : std::min<size_t>(tv.numel(), 8);
+    for (size_t k = 0; k < lim; ++k) {
+      if (k) s += ", ";
+      s += fmtElem(m, tv.elems[k], preserveNaNBits);
     }
+    if (tv.numel() > lim)
+      s += ", ...";
+    return s + "]";
+  };
+  for (size_t i = 0; i < symArgs.size(); ++i) {
+    if (std::holds_alternative<TensorVal>(symArgs[i]))
+      cex["%arg" + std::to_string(i)] = fmtTV(std::get<TensorVal>(symArgs[i]), /*preserveNaNBits=*/true);
   }
   for (size_t i = 0; i < srcRets.size() && i < tgtRets.size(); ++i) {
     if (std::holds_alternative<TensorVal>(srcRets[i]) &&
         std::holds_alternative<TensorVal>(tgtRets[i])) {
       const auto &sr = std::get<TensorVal>(srcRets[i]);
       const auto &tr = std::get<TensorVal>(tgtRets[i]);
-      auto fmtTV = [&](const TensorVal &tv) {
-        if (tv.numel() == 1) return fmtElem(m, tv.elems[0]);
-        std::string s = "[";
-        size_t lim = std::min<size_t>(tv.numel(), 8);
-        for (size_t k = 0; k < lim; ++k) {
-          if (k) s += ", ";
-          s += fmtElem(m, tv.elems[k]);
+      cex["src_ret_" + std::to_string(i)] = fmtTV(sr, false);
+      cex["tgt_ret_" + std::to_string(i)] = fmtTV(tr, false);
+      // Report exact first mismatching tensor coordinate when multi-lane.
+      if (sr.numel() > 1 && sr.numel() == tr.numel() && !cex.count("mismatch_lane")) {
+        for (size_t k = 0; k < sr.numel(); ++k) {
+          std::string sv = fmtElem(m, sr.elems[k]);
+          std::string tv = fmtElem(m, tr.elems[k]);
+          if (sv != "poison" && sv != tv) {
+            llvm::SmallVector<int64_t, 4> coords;
+            coordsFromFlat(k, sr.shape, coords);
+            std::string coordStr = "ret_" + std::to_string(i) + "[";
+            for (size_t d = 0; d < coords.size(); ++d) {
+              if (d) coordStr += ", ";
+              coordStr += std::to_string(coords[d]);
+            }
+            coordStr += "] (src=" + sv + ", tgt=" + tv + ")";
+            cex["mismatch_lane"] = std::move(coordStr);
+            break;
+          }
         }
-        if (tv.numel() > lim) s += ", ...";
-        return s + "]";
-      };
-      cex["src_ret_" + std::to_string(i)] = fmtTV(sr);
-      cex["tgt_ret_" + std::to_string(i)] = fmtTV(tr);
+      }
     }
   }
   return cex;
@@ -433,8 +441,20 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   Z3Expr volMismatch = srcSt.mem.buildVolatileMismatch(tgtSt.mem);
   bool needVolCheck = !volMismatch.isFalse();
 
-  if (!needUBCheck && !needRetCheck && !needMemCheck && !needVolCheck)
-    return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};
+  SMTStats stats;
+  stats.memGranularity = memCfg.granularity;
+  stats.ptrBits = memCfg.ptrBits;
+  std::vector<std::pair<std::string, std::string>> smtQueries;
+  auto finish = [&](VerifyStatus st, std::string why,
+                    std::map<std::string, std::string> cex = {}) -> VerifyResult {
+    return VerifyResult{st, std::move(why), std::move(cex), elapsed(),
+                        std::move(stats), std::move(smtQueries)};
+  };
+
+  if (!needUBCheck && !needRetCheck && !needMemCheck && !needVolCheck) {
+    stats.syntacticFastPath = true;
+    return finish(VerifyStatus::Correct, "Transformation seems to be correct!");
+  }
 
   // Reuse one scope-0 Z3Solver across checks via reset() so Z3 runs full
   // non-incremental tactics without rebuilding tactic objects or pushing scopes.
@@ -455,18 +475,27 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
       solver.add(srcSt.ub.lnot());
     solverDirty = true;
   };
+  auto runCheck = [&](const char *label, Z3Solver &s) -> Z3_lbool {
+    ++stats.solverChecks;
+    if (opts.dumpSMT)
+      smtQueries.emplace_back(label, s.toSMTLIB2());
+    Z3_lbool r = s.check();
+    if (opts.smtStats)
+      stats.z3Stats = s.statsString();
+    return r;
+  };
 
   // Check 1: Target UB
   if (needUBCheck) {
     prepareSolver(opts.timeoutMs);
     solver.add(tgtSt.ub);
-    Z3_lbool rUB = solver.check();
+    Z3_lbool rUB = runCheck("target_ub", solver);
     if (rUB == Z3_L_TRUE) {
-      auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
-      return {VerifyStatus::Incorrect, "Source is more defined than target (target triggered UB)", std::move(cex), elapsed()};
+      auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets, opts.cexFull);
+      return finish(VerifyStatus::Incorrect, "Source is more defined than target (target triggered UB)", std::move(cex));
     }
     if (rUB == Z3_L_UNDEF)
-      return {VerifyStatus::Unknown, "Solver unknown on UB: " + solver.reasonUnknown(), {}, elapsed()};
+      return finish(VerifyStatus::Unknown, "Solver unknown on UB: " + solver.reasonUnknown());
   }
 
   // Check 2: Return values (with sound-for-UNSAT uninterpreted FP fast path before
@@ -481,6 +510,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
         Z3Expr simpViol = absRetViol.simplify();
         if (simpViol.isFalse()) {
           provenByUF = true;
+          ++stats.ufFastPathHits;
         } else {
           Z3Solver ufSolver(ctx, std::min<unsigned>(opts.timeoutMs, 80));
           for (const auto &p : preconds)
@@ -493,8 +523,10 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
           if (!srcSt.ub.isFalse())
             ufSolver.add(fpAbs.abstractExpr(srcSt.ub.lnot()));
           ufSolver.add(simpViol);
-          if (ufSolver.check() == Z3_L_FALSE)
+          if (runCheck("return_uf_fastpath", ufSolver) == Z3_L_FALSE) {
             provenByUF = true;
+            ++stats.ufFastPathHits;
+          }
         }
       }
     }
@@ -507,7 +539,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
           if (!v.isFalse()) {
             prepareSolver(std::min<unsigned>(opts.timeoutMs, 200));
             solver.add(v);
-            if (solver.check() == Z3_L_TRUE)
+            if (runCheck("return_lane0_probe", solver) == Z3_L_TRUE)
               rVal = Z3_L_TRUE;
             break;
           }
@@ -516,11 +548,11 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
       if (rVal != Z3_L_TRUE) {
         prepareSolver(opts.timeoutMs);
         solver.add(anyRetViol);
-        rVal = solver.check();
+        rVal = runCheck("return_values", solver);
       }
       if (rVal == Z3_L_TRUE) {
         Z3Model m = solver.model();
-        auto cex = extractCex(m, symArgs, srcRets, tgtRets);
+        auto cex = extractCex(m, symArgs, srcRets, tgtRets, opts.cexFull);
         bool isPoison = false;
         for (size_t i = 0; i < srcRets.size(); ++i) {
           if (std::holds_alternative<TensorVal>(srcRets[i])) {
@@ -536,18 +568,18 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
           if (!anyPoison.isFalse()) {
             prepareSolver(std::min<unsigned>(opts.timeoutMs, 500));
             solver.add(anyPoison);
-            if (solver.check() == Z3_L_TRUE) {
-              cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
+            if (runCheck("return_poison_probe", solver) == Z3_L_TRUE) {
+              cex = extractCex(solver.model(), symArgs, srcRets, tgtRets, opts.cexFull);
               isPoison = true;
             }
           }
         }
-        return {VerifyStatus::Incorrect,
-                isPoison ? "Target is more poisonous than source" : "Value mismatch",
-                std::move(cex), elapsed()};
+        return finish(VerifyStatus::Incorrect,
+                      isPoison ? "Target is more poisonous than source" : "Value mismatch",
+                      std::move(cex));
       }
       if (rVal == Z3_L_UNDEF)
-        return {VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown(), {}, elapsed()};
+        return finish(VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown());
     }
   }
 
@@ -555,34 +587,34 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   if (needMemCheck) {
     prepareSolver(opts.timeoutMs);
     solver.add(mq.mismatchCond);
-    Z3_lbool rMem = solver.check();
+    Z3_lbool rMem = runCheck("global_memory", solver);
     if (rMem == Z3_L_TRUE) {
       Z3Model m = solver.model();
-      auto cex = extractCex(m, symArgs, srcRets, tgtRets);
+      auto cex = extractCex(m, symArgs, srcRets, tgtRets, opts.cexFull);
       cex["mem_probe_addr"] = m.eval(mq.probeAddr).str();
       cex["src_mem_byte"] = m.eval(mq.srcByte).str();
       cex["tgt_mem_byte"] = m.eval(mq.tgtByte).str();
       cex["tgt_mem_np"] = m.eval(mq.tgtNp).str();
-      return {VerifyStatus::Incorrect, "Mismatch in global memory", std::move(cex), elapsed()};
+      return finish(VerifyStatus::Incorrect, "Mismatch in global memory", std::move(cex));
     }
     if (rMem == Z3_L_UNDEF)
-      return {VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown(), {}, elapsed()};
+      return finish(VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown());
   }
 
   // Check 4: Volatile memory access trace
   if (needVolCheck) {
     prepareSolver(opts.timeoutMs);
     solver.add(volMismatch);
-    Z3_lbool rVol = solver.check();
+    Z3_lbool rVol = runCheck("volatile_trace", solver);
     if (rVol == Z3_L_TRUE) {
-      auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
-      return {VerifyStatus::Incorrect, "Volatile memory access mismatch", std::move(cex), elapsed()};
+      auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets, opts.cexFull);
+      return finish(VerifyStatus::Incorrect, "Volatile memory access mismatch", std::move(cex));
     }
     if (rVol == Z3_L_UNDEF)
-      return {VerifyStatus::Unknown, "Solver unknown on volatile accesses: " + solver.reasonUnknown(), {}, elapsed()};
+      return finish(VerifyStatus::Unknown, "Solver unknown on volatile accesses: " + solver.reasonUnknown());
   }
 
-  return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};
+  return finish(VerifyStatus::Correct, "Transformation seems to be correct!");
 }
 
 //===----------------------------------------------------------------------===//

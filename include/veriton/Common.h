@@ -15,6 +15,9 @@
 
 namespace veriton {
 
+// Escapes a string for JSON output (without surrounding quotes).
+std::string jsonEscape(llvm::StringRef s);
+
 //===----------------------------------------------------------------------===//
 // Shared zero-Z3 MLIR / CLI utilities (used by veriton-tv, veriton-exec, veriton-eval)
 //===----------------------------------------------------------------------===//

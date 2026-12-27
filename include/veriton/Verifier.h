@@ -10,11 +10,22 @@ namespace veriton {
 
 enum class VerifyStatus { Correct, Incorrect, Unknown, Error };
 
+struct SMTStats {
+  unsigned solverChecks = 0;
+  unsigned ufFastPathHits = 0;
+  bool syntacticFastPath = false;
+  unsigned memGranularity = 1;
+  unsigned ptrBits = 64;
+  std::string z3Stats;
+};
+
 struct VerifyResult {
   VerifyStatus status = VerifyStatus::Error;
   std::string reason;
   std::map<std::string, std::string> counterexample;
   double elapsedSec = 0.0;
+  SMTStats stats;
+  std::vector<std::pair<std::string, std::string>> smtQueries;
 };
 
 struct VerifyOptions {
@@ -24,6 +35,9 @@ struct VerifyOptions {
   unsigned timeoutMs = 15000;
   bool allowPoisonInput = false;
   bool checkMemory = true;
+  bool cexFull = false;
+  bool smtStats = false;
+  bool dumpSMT = false;
 };
 
 // Verify refinement: tgtFunc refines srcFunc

@@ -63,6 +63,41 @@ static llvm::cl::opt<bool> ConcretePrecheck(
     llvm::cl::desc("Run fast zero-Z3 concrete probes before SMT solving"),
     llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
 
+static llvm::cl::opt<bool> NoCheckMemory(
+    "no-check-memory",
+    llvm::cl::desc("Skip final global memory refinement check"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<bool> CexFull(
+    "cex-full",
+    llvm::cl::desc("Print full tensor counterexamples without truncating at 8 elements"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<bool> SmtStatsArg(
+    "smt-stats",
+    llvm::cl::desc("Print SMT solver statistics and memory abstraction metadata"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<bool> DumpSmtArg(
+    "dump-smt",
+    llvm::cl::desc("Dump issued SMT-LIB2 solver queries"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<bool> JsonOutput(
+    "json",
+    llvm::cl::desc("Emit verification results in JSON format"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static const char *statusName(veriton::VerifyStatus st) {
+  switch (st) {
+  case veriton::VerifyStatus::Correct: return "correct";
+  case veriton::VerifyStatus::Incorrect: return "incorrect";
+  case veriton::VerifyStatus::Unknown: return "unknown";
+  case veriton::VerifyStatus::Error: return "error";
+  }
+  return "error";
+}
+
 static void printVerifyResult(const std::string &label, const veriton::VerifyResult &res) {
   llvm::outs() << "----------------------------------------\n";
   llvm::outs() << "Function: " << label << " (" << llvm::format("%.2f", res.elapsedSec) << "s)\n";
@@ -86,6 +121,53 @@ static void printVerifyResult(const std::string &label, const veriton::VerifyRes
     llvm::outs() << "VERITON_ERROR: " << res.reason << "\n";
     break;
   }
+  if (SmtStatsArg) {
+    llvm::outs() << "SMT stats: checks=" << res.stats.solverChecks
+                 << " uf_fastpath=" << res.stats.ufFastPathHits
+                 << " syntactic_fastpath=" << (res.stats.syntacticFastPath ? "yes" : "no")
+                 << " mem_granularity=" << res.stats.memGranularity
+                 << " ptr_bits=" << res.stats.ptrBits << "\n";
+    if (!res.stats.z3Stats.empty())
+      llvm::outs() << res.stats.z3Stats << "\n";
+  }
+  if (DumpSmtArg) {
+    for (const auto &[qname, qtext] : res.smtQueries)
+      llvm::outs() << "; === SMT query: " << qname << " ===\n" << qtext << "\n";
+  }
+}
+
+static void printJsonResults(
+    const std::vector<std::pair<std::string, veriton::VerifyResult>> &results,
+    unsigned nCor, unsigned nInc, unsigned nUnk, unsigned nErr) {
+  llvm::outs() << "{\n  \"results\": [\n";
+  for (size_t i = 0; i < results.size(); ++i) {
+    const auto &[lbl, r] = results[i];
+    llvm::outs() << "    {\n"
+                 << "      \"function\": \"" << veriton::jsonEscape(lbl) << "\",\n"
+                 << "      \"status\": \"" << statusName(r.status) << "\",\n"
+                 << "      \"reason\": \"" << veriton::jsonEscape(r.reason) << "\",\n"
+                 << "      \"elapsed_sec\": " << llvm::format("%.4f", r.elapsedSec) << ",\n"
+                 << "      \"counterexample\": {";
+    size_t j = 0;
+    for (const auto &[k, v] : r.counterexample) {
+      if (j++) llvm::outs() << ", ";
+      llvm::outs() << "\"" << veriton::jsonEscape(k) << "\": \"" << veriton::jsonEscape(v) << "\"";
+    }
+    llvm::outs() << "}";
+    if (SmtStatsArg) {
+      llvm::outs() << ",\n      \"smt_stats\": {\"checks\": " << r.stats.solverChecks
+                   << ", \"uf_fastpath\": " << r.stats.ufFastPathHits
+                   << ", \"syntactic_fastpath\": " << (r.stats.syntacticFastPath ? "true" : "false")
+                   << ", \"mem_granularity\": " << r.stats.memGranularity
+                   << ", \"ptr_bits\": " << r.stats.ptrBits << "}";
+    }
+    llvm::outs() << "\n    }" << (i + 1 < results.size() ? "," : "") << "\n";
+  }
+  llvm::outs() << "  ],\n"
+               << "  \"summary\": {\"correct\": " << nCor
+               << ", \"incorrect\": " << nInc
+               << ", \"unknown\": " << nUnk
+               << ", \"error\": " << nErr << "}\n}\n";
 }
 
 int main(int argc, char **argv) {
@@ -94,6 +176,9 @@ int main(int argc, char **argv) {
   DialectRegistry registry;
   registerTritonDialects(registry);
 
+  llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) {
+    os << "Veriton (Z3 " << veriton::z3VersionString() << ")\n";
+  });
   llvm::cl::HideUnrelatedOptions(VeritonCategory);
   llvm::cl::ParseCommandLineOptions(argc, argv, "Veriton: Z3 SMT Translation Validator for Triton MLIR\n");
 
@@ -116,6 +201,10 @@ int main(int argc, char **argv) {
   opts.tgtUnroll = TgtUnrollArg;
   opts.timeoutMs = TimeoutArg;
   opts.allowPoisonInput = AllowPoisonInput;
+  opts.checkMemory = !NoCheckMemory;
+  opts.cexFull = CexFull;
+  opts.smtStats = SmtStatsArg;
+  opts.dumpSMT = DumpSmtArg;
 
   std::string err;
 
@@ -127,6 +216,23 @@ int main(int argc, char **argv) {
       return 2;
     }
     auto res = veriton::verifyAxisInfoSoundness(*mod, opts);
+    if (JsonOutput) {
+      veriton::VerifyResult vr;
+      vr.status = res.status;
+      vr.reason = res.reason;
+      vr.elapsedSec = res.elapsedSec;
+      vr.counterexample = res.counterexample;
+      if (!res.offendingOp.empty())
+        vr.counterexample["offending_op"] = res.offendingOp;
+      unsigned nC = (res.status == veriton::VerifyStatus::Correct) ? 1 : 0;
+      unsigned nI = (res.status == veriton::VerifyStatus::Incorrect) ? 1 : 0;
+      unsigned nU = (res.status == veriton::VerifyStatus::Unknown) ? 1 : 0;
+      unsigned nE = (res.status == veriton::VerifyStatus::Error) ? 1 : 0;
+      printJsonResults({{"axis_info", std::move(vr)}}, nC, nI, nU, nE);
+      if (res.status == veriton::VerifyStatus::Correct) return 0;
+      if (res.status == veriton::VerifyStatus::Incorrect) return 1;
+      return 2;
+    }
     llvm::outs() << "----------------------------------------\n";
     llvm::outs() << "AxisInfo check (" << res.checkedValues << " values, "
                  << llvm::format("%.2f", res.elapsedSec) << "s)\n";
@@ -147,14 +253,18 @@ int main(int argc, char **argv) {
   }
 
   unsigned nCor = 0, nInc = 0, nUnk = 0, nErr = 0;
-  auto tally = [&](const std::string &lbl, const veriton::VerifyResult &r) {
-    printVerifyResult(lbl, r);
+  std::vector<std::pair<std::string, veriton::VerifyResult>> recordedResults;
+  auto tally = [&](const std::string &lbl, veriton::VerifyResult r) {
+    if (!JsonOutput)
+      printVerifyResult(lbl, r);
     switch (r.status) {
     case veriton::VerifyStatus::Correct: ++nCor; break;
     case veriton::VerifyStatus::Incorrect: ++nInc; break;
     case veriton::VerifyStatus::Unknown: ++nUnk; break;
     case veriton::VerifyStatus::Error: ++nErr; break;
     }
+    if (JsonOutput)
+      recordedResults.emplace_back(lbl, std::move(r));
   };
 
   auto verifyPair = [&](Operation *sf, Operation *tf) -> veriton::VerifyResult {
@@ -213,11 +323,15 @@ int main(int argc, char **argv) {
     tally("src => tgt", verifyPair(sf, tf));
   }
 
-  llvm::outs() << "\nSummary:\n"
-               << "  " << nCor << " correct transformations\n"
-               << "  " << nInc << " incorrect transformations\n"
-               << "  " << nUnk << " failed-to-prove transformations\n"
-               << "  " << nErr << " Veriton errors\n";
+  if (JsonOutput) {
+    printJsonResults(recordedResults, nCor, nInc, nUnk, nErr);
+  } else {
+    llvm::outs() << "\nSummary:\n"
+                 << "  " << nCor << " correct transformations\n"
+                 << "  " << nInc << " incorrect transformations\n"
+                 << "  " << nUnk << " failed-to-prove transformations\n"
+                 << "  " << nErr << " Veriton errors\n";
+  }
 
   return (nInc > 0 || nErr > 0) ? 1 : 0;
 }

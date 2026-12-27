@@ -58,6 +58,9 @@ static llvm::cl::opt<bool> EvalSingle(
 static llvm::cl::opt<bool> ListOps(
     "list-ops", llvm::cl::desc("List all supported MLIR operations and exit"),
     llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<bool> CexFull(
+    "cex-full", llvm::cl::desc("Print full tensor returns without truncating at 8 elements"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
 
 static uint64_t maskU(uint64_t v, unsigned bw) {
   return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
@@ -207,7 +210,7 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
         llvm::outs() << veriton::fmtEvalElem(tv.elems[0], tv.elemTy) << "\n";
       } else {
         llvm::outs() << "[";
-        size_t lim = std::min<size_t>(tv.elems.size(), 8);
+        size_t lim = CexFull ? tv.elems.size() : std::min<size_t>(tv.elems.size(), 8);
         for (size_t k = 0; k < lim; ++k) {
           if (k) llvm::outs() << ", ";
           llvm::outs() << veriton::fmtEvalElem(tv.elems[k], tv.elemTy);
@@ -311,6 +314,9 @@ int main(int argc, char **argv) {
   llvm::InitLLVM y(argc, argv);
   DialectRegistry reg;
   registerTritonDialects(reg);
+  llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) {
+    os << "Veriton-Eval (zero-Z3)\n";
+  });
   llvm::cl::HideUnrelatedOptions(VeritonEvalCategory);
   llvm::cl::ParseCommandLineOptions(argc, argv, "Veriton-Eval: Zero-Z3 Concrete MLIR Evaluator for Triton\n");
 

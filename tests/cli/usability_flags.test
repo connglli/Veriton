@@ -1,0 +1,16 @@
+# Verify CLI usability flags: --version, -h, --json, --smt-stats, --dump-smt, --cex-full, --no-check-memory.
+# RUN: %veriton-tv --version | grep -q "Veriton (Z3 "
+# RUN: %veriton-exec --version | grep -q "Veriton-Exec (Z3 "
+# RUN: %veriton-eval --version | grep -q "Veriton-Eval (zero-Z3)"
+# RUN: bash -c 'test "$(%veriton-tv -h | grep -c -- "--version")" -eq 1 && test "$(%veriton-exec -h | grep -c -- "--version")" -eq 1 && test "$(%veriton-eval -h | grep -c -- "--version")" -eq 1'
+# RUN: bash -c '%veriton-tv --json --smt-stats %S/../tv/memory/store_load_may_alias_ite_ok.srctgt.mlir | python3 -c "import json,sys; d=json.load(sys.stdin); r=d[\"results\"][0]; assert d[\"summary\"][\"correct\"]==1 and r[\"smt_stats\"][\"checks\"]>=1 and r[\"smt_stats\"][\"syntactic_fastpath\"] is False"'
+# RUN: bash -c '%veriton-tv --json --smt-stats %S/../tv/arith_ok.srctgt.mlir | python3 -c "import json,sys; d=json.load(sys.stdin); r=d[\"results\"][0]; assert d[\"summary\"][\"correct\"]==1 and r[\"smt_stats\"][\"checks\"]==0 and r[\"smt_stats\"][\"syntactic_fastpath\"] is True"'
+# RUN: bash -c 'set +e; out=$(%veriton-tv --json %S/../tv/triton/large_tensor_last_lane_bug.srctgt.mlir); rc=$?; test "$rc" -eq 1 && python3 -c "import json,sys; d=json.loads(sys.argv[1]); r=d[\"results\"][0]; assert d[\"summary\"][\"incorrect\"]==1 and r[\"status\"]==\"incorrect\" and \"ret_0[31]\" in r[\"counterexample\"][\"mismatch_lane\"]" "$out"'
+# RUN: bash -c 'set +e; out=$(%veriton-tv --json --check-axis-info %S/../tv/axisinfo/callee_mutated_attrs_bug.mlir); rc=$?; test "$rc" -eq 1 && python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"summary\"][\"incorrect\"]==1 and d[\"results\"][0][\"function\"]==\"axis_info\"" "$out"'
+# RUN: bash -c '%veriton-tv --smt-stats %S/../tv/fp/uf_fastpath_f64_heavy_ok.srctgt.mlir | grep -q "uf_fastpath=1"'
+# RUN: bash -c '%veriton-tv --smt-stats %S/../tv/arith_ok.srctgt.mlir | grep -q "syntactic_fastpath=yes"'
+# RUN: bash -c '%veriton-tv --dump-smt %S/../tv/memory/store_load_may_alias_ite_ok.srctgt.mlir | grep -q "(assert "'
+# RUN: bash -c 'out=$(%veriton-tv --cex-full %S/../tv/triton/large_tensor_last_lane_bug.srctgt.mlir || true); echo "$out" | grep -q "mismatch_lane = ret_0\[31\]" && ! echo "$out" | grep -q "\.\.\."'
+# RUN: bash -c 'out=$(%veriton-eval --eval --cex-full %S/../tv/triton/large_tensor_last_lane_bug.srctgt.mlir); echo "$out" | grep -q "0x1" && ! echo "$out" | grep -q "\.\.\."'
+# RUN: bash -c '%veriton-tv --no-check-memory %S/../eval/mem_mismatch.srctgt.mlir | grep -q "Transformation seems to be correct!"'
+# RUN: bash -c 'set +e; out=$(%veriton-tv %S/../eval/mem_mismatch.srctgt.mlir); rc=$?; test "$rc" -eq 1 && echo "$out" | grep -q "Mismatch in global memory"'

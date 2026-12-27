@@ -377,11 +377,15 @@ public:
   Z3_lbool check() { return Z3_solver_check(ctx_, s_); }
   Z3Model model() { return Z3Model(ctx_, Z3_solver_get_model(ctx_, s_)); }
   std::string reasonUnknown() { return Z3_solver_get_reason_unknown(ctx_, s_); }
+  std::string toSMTLIB2() const;
+  std::string statsString() const;
 
 private:
   Z3_context ctx_;
   Z3_solver s_;
 };
+
+std::string z3VersionString();
 
 // Sound-for-UNSAT uninterpreted FP abstraction: replaces heavy IEEE-754 ops
 // (add/sub/mul/div/fma/sqrt/rem/round) with uninterpreted functions (with
