@@ -113,6 +113,7 @@ struct GlobalMemEnv {
   unsigned granularity = 1; // bytes per memory slot (1, 2, 4, or 8)
   unsigned granShift = 0;   // log2(granularity)
   unsigned ptrBits = 64;    // bitwidth of !tt.ptr<...> values in this context
+  bool initMemNpAllTrue = false;
   Z3Expr initMem;           // Array(bv(ptrBits - granShift), bv(8 * granularity))
   Z3Expr initMemNp;         // Array(bv(ptrBits - granShift), bool)
   Z3Expr validRead;         // Array(bv(ptrBits - granShift), bool)
@@ -124,6 +125,7 @@ struct GlobalMemEnv {
 struct MemorySnapshot {
   Z3Expr mem;
   Z3Expr memNp;
+  bool memNpAllTrue = false;
   std::map<int, SharedBuffer> smem;
   std::vector<PendingAsyncCopy> curAsyncGroup;
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups;
@@ -196,6 +198,7 @@ private:
   GlobalMemEnv &env_;
   Z3Expr mem_;
   Z3Expr memNp_;
+  bool memNpAllTrue_ = false;
   std::map<int, SharedBuffer> smem_;
   int nextBufId_ = 0;
   std::vector<PendingAsyncCopy> curAsyncGroup_;

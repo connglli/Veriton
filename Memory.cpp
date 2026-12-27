@@ -389,7 +389,8 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
     : ctx(c),
       granularity(cfg.granularity ? cfg.granularity : 1u),
       granShift(static_cast<unsigned>(std::countr_zero(granularity))),
-      ptrBits(cfg.ptrBits ? cfg.ptrBits : 64u) {
+      ptrBits(cfg.ptrBits ? cfg.ptrBits : 64u),
+      initMemNpAllTrue(!cfg.allowPoisonInput) {
   assert((granularity & (granularity - 1)) == 0 && granularity <= 8);
   assert(ptrBits > granShift && ptrBits <= 64);
   unsigned slotBits = ptrBits - granShift;
@@ -405,7 +406,8 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
 }
 
 MemoryState::MemoryState(GlobalMemEnv &env)
-    : env_(env), mem_(env.initMem), memNp_(env.initMemNp) {}
+    : env_(env), mem_(env.initMem), memNp_(env.initMemNp),
+      memNpAllTrue_(env.initMemNpAllTrue) {}
 
 void MemoryState::recordUB(Z3Ctx &c, Z3Expr &ubOut, const Z3Expr &cond) {
   if (cond.isFalse())
@@ -430,19 +432,21 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
   std::vector<Z3Expr> nps;
   valids.reserve(nSlots);
   chunks.reserve(nSlots);
-  nps.reserve(nSlots);
+  if (!memNpAllTrue_)
+    nps.reserve(nSlots);
   for (unsigned k = 0; k < nSlots; ++k) {
     Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
     valids.push_back(env_.validRead.select(slot));
     chunks.push_back(mem_.select(slot));
-    nps.push_back(memNp_.select(slot));
+    if (!memNpAllTrue_)
+      nps.push_back(memNp_.select(slot));
   }
   recordUB(ctx(), ubOut, active.land(ctx().mkAnd(valids).lnot()));
 
   Z3Expr rawBV = chunks[nSlots - 1];
   for (int k = static_cast<int>(nSlots) - 2; k >= 0; --k)
     rawBV = rawBV.concat(chunks[k]);
-  Z3Expr allNp = ctx().mkAnd(nps);
+  Z3Expr allNp = memNpAllTrue_ ? ctx().boolVal(true) : ctx().mkAnd(nps);
 
   auto sortOpt = mlirScalarToZ3Sort(ctx(), elemTy, pbw);
   if (sortOpt->isFP())
@@ -455,6 +459,8 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
 
 void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
                              const Z3Expr &active, Z3Expr &ubOut) {
+  if (active.isFalse())
+    return;
   unsigned nbytes = mlirScalarByteWidth(elemTy);
   unsigned G = env_.granularity;
   unsigned s = env_.granShift;
@@ -477,6 +483,10 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
   if (rawBV.bvSize() < nbytes * 8)
     rawBV = rawBV.zext(nbytes * 8 - rawBV.bvSize());
 
+  bool updateNp = !(memNpAllTrue_ && e.np.isTrue());
+  if (updateNp)
+    memNpAllTrue_ = false;
+
   unsigned slotValBits = 8 * G;
   for (unsigned k = 0; k < nSlots; ++k) {
     Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
@@ -484,7 +494,8 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
                        ? rawBV
                        : rawBV.extract(slotValBits * (k + 1) - 1, slotValBits * k);
     mem_ = mem_.store(slot, ctx().ite(active, chunk, mem_.select(slot)));
-    memNp_ = memNp_.store(slot, ctx().ite(active, e.np, memNp_.select(slot)));
+    if (updateNp)
+      memNp_ = memNp_.store(slot, ctx().ite(active, e.np, memNp_.select(slot)));
   }
 }
 
@@ -513,8 +524,8 @@ MemoryRefinementQuery MemoryState::buildGlobalRefinementMismatch(const MemorySta
 
   q.srcByte = mem_.select(probeSlot);
   q.tgtByte = tgt.mem_.select(probeSlot);
-  Z3Expr srcNp = memNp_.select(probeSlot);
-  q.tgtNp = tgt.memNp_.select(probeSlot);
+  Z3Expr srcNp = memNpAllTrue_ ? ctx().boolVal(true) : memNp_.select(probeSlot);
+  q.tgtNp = tgt.memNpAllTrue_ ? ctx().boolVal(true) : tgt.memNp_.select(probeSlot);
   q.mismatchCond = ctx().mkOr(writtenConds).land(srcNp).land(q.tgtNp.lnot().lor(q.srcByte.ne(q.tgtByte)));
   return q;
 }
@@ -712,12 +723,13 @@ Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
 // ---- Control-flow snapshot / restore / conditional merge ----
 
 MemorySnapshot MemoryState::snapshot() const {
-  return MemorySnapshot{mem_, memNp_, smem_, curAsyncGroup_, pendingAsyncGroups_};
+  return MemorySnapshot{mem_, memNp_, memNpAllTrue_, smem_, curAsyncGroup_, pendingAsyncGroups_};
 }
 
 void MemoryState::restore(const MemorySnapshot &s) {
   mem_ = s.mem;
   memNp_ = s.memNp;
+  memNpAllTrue_ = s.memNpAllTrue;
   smem_ = s.smem;
   curAsyncGroup_ = s.curAsyncGroup;
   pendingAsyncGroups_ = s.pendingAsyncGroups;
@@ -726,7 +738,13 @@ void MemoryState::restore(const MemorySnapshot &s) {
 void MemoryState::mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
                               const MemorySnapshot &fSnap) {
   mem_ = ctx().ite(cond, tSnap.mem, fSnap.mem);
-  memNp_ = ctx().ite(cond, tSnap.memNp, fSnap.memNp);
+  if (tSnap.memNpAllTrue && fSnap.memNpAllTrue) {
+    memNpAllTrue_ = true;
+    memNp_ = env_.initMemNp;
+  } else {
+    memNpAllTrue_ = false;
+    memNp_ = ctx().ite(cond, tSnap.memNp, fSnap.memNp);
+  }
 
   std::map<int, SharedBuffer> merged;
   for (const auto &[bid, tb] : tSnap.smem) {
