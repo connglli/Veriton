@@ -112,8 +112,21 @@ static bool buildArgs(FunctionOpInterface fi,
 
 static int comparePair(Operation *sf, Operation *tf,
                        const std::map<unsigned, std::string> &argMap) {
+  auto sFI = cast<FunctionOpInterface>(sf);
+  auto tFI = cast<FunctionOpInterface>(tf);
+  if (sFI.getNumArguments() != tFI.getNumArguments()) {
+    llvm::outs() << "EVAL_ERROR: argument count mismatch\n";
+    return 2;
+  }
+  for (unsigned i = 0; i < sFI.getNumArguments(); ++i) {
+    if (!veriton::typesStructurallyCompatible(sFI.getArgumentTypes()[i],
+                                              tFI.getArgumentTypes()[i])) {
+      llvm::outs() << "EVAL_ERROR: argument " << i << " type mismatch\n";
+      return 2;
+    }
+  }
   std::vector<veriton::CVal> args;
-  if (!buildArgs(cast<FunctionOpInterface>(sf), argMap, args))
+  if (!buildArgs(sFI, argMap, args))
     return 2;
 
   veriton::EvalState sSt, tSt;
@@ -141,9 +154,18 @@ static int comparePair(Operation *sf, Operation *tf,
     return 1;
   }
 
-  for (size_t i = 0; i < sRets.size() && i < tRets.size(); ++i) {
-    if (std::holds_alternative<veriton::CTensor>(sRets[i]) &&
-        std::holds_alternative<veriton::CTensor>(tRets[i])) {
+  if (sRets.size() != tRets.size()) {
+    llvm::outs() << "EVAL_ERROR: return count mismatch\n";
+    return 2;
+  }
+  Type i32Ty = IntegerType::get(sf->getContext(), 32);
+  Type i64Ty = IntegerType::get(sf->getContext(), 64);
+  for (size_t i = 0; i < sRets.size(); ++i) {
+    if (sRets[i].index() != tRets[i].index()) {
+      llvm::outs() << "EVAL_ERROR: ret[" << i << "] value kind mismatch\n";
+      return 2;
+    }
+    if (std::holds_alternative<veriton::CTensor>(sRets[i])) {
       const auto &sr = std::get<veriton::CTensor>(sRets[i]);
       const auto &tr = std::get<veriton::CTensor>(tRets[i]);
       if (sr.elems.size() != tr.elems.size()) {
@@ -159,6 +181,45 @@ static int comparePair(Operation *sf, Operation *tf,
           return 1;
         }
       }
+    } else if (std::holds_alternative<veriton::CTensorDesc>(sRets[i])) {
+      const auto &sd = std::get<veriton::CTensorDesc>(sRets[i]);
+      const auto &td = std::get<veriton::CTensorDesc>(tRets[i]);
+      if (sd.blockShape != td.blockShape || sd.shape.size() != td.shape.size() ||
+          sd.strides.size() != td.strides.size() || sd.elemTy != td.elemTy) {
+        llvm::outs() << "CONFIRMED_VAL: ret[" << i << "] descriptor metadata mismatch\n";
+        return 1;
+      }
+      if (!veriton::elemRefines(sd.base, td.base, i64Ty)) {
+        llvm::outs() << "CONFIRMED_VAL: ret[" << i << "].base mismatch\n";
+        return 1;
+      }
+      for (size_t d = 0; d < sd.shape.size(); ++d) {
+        if (!veriton::elemRefines(sd.shape[d], td.shape[d], i32Ty)) {
+          llvm::outs() << "CONFIRMED_VAL: ret[" << i << "].shape[" << d << "] mismatch\n";
+          return 1;
+        }
+      }
+      for (size_t d = 0; d < sd.strides.size(); ++d) {
+        if (!veriton::elemRefines(sd.strides[d], td.strides[d], i64Ty)) {
+          llvm::outs() << "CONFIRMED_VAL: ret[" << i << "].strides[" << d << "] mismatch\n";
+          return 1;
+        }
+      }
+      if (sd.padNaN != td.padNaN) {
+        llvm::outs() << "CONFIRMED_VAL: ret[" << i << "].pad mismatch\n";
+        return 1;
+      }
+    } else if (std::holds_alternative<veriton::CBufferDesc>(sRets[i])) {
+      const auto &sb = std::get<veriton::CBufferDesc>(sRets[i]);
+      const auto &tb = std::get<veriton::CBufferDesc>(tRets[i]);
+      if (!veriton::elemRefines(sb.base, tb.base, i64Ty) ||
+          !veriton::elemRefines(sb.numRecords, tb.numRecords, i32Ty)) {
+        llvm::outs() << "CONFIRMED_VAL: ret[" << i << "] buffer descriptor mismatch\n";
+        return 1;
+      }
+    } else if (!std::holds_alternative<veriton::CToken>(sRets[i])) {
+      llvm::outs() << "EVAL_UNSUPPORTED: unsupported non-tensor return kind\n";
+      return 2;
     }
   }
 
@@ -245,6 +306,22 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
         if (tv.elems.size() > lim) llvm::outs() << ", ...";
         llvm::outs() << "]\n";
       }
+    } else if (std::holds_alternative<veriton::CTensorDesc>(rets[i])) {
+      const auto &td = std::get<veriton::CTensorDesc>(rets[i]);
+      Type i32Ty = IntegerType::get(fn->getContext(), 32);
+      Type i64Ty = IntegerType::get(fn->getContext(), 64);
+      if (td.base.poison) anyPoison = true;
+      for (const auto &e : td.shape) if (e.poison) anyPoison = true;
+      for (const auto &e : td.strides) if (e.poison) anyPoison = true;
+      llvm::outs() << "  ret_" << i << " = {base=" << veriton::fmtEvalElem(td.base, i64Ty)
+                   << ", pad=" << (td.padNaN ? "nan" : "zero") << "}\n";
+    } else if (std::holds_alternative<veriton::CBufferDesc>(rets[i])) {
+      const auto &bd = std::get<veriton::CBufferDesc>(rets[i]);
+      Type i32Ty = IntegerType::get(fn->getContext(), 32);
+      Type i64Ty = IntegerType::get(fn->getContext(), 64);
+      if (bd.base.poison || bd.numRecords.poison) anyPoison = true;
+      llvm::outs() << "  ret_" << i << " = {base=" << veriton::fmtEvalElem(bd.base, i64Ty)
+                   << ", num_records=" << veriton::fmtEvalElem(bd.numRecords, i32Ty) << "}\n";
     }
   }
   llvm::outs() << "Return poison: " << (anyPoison ? "yes" : "no") << "\n";

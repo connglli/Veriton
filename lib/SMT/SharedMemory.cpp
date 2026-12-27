@@ -219,13 +219,21 @@ std::optional<std::vector<SymIdx>> MemoryState::resolveViewIndices(
     int dynCount = 0;
     size_t dynDim = 0;
     int64_t staticAcc = 0;
+    bool staticOOB = false;
     for (size_t d = 0; d < baseRank; ++d) {
       if (full[d].isStatic) {
+        if (full[d].staticVal < 0 || full[d].staticVal >= md.baseShape[d])
+          staticOOB = true;
         staticAcc += full[d].staticVal * strides[d];
       } else {
         ++dynCount;
         dynDim = d;
       }
+    }
+
+    if (staticOOB) {
+      out.push_back(SymIdx::fromConst(-1));
+      continue;
     }
 
     if (dynCount == 0) {

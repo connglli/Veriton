@@ -194,4 +194,26 @@ unsigned mlirScalarByteWidth(Type ty) {
   return std::max(1u, (bits + 7) / 8);
 }
 
+bool typesStructurallyCompatible(Type a, Type b) {
+  if (a == b)
+    return true;
+  if (auto ta = dyn_cast<RankedTensorType>(a)) {
+    auto tb = dyn_cast<RankedTensorType>(b);
+    return tb && ta.getShape() == tb.getShape() &&
+           typesStructurallyCompatible(ta.getElementType(), tb.getElementType());
+  }
+  if (auto da = dyn_cast<triton::TensorDescType>(a)) {
+    auto db = dyn_cast<triton::TensorDescType>(b);
+    return db && da.getShape() == db.getShape() &&
+           typesStructurallyCompatible(da.getSignlessBlockType().getElementType(),
+                                       db.getSignlessBlockType().getElementType());
+  }
+  if (auto pa = dyn_cast<triton::PointerType>(a)) {
+    auto pb = dyn_cast<triton::PointerType>(b);
+    return pb && mlirScalarByteWidth(pa.getPointeeType()) ==
+                     mlirScalarByteWidth(pb.getPointeeType());
+  }
+  return false;
+}
+
 } // namespace veriton

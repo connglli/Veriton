@@ -97,6 +97,10 @@ template <> struct OpSMT<triton::gpu::LocalStoreOp> {
 template <> struct OpSMT<triton::gpu::MemDescIndexOp> {
   static bool toSMT(triton::gpu::MemDescIndexOp o, ExecContext &ec) {
     const auto &md = std::get<MemDescVal>(ec.env[o.getSrc()]);
+    if (!md.perm.empty() || !md.subviewOffsets.empty()) {
+      ec.st.errorMsg = "Unsupported ttg.memdesc_index on transposed/subsliced view";
+      return false;
+    }
     const Elem &ie = std::get<TensorVal>(ec.env[o.getIndex()]).elems[0];
     ec.st.addUB(ec.pathCond.land(ie.np.lnot()));
     MemDescVal out = md;
@@ -114,11 +118,29 @@ template <> struct OpSMT<triton::gpu::MemDescIndexOp> {
 template <> struct OpSMT<triton::gpu::MemDescSubsliceOp> {
   static bool toSMT(triton::gpu::MemDescSubsliceOp o, ExecContext &ec) {
     const auto &md = std::get<MemDescVal>(ec.env[o.getSrc()]);
+    auto offs = o.getOffsets();
+    size_t rank = md.shape.size();
+    if (offs.size() != rank) {
+      ec.st.errorMsg = "memdesc_subslice offset rank mismatch";
+      return false;
+    }
     MemDescVal out = md;
     out.shape = getShapeVec(o.getType());
-    out.subviewOffsets.clear();
-    for (int32_t off : o.getOffsets())
-      out.subviewOffsets.push_back(SymIdx::fromConst(off));
+    if (out.subviewOffsets.empty())
+      out.subviewOffsets.assign(rank, SymIdx::fromConst(0));
+    for (size_t od = 0; od < rank; ++od) {
+      size_t dstDim = md.perm.empty() ? od : static_cast<size_t>(md.perm[od]);
+      if (dstDim >= out.subviewOffsets.size()) {
+        ec.st.errorMsg = "memdesc_subslice permutation dimension out of range";
+        return false;
+      }
+      int32_t off = offs[od];
+      if (out.subviewOffsets[dstDim].isStatic)
+        out.subviewOffsets[dstDim] = SymIdx::fromConst(out.subviewOffsets[dstDim].staticVal + off);
+      else
+        out.subviewOffsets[dstDim] = SymIdx::fromSym(
+            out.subviewOffsets[dstDim].symVal.bvadd(ec.ctx().bvVal(off, 64)));
+    }
     ec.setRes(*o, 0, std::move(out));
     return true;
   }
@@ -127,9 +149,24 @@ template <> struct OpSMT<triton::gpu::MemDescSubsliceOp> {
 template <> struct OpSMT<triton::gpu::MemDescTransOp> {
   static bool toSMT(triton::gpu::MemDescTransOp o, ExecContext &ec) {
     const auto &md = std::get<MemDescVal>(ec.env[o.getSrc()]);
+    auto order = o.getOrder();
+    size_t rank = md.shape.size();
+    if (order.size() != rank) {
+      ec.st.errorMsg = "memdesc_trans permutation rank mismatch";
+      return false;
+    }
     MemDescVal out = md;
     out.shape = getShapeVec(o.getType());
-    out.perm.assign(o.getOrder().begin(), o.getOrder().end());
+    std::vector<int32_t> newPerm(rank);
+    for (size_t od = 0; od < rank; ++od) {
+      int32_t srcDim = order[od];
+      if (srcDim < 0 || static_cast<size_t>(srcDim) >= rank) {
+        ec.st.errorMsg = "memdesc_trans permutation index out of range";
+        return false;
+      }
+      newPerm[od] = md.perm.empty() ? srcDim : md.perm[static_cast<size_t>(srcDim)];
+    }
+    out.perm = std::move(newPerm);
     ec.setRes(*o, 0, std::move(out));
     return true;
   }
@@ -234,14 +271,20 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMSubSliceOp> {
       out.subviewOffsets.assign(md.shape.size(), SymIdx::fromConst(0));
     int32_t dim = o.getDim();
     int32_t off = o.getOffset();
-    if (dim < 0 || static_cast<size_t>(dim) >= out.subviewOffsets.size()) {
+    if (dim < 0 || static_cast<size_t>(dim) >= md.shape.size()) {
       ec.st.errorMsg = "tmem_subslice dim out of range";
       return false;
     }
-    if (out.subviewOffsets[dim].isStatic)
-      out.subviewOffsets[dim] = SymIdx::fromConst(out.subviewOffsets[dim].staticVal + off);
+    size_t dstDim = md.perm.empty() ? static_cast<size_t>(dim)
+                                    : static_cast<size_t>(md.perm[static_cast<size_t>(dim)]);
+    if (dstDim >= out.subviewOffsets.size()) {
+      ec.st.errorMsg = "tmem_subslice dim out of range";
+      return false;
+    }
+    if (out.subviewOffsets[dstDim].isStatic)
+      out.subviewOffsets[dstDim] = SymIdx::fromConst(out.subviewOffsets[dstDim].staticVal + off);
     else
-      out.subviewOffsets[dim] = SymIdx::fromSym(out.subviewOffsets[dim].symVal.bvadd(ec.ctx().bvVal(off, 64)));
+      out.subviewOffsets[dstDim] = SymIdx::fromSym(out.subviewOffsets[dstDim].symVal.bvadd(ec.ctx().bvVal(off, 64)));
     ec.setRes(*o, 0, std::move(out));
     return true;
   }

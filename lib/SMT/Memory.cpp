@@ -198,11 +198,12 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
       if (auto c = dyn_cast<triton::CallOp>(op)) callee = c.getCallee();
       else if (auto c = dyn_cast<func::CallOp>(op)) callee = c.getCallee();
       else return;
+      // Interprocedural calls (including repeated/recursive calls) may
+      // accumulate pointer offsets across frames; keep full 64-bit pointers.
+      ptrEscapes = true;
       if (auto cf = mod.lookupSymbol<FunctionOpInterface>(callee)) {
         if (!cf.isExternal() && seenFuncs.insert(cf.getOperation()).second)
           allFuncs.push_back(cf.getOperation());
-      } else {
-        ptrEscapes = true;
       }
     });
   }
@@ -382,10 +383,6 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
           } else {
             uint64_t loopMult = 1;
             for (Operation *p = op->getParentOp(); p && p != fn; p = p->getParentOp()) {
-              if (isa<scf::WhileOp>(p)) {
-                ptrEscapes = true;
-                break;
-              }
               if (isa<scf::ForOp>(p)) {
                 uint64_t u = std::max<uint64_t>(1, maxUnroll);
                 if (loopMult > 64 / u) {
@@ -393,6 +390,16 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
                   break;
                 }
                 loopMult *= u;
+              } else if (isa<scf::IfOp>(p)) {
+                continue;
+              } else if (auto er = dyn_cast<scf::ExecuteRegionOp>(p)) {
+                if (!er.getRegion().hasOneBlock()) {
+                  ptrEscapes = true;
+                  break;
+                }
+              } else {
+                ptrEscapes = true;
+                break;
               }
             }
             if (!ptrEscapes) {

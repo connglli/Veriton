@@ -272,27 +272,47 @@ static std::map<std::string, std::string> extractCex(
       s += ", ...";
     return s + "]";
   };
+  auto fmtTD = [&](const TensorDescVal &td) {
+    std::string s = "{base=" + fmtElem(m, td.base) + ", shape=[";
+    for (size_t d = 0; d < td.shape.size(); ++d) {
+      if (d) s += ", ";
+      s += fmtElem(m, td.shape[d]);
+    }
+    s += "], strides=[";
+    for (size_t d = 0; d < td.strides.size(); ++d) {
+      if (d) s += ", ";
+      s += fmtElem(m, td.strides[d]);
+    }
+    s += "], pad=";
+    s += m.eval(td.padNaN).isTrue() ? "nan}" : "zero}";
+    return s;
+  };
+  auto fmtBD = [&](const BufferDescVal &bd) {
+    return "{base=" + fmtElem(m, bd.base) +
+           ", num_records=" + fmtElem(m, bd.numRecords) + "}";
+  };
   for (size_t i = 0; i < symArgs.size(); ++i) {
     if (std::holds_alternative<TensorVal>(symArgs[i])) {
       cex["%arg" + std::to_string(i)] = fmtTV(std::get<TensorVal>(symArgs[i]), /*preserveNaNBits=*/true);
     } else if (std::holds_alternative<TensorDescVal>(symArgs[i])) {
-      const auto &td = std::get<TensorDescVal>(symArgs[i]);
-      std::string s = "{base=" + fmtElem(m, td.base) + ", shape=[";
-      for (size_t d = 0; d < td.shape.size(); ++d) {
-        if (d) s += ", ";
-        s += fmtElem(m, td.shape[d]);
-      }
-      s += "], strides=[";
-      for (size_t d = 0; d < td.strides.size(); ++d) {
-        if (d) s += ", ";
-        s += fmtElem(m, td.strides[d]);
-      }
-      s += "], pad=";
-      s += m.eval(td.padNaN).isTrue() ? "nan}" : "zero}";
-      cex["%arg" + std::to_string(i)] = std::move(s);
+      cex["%arg" + std::to_string(i)] = fmtTD(std::get<TensorDescVal>(symArgs[i]));
+    } else if (std::holds_alternative<BufferDescVal>(symArgs[i])) {
+      cex["%arg" + std::to_string(i)] = fmtBD(std::get<BufferDescVal>(symArgs[i]));
     }
   }
   for (size_t i = 0; i < srcRets.size() && i < tgtRets.size(); ++i) {
+    if (std::holds_alternative<TensorDescVal>(srcRets[i]) &&
+        std::holds_alternative<TensorDescVal>(tgtRets[i])) {
+      cex["src_ret_" + std::to_string(i)] = fmtTD(std::get<TensorDescVal>(srcRets[i]));
+      cex["tgt_ret_" + std::to_string(i)] = fmtTD(std::get<TensorDescVal>(tgtRets[i]));
+      continue;
+    }
+    if (std::holds_alternative<BufferDescVal>(srcRets[i]) &&
+        std::holds_alternative<BufferDescVal>(tgtRets[i])) {
+      cex["src_ret_" + std::to_string(i)] = fmtBD(std::get<BufferDescVal>(srcRets[i]));
+      cex["tgt_ret_" + std::to_string(i)] = fmtBD(std::get<BufferDescVal>(tgtRets[i]));
+      continue;
+    }
     if (std::holds_alternative<TensorVal>(srcRets[i]) &&
         std::holds_alternative<TensorVal>(tgtRets[i])) {
       const auto &sr = std::get<TensorVal>(srcRets[i]);
@@ -389,6 +409,16 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     return {VerifyStatus::Error, "Argument count mismatch", {}, elapsed()};
   if (srcResTys.size() != tgtResTys.size())
     return {VerifyStatus::Error, "Return count mismatch", {}, elapsed()};
+  for (unsigned i = 0; i < srcArgTys.size(); ++i) {
+    if (!typesStructurallyCompatible(srcArgTys[i], tgtArgTys[i]))
+      return {VerifyStatus::Error,
+              "Argument " + std::to_string(i) + " type mismatch", {}, elapsed()};
+  }
+  for (unsigned i = 0; i < srcResTys.size(); ++i) {
+    if (!typesStructurallyCompatible(srcResTys[i], tgtResTys[i]))
+      return {VerifyStatus::Error,
+              "Return " + std::to_string(i) + " type mismatch", {}, elapsed()};
+  }
 
   Z3Ctx ctx;
   unsigned srcUnroll = opts.srcUnroll ? opts.srcUnroll : opts.maxUnroll;
@@ -445,9 +475,16 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   std::vector<Z3Expr> poisonViols;
   if (!srcRets.empty()) {
     std::unordered_set<RetPairKey, RetPairKeyHash> seenPairs;
+    auto addScalarRef = [&](const Elem &se, const Elem &te, Type ty) {
+      Z3Expr pViol = se.np.land(te.np.lnot());
+      Z3Expr vViol = se.np.land(te.np).land(elemValRefines(ctx, se, te, ty).lnot());
+      poisonViols.push_back(pViol);
+      viols.push_back(pViol.lor(vViol));
+    };
     for (size_t i = 0; i < srcRets.size(); ++i) {
-      if (std::holds_alternative<TensorVal>(srcRets[i]) &&
-          std::holds_alternative<TensorVal>(tgtRets[i])) {
+      if (srcRets[i].index() != tgtRets[i].index())
+        return {VerifyStatus::Error, "Return value kind mismatch", {}, elapsed()};
+      if (std::holds_alternative<TensorVal>(srcRets[i])) {
         const auto &sr = std::get<TensorVal>(srcRets[i]);
         const auto &tr = std::get<TensorVal>(tgtRets[i]);
         if (sr.numel() != tr.numel())
@@ -463,12 +500,33 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
             if (!seenPairs.insert(pk).second)
               continue;
           }
-          Z3Expr pViol = se.np.land(te.np.lnot());
-          Z3Expr vViol = se.np.land(te.np)
-                             .land(elemValRefines(ctx, se, te, sr.elemType).lnot());
-          poisonViols.push_back(pViol);
-          viols.push_back(pViol.lor(vViol));
+          addScalarRef(se, te, sr.elemType);
         }
+      } else if (std::holds_alternative<TensorDescVal>(srcRets[i])) {
+        const auto &sd = std::get<TensorDescVal>(srcRets[i]);
+        const auto &td = std::get<TensorDescVal>(tgtRets[i]);
+        if (sd.blockShape != td.blockShape || sd.shape.size() != td.shape.size() ||
+            sd.strides.size() != td.strides.size() || sd.elemType != td.elemType)
+          return {VerifyStatus::Incorrect, "Tensor descriptor return metadata mismatch", {}, elapsed()};
+        Type i32Ty = IntegerType::get(srcFunc->getContext(), 32);
+        Type i64Ty = IntegerType::get(srcFunc->getContext(), 64);
+        addScalarRef(sd.base, td.base, i64Ty);
+        for (size_t d = 0; d < sd.shape.size(); ++d)
+          addScalarRef(sd.shape[d], td.shape[d], i32Ty);
+        for (size_t d = 0; d < sd.strides.size(); ++d)
+          addScalarRef(sd.strides[d], td.strides[d], i64Ty);
+        viols.push_back(sd.padNaN.ne(td.padNaN));
+      } else if (std::holds_alternative<BufferDescVal>(srcRets[i])) {
+        const auto &sb = std::get<BufferDescVal>(srcRets[i]);
+        const auto &tb = std::get<BufferDescVal>(tgtRets[i]);
+        Type i32Ty = IntegerType::get(srcFunc->getContext(), 32);
+        Type i64Ty = IntegerType::get(srcFunc->getContext(), 64);
+        addScalarRef(sb.base, tb.base, i64Ty);
+        addScalarRef(sb.numRecords, tb.numRecords, i32Ty);
+      } else if (std::holds_alternative<AsyncTokenVal>(srcRets[i])) {
+        continue;
+      } else {
+        return {VerifyStatus::Error, "Unsupported non-tensor return value kind", {}, elapsed()};
       }
     }
   }
@@ -598,13 +656,29 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
         Z3Model m = solver.model();
         auto cex = extractCex(m, symArgs, srcRets, tgtRets, opts.cexFull);
         bool isPoison = false;
+        auto checkElemPoison = [&](const Elem &se, const Elem &te) {
+          if (m.eval(se.np).isTrue() && m.eval(te.np).isFalse())
+            isPoison = true;
+        };
         for (size_t i = 0; i < srcRets.size(); ++i) {
           if (std::holds_alternative<TensorVal>(srcRets[i])) {
             const auto &sr = std::get<TensorVal>(srcRets[i]);
             const auto &tr = std::get<TensorVal>(tgtRets[i]);
             for (size_t k = 0; k < sr.numel(); ++k)
-              if (m.eval(sr.elems[k].np).isTrue() && m.eval(tr.elems[k].np).isFalse())
-                isPoison = true;
+              checkElemPoison(sr.elems[k], tr.elems[k]);
+          } else if (std::holds_alternative<TensorDescVal>(srcRets[i])) {
+            const auto &sd = std::get<TensorDescVal>(srcRets[i]);
+            const auto &td = std::get<TensorDescVal>(tgtRets[i]);
+            checkElemPoison(sd.base, td.base);
+            for (size_t d = 0; d < sd.shape.size(); ++d)
+              checkElemPoison(sd.shape[d], td.shape[d]);
+            for (size_t d = 0; d < sd.strides.size(); ++d)
+              checkElemPoison(sd.strides[d], td.strides[d]);
+          } else if (std::holds_alternative<BufferDescVal>(srcRets[i])) {
+            const auto &sb = std::get<BufferDescVal>(srcRets[i]);
+            const auto &tb = std::get<BufferDescVal>(tgtRets[i]);
+            checkElemPoison(sb.base, tb.base);
+            checkElemPoison(sb.numRecords, tb.numRecords);
           }
         }
         if (!isPoison) {

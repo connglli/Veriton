@@ -56,7 +56,8 @@ static bool sameSymVal(const SymVal &a, const SymVal &b) {
   if (std::holds_alternative<MemDescVal>(a)) {
     const auto &ma = std::get<MemDescVal>(a);
     const auto &mb = std::get<MemDescVal>(b);
-    if (ma.bufId != mb.bufId || ma.shape != mb.shape || ma.perm != mb.perm ||
+    if (ma.bufId != mb.bufId || ma.shape != mb.shape || ma.baseShape != mb.baseShape ||
+        ma.perm != mb.perm ||
         ma.prefixIndices.size() != mb.prefixIndices.size() ||
         ma.subviewOffsets.size() != mb.subviewOffsets.size())
       return false;
@@ -214,7 +215,8 @@ std::optional<SymVal> SymbolicExecutor::iteSymVal(const Z3Expr &c,
   if (std::holds_alternative<MemDescVal>(a) && std::holds_alternative<MemDescVal>(b)) {
     const auto &ma = std::get<MemDescVal>(a);
     const auto &mb = std::get<MemDescVal>(b);
-    if (ma.bufId == mb.bufId && ma.shape == mb.shape && ma.perm == mb.perm &&
+    if (ma.bufId == mb.bufId && ma.shape == mb.shape && ma.baseShape == mb.baseShape &&
+        ma.perm == mb.perm &&
         ma.prefixIndices.size() == mb.prefixIndices.size() &&
         ma.subviewOffsets.size() == mb.subviewOffsets.size()) {
       MemDescVal out = ma;

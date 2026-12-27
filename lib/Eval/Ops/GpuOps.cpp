@@ -101,6 +101,10 @@ template <> struct OpEval<triton::gpu::LocalStoreOp> {
 template <> struct OpEval<triton::gpu::MemDescIndexOp> {
   static bool eval(triton::gpu::MemDescIndexOp o, EvalContext &ec) {
     const auto &md = std::get<CMemDesc>(ec.env[o.getSrc()]);
+    if (!md.perm.empty() || !md.offsets.empty()) {
+      ec.st.err = "Unsupported ttg.memdesc_index on transposed/subsliced view";
+      return false;
+    }
     CElem ie = std::get<CTensor>(ec.env[o.getIndex()]).elems[0];
     if (ie.poison) { ec.st.setUB("memdesc_index poison"); return true; }
     CMemDesc out = md;
@@ -113,9 +117,25 @@ template <> struct OpEval<triton::gpu::MemDescIndexOp> {
 
 template <> struct OpEval<triton::gpu::MemDescSubsliceOp> {
   static bool eval(triton::gpu::MemDescSubsliceOp o, EvalContext &ec) {
-    CMemDesc out = std::get<CMemDesc>(ec.env[o.getSrc()]);
+    const auto &md = std::get<CMemDesc>(ec.env[o.getSrc()]);
+    auto offs = o.getOffsets();
+    size_t rank = md.shape.size();
+    if (offs.size() != rank) {
+      ec.st.err = "memdesc_subslice offset rank mismatch";
+      return false;
+    }
+    CMemDesc out = md;
     out.shape = getShapeVec(o.getType());
-    out.offsets.assign(o.getOffsets().begin(), o.getOffsets().end());
+    if (out.offsets.empty())
+      out.offsets.assign(rank, 0);
+    for (size_t od = 0; od < rank; ++od) {
+      size_t dstDim = md.perm.empty() ? od : static_cast<size_t>(md.perm[od]);
+      if (dstDim >= out.offsets.size()) {
+        ec.st.err = "memdesc_subslice permutation dimension out of range";
+        return false;
+      }
+      out.offsets[dstDim] += offs[od];
+    }
     ec.setR(*o, 0, std::move(out));
     return true;
   }
@@ -123,9 +143,25 @@ template <> struct OpEval<triton::gpu::MemDescSubsliceOp> {
 
 template <> struct OpEval<triton::gpu::MemDescTransOp> {
   static bool eval(triton::gpu::MemDescTransOp o, EvalContext &ec) {
-    CMemDesc out = std::get<CMemDesc>(ec.env[o.getSrc()]);
+    const auto &md = std::get<CMemDesc>(ec.env[o.getSrc()]);
+    auto order = o.getOrder();
+    size_t rank = md.shape.size();
+    if (order.size() != rank) {
+      ec.st.err = "memdesc_trans permutation rank mismatch";
+      return false;
+    }
+    CMemDesc out = md;
     out.shape = getShapeVec(o.getType());
-    out.perm.assign(o.getOrder().begin(), o.getOrder().end());
+    std::vector<int32_t> newPerm(rank);
+    for (size_t od = 0; od < rank; ++od) {
+      int32_t srcDim = order[od];
+      if (srcDim < 0 || static_cast<size_t>(srcDim) >= rank) {
+        ec.st.err = "memdesc_trans permutation index out of range";
+        return false;
+      }
+      newPerm[od] = md.perm.empty() ? srcDim : md.perm[static_cast<size_t>(srcDim)];
+    }
+    out.perm = std::move(newPerm);
     ec.setR(*o, 0, std::move(out));
     return true;
   }
@@ -233,11 +269,17 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMSubSliceOp> {
     if (out.offsets.empty())
       out.offsets.assign(out.shape.size(), 0);
     int32_t dim = o.getDim();
-    if (dim < 0 || static_cast<size_t>(dim) >= out.offsets.size()) {
+    if (dim < 0 || static_cast<size_t>(dim) >= out.shape.size()) {
       ec.st.err = "tmem_subslice dim out of range";
       return false;
     }
-    out.offsets[static_cast<size_t>(dim)] += o.getOffset();
+    size_t dstDim = out.perm.empty() ? static_cast<size_t>(dim)
+                                     : static_cast<size_t>(out.perm[static_cast<size_t>(dim)]);
+    if (dstDim >= out.offsets.size()) {
+      ec.st.err = "tmem_subslice dim out of range";
+      return false;
+    }
+    out.offsets[dstDim] += o.getOffset();
     ec.setR(*o, 0, std::move(out));
     return true;
   }

@@ -57,4 +57,8 @@ size_t flatFromCoords(llvm::ArrayRef<int64_t> coords,
 unsigned mlirScalarBitWidth(mlir::Type ty);
 unsigned mlirScalarByteWidth(mlir::Type ty);
 
+// True if two MLIR types have matching structural kind, shape, and element type
+// (ignoring Triton tensor/descriptor layout encodings).
+bool typesStructurallyCompatible(mlir::Type a, mlir::Type b);
+
 } // namespace veriton
