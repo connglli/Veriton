@@ -1,5 +1,8 @@
 #include "../EvalRegistry.h"
 
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -44,6 +47,26 @@ template <> struct OpEval<arith::ConstantOp> {
 template <> struct OpEval<ub::PoisonOp> {
   static bool eval(ub::PoisonOp o, EvalContext &ec) {
     Type rty = o.getType();
+    if (auto tdTy = dyn_cast<triton::TensorDescType>(rty)) {
+      auto blockShape = getShapeVec(tdTy.getBlockType());
+      size_t rank = blockShape.size();
+      ec.setR(*o, 0, CTensorDesc{{true, 0}, std::vector<CElem>(rank, {true, 0}),
+                                 std::vector<CElem>(rank, {true, 0}), blockShape,
+                                 getElemType(tdTy.getBlockType()), false});
+      return true;
+    }
+    if (auto bdTy = dyn_cast<triton::amdgpu::BufferDescType>(rty)) {
+      ec.setR(*o, 0, CBufferDesc{{true, 0}, {true, 0}, bdTy.getElementType()});
+      return true;
+    }
+    if (isa<triton::gpu::AsyncTokenType>(rty)) {
+      ec.setR(*o, 0, CToken{});
+      return true;
+    }
+    if (isa<triton::gpu::MemDescType>(rty) || !isSupportedEvalType(rty)) {
+      ec.st.err = "Unsupported ub.poison type";
+      return false;
+    }
     auto sh = getShapeVec(rty);
     ec.setR(*o, 0, CTensor{sh, getElemType(rty), std::vector<CElem>(numelFromShape(sh), {true, 0})});
     return true;
@@ -294,6 +317,11 @@ template <> struct OpEval<arith::CmpIOp> {
 
 template <> struct OpEval<arith::SelectOp> {
   static bool eval(arith::SelectOp o, EvalContext &ec) {
+    if (!std::holds_alternative<CTensor>(ec.env[o.getTrueValue()]) ||
+        !std::holds_alternative<CTensor>(ec.env[o.getFalseValue()])) {
+      ec.st.err = "Unsupported arith.select on non-tensor value";
+      return false;
+    }
     const auto &c = std::get<CTensor>(ec.env[o.getCondition()]);
     const auto &t = std::get<CTensor>(ec.env[o.getTrueValue()]);
     const auto &f = std::get<CTensor>(ec.env[o.getFalseValue()]);

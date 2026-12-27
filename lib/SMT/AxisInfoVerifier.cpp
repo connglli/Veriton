@@ -133,9 +133,9 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         strides[d] = strides[d + 1] * static_cast<size_t>(shape[d + 1]);
 
       for (size_t d = 0; d < rank; ++d) {
-        int64_t cont = ai->getContiguity(d);
+        int64_t cont = std::max<int64_t>(1, ai->getContiguity(d));
         int64_t div = ai->getDivisibility(d);
-        int64_t cons = ai->getConstancy(d);
+        int64_t cons = std::max<int64_t>(1, ai->getConstancy(d));
         int64_t dimSz = shape[d];
 
         for (size_t f = 0; f < tv.numel(); ++f) {

@@ -393,7 +393,9 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
           }
       }
       for (size_t d = 0; d < sh.size(); ++d) {
-        int64_t cont = ai->getContiguity(d), div = ai->getDivisibility(d), cons = ai->getConstancy(d);
+        int64_t cont = std::max<int64_t>(1, ai->getContiguity(d));
+        int64_t div = ai->getDivisibility(d);
+        int64_t cons = std::max<int64_t>(1, ai->getConstancy(d));
         for (size_t f = 0; f < tv.elems.size(); ++f) {
           if (tv.elems[f].poison) continue;
           int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(sh[d]));

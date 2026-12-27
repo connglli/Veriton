@@ -258,6 +258,72 @@ template <> struct OpEval<scf::ExecuteRegionOp> {
   }
 };
 
+static llvm::SmallVector<int64_t, 4> parseEvalHintVec(DictionaryAttr attrs, StringRef name) {
+  llvm::SmallVector<int64_t, 4> out;
+  Attribute a = attrs.get(name);
+  if (!a)
+    return out;
+  if (auto ia = dyn_cast<IntegerAttr>(a))
+    out.push_back(ia.getInt());
+  else if (auto dense = dyn_cast<DenseElementsAttr>(a))
+    for (const llvm::APInt &v : dense.getValues<llvm::APInt>())
+      out.push_back(v.getSExtValue());
+  else if (auto arr = dyn_cast<DenseI32ArrayAttr>(a))
+    for (int32_t v : arr.asArrayRef())
+      out.push_back(v);
+  return out;
+}
+
+static void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState &st) {
+  auto contVec = parseEvalHintVec(attrs, "tt.contiguity");
+  auto divVec = parseEvalHintVec(attrs, "tt.divisibility");
+  auto consVec = parseEvalHintVec(attrs, "tt.constancy");
+  if (contVec.empty() && divVec.empty() && consVec.empty())
+    return;
+  bool isIntOrPtr = isa<IntegerType, IndexType, triton::PointerType>(tv.elemTy);
+  unsigned bw = mlirScalarBitWidth(tv.elemTy);
+  unsigned ptrStride = 1;
+  if (auto pt = dyn_cast<triton::PointerType>(tv.elemTy))
+    ptrStride = mlirScalarByteWidth(pt.getPointeeType());
+  if (tv.shape.empty()) {
+    if (isIntOrPtr && !divVec.empty() && divVec[0] > 1 && !tv.elems[0].poison) {
+      if ((maskU(tv.elems[0].bits, bw) % static_cast<uint64_t>(divVec[0])) != 0)
+        st.setUB("callee parameter tt.divisibility violated");
+    }
+    return;
+  }
+  size_t rank = tv.shape.size();
+  llvm::SmallVector<size_t, 4> strides(rank, 1);
+  for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
+    strides[d] = strides[d + 1] * static_cast<size_t>(tv.shape[d + 1]);
+  for (size_t d = 0; d < rank; ++d) {
+    int64_t cont = (d < contVec.size() && contVec[d] > 0) ? contVec[d] : 1;
+    int64_t div = (d < divVec.size()) ? divVec[d] : 1;
+    int64_t cons = (d < consVec.size() && consVec[d] > 0) ? consVec[d] : 1;
+    for (size_t f = 0; f < tv.elems.size(); ++f) {
+      int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(tv.shape[d]));
+      if (isIntOrPtr && cont > 1 && (cd % cont) != 0) {
+        size_t bf = f - static_cast<size_t>(cd % cont) * strides[d];
+        if (!tv.elems[bf].poison && !tv.elems[f].poison) {
+          uint64_t exp = maskU(tv.elems[bf].bits + static_cast<uint64_t>(cd % cont) * ptrStride, bw);
+          if (maskU(tv.elems[f].bits, bw) != exp)
+            st.setUB("callee parameter tt.contiguity violated");
+        }
+      }
+      if (isIntOrPtr && div > 1 && (cd % cont) == 0 && !tv.elems[f].poison) {
+        if ((maskU(tv.elems[f].bits, bw) % static_cast<uint64_t>(div)) != 0)
+          st.setUB("callee parameter tt.divisibility violated");
+      }
+      if (cons > 1 && (cd % cons) != 0) {
+        size_t bf = f - static_cast<size_t>(cd % cons) * strides[d];
+        if (!tv.elems[bf].poison && !tv.elems[f].poison &&
+            !elemEqual(tv.elems[bf], tv.elems[f], tv.elemTy))
+          st.setUB("callee parameter tt.constancy violated");
+      }
+    }
+  }
+}
+
 static bool evalCallOp(Operation &op, StringRef calleeName, ValueRange operands,
                        EvalContext &ec) {
   ModuleOp mod = op.getParentOfType<ModuleOp>();
@@ -275,8 +341,15 @@ static bool evalCallOp(Operation &op, StringRef calleeName, ValueRange operands,
   Region &body = callee->getRegion(0);
   Block &entry = body.front();
   llvm::DenseMap<Value, CVal> callEnv;
-  for (size_t i = 0; i < entry.getNumArguments() && i < operands.size(); ++i)
+  for (size_t i = 0; i < entry.getNumArguments() && i < operands.size(); ++i) {
     callEnv[entry.getArgument(i)] = ec.env[operands[i]];
+    if (DictionaryAttr attrs = callee.getArgAttrDict(i)) {
+      if (std::holds_alternative<CTensor>(ec.env[operands[i]]))
+        checkConcreteArgHintsUB(std::get<CTensor>(ec.env[operands[i]]), attrs, ec.st);
+    }
+  }
+  if (ec.st.ub)
+    return true;
   ++ec.st.callDepth;
   std::vector<CVal> rets;
   bool ok = ec.execRegion(body, std::move(callEnv), rets);

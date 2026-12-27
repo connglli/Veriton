@@ -1,0 +1,17 @@
+// Verify arith.select on !tt.tensordesc returns clean error (exit 2) without
+// aborting, and tt.contiguity = 0 with tt.divisibility > 1 does not SIGFPE.
+// RUN: bash -c 'out=$(%veriton-exec --func=sel_desc %s 2>&1); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "Unsupported arith.select"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=sel_desc %s 2>&1); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "Unsupported arith.select"'
+// RUN: %veriton-tv %s | grep -q "Transformation seems to be correct!"
+module {
+  tt.func @sel_desc(%c: i1, %d1: !tt.tensordesc<4xf32>, %d2: !tt.tensordesc<4xf32>) -> !tt.tensordesc<4xf32> {
+    %r = arith.select %c, %d1, %d2 : !tt.tensordesc<4xf32>
+    tt.return %r : !tt.tensordesc<4xf32>
+  }
+  tt.func @src(%x: tensor<4xi32> {tt.contiguity = dense<0> : tensor<1xi32>, tt.divisibility = dense<16> : tensor<1xi32>}) -> tensor<4xi32> {
+    tt.return %x : tensor<4xi32>
+  }
+  tt.func @tgt(%x: tensor<4xi32> {tt.contiguity = dense<0> : tensor<1xi32>, tt.divisibility = dense<16> : tensor<1xi32>}) -> tensor<4xi32> {
+    tt.return %x : tensor<4xi32>
+  }
+}

@@ -340,6 +340,11 @@ template <> struct OpSMT<arith::CmpIOp> {
 template <> struct OpSMT<arith::SelectOp> {
   static bool toSMT(arith::SelectOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
+    if (!std::holds_alternative<TensorVal>(ec.env[o.getTrueValue()]) ||
+        !std::holds_alternative<TensorVal>(ec.env[o.getFalseValue()])) {
+      ec.st.errorMsg = "Unsupported arith.select on non-tensor value";
+      return false;
+    }
     const auto &c = std::get<TensorVal>(ec.env[o.getCondition()]);
     const auto &t = std::get<TensorVal>(ec.env[o.getTrueValue()]);
     const auto &f = std::get<TensorVal>(ec.env[o.getFalseValue()]);

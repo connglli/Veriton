@@ -61,6 +61,11 @@ public:
   SharedEnv &shared() { return shared_; }
 
   void addUB(const Z3Expr &cond);
+  void addHitUnrollBound(const Z3Expr &cond) {
+    Z3Expr live = cond.land(ub.lnot());
+    if (!live.isFalse())
+      hitUnrollBound = hitUnrollBound.lor(live);
+  }
   Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy, const Z3Expr &active) {
     return mem.loadBytes(addr, nbytes, elemTy, active, ub);
   }

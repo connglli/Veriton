@@ -323,9 +323,25 @@ Elem MemoryState::loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, Type el
     valids.push_back(env_.validRead.select(slot));
   }
   recordUB(ctx(), ubOut, active.land(ctx().mkAnd(valids).lnot()));
-  size_t seqIdx = volatileEvents_.size();
+  bool allPriorTrue = true;
+  for (const auto &ev : volatileEvents_) {
+    if (!ev.active.isTrue()) {
+      allPriorTrue = false;
+      break;
+    }
+  }
+  size_t maxIdx = volatileEvents_.size();
+  Elem res = env_.getVolatileRead(maxIdx, elemTy);
+  if (!allPriorTrue && maxIdx > 0) {
+    Z3Expr dynIdx = ctx().bvVal(0, 32);
+    for (const auto &ev : volatileEvents_)
+      dynIdx = dynIdx.bvadd(ctx().ite(ev.active, ctx().bvVal(1, 32), ctx().bvVal(0, 32)));
+    for (size_t k = maxIdx; k-- > 0;)
+      res = iteElem(ctx(), dynIdx.eq(ctx().bvVal(k, 32)),
+                    env_.getVolatileRead(k, elemTy), res);
+  }
   volatileEvents_.push_back(VolatileEvent{active, addr, nbytes});
-  return env_.getVolatileRead(seqIdx, elemTy);
+  return res;
 }
 
 void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
@@ -452,23 +468,61 @@ MemoryRefinementQuery MemoryState::buildGlobalRefinementMismatch(const MemorySta
 Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
   if (volatileEvents_.empty() && tgt.volatileEvents_.empty())
     return ctx().boolVal(false);
+  bool allTrue = true;
+  for (const auto &ev : volatileEvents_)
+    if (!ev.active.isTrue()) { allTrue = false; break; }
+  if (allTrue) {
+    for (const auto &ev : tgt.volatileEvents_)
+      if (!ev.active.isTrue()) { allTrue = false; break; }
+  }
   size_t maxN = std::max(volatileEvents_.size(), tgt.volatileEvents_.size());
-  std::vector<Z3Expr> viols;
-  viols.reserve(maxN);
-  for (size_t i = 0; i < maxN; ++i) {
-    if (i >= volatileEvents_.size()) {
-      viols.push_back(tgt.volatileEvents_[i].active);
-    } else if (i >= tgt.volatileEvents_.size()) {
-      viols.push_back(volatileEvents_[i].active);
-    } else {
-      const auto &s = volatileEvents_[i];
-      const auto &t = tgt.volatileEvents_[i];
-      Z3Expr actDiff = s.active.ne(t.active);
-      Z3Expr detDiff = (s.nbytes != t.nbytes)
-                           ? s.active
-                           : s.active.land(s.addr.ne(t.addr));
-      viols.push_back(actDiff.lor(detDiff));
+  if (allTrue) {
+    std::vector<Z3Expr> viols;
+    viols.reserve(maxN);
+    for (size_t i = 0; i < maxN; ++i) {
+      if (i >= volatileEvents_.size()) {
+        viols.push_back(tgt.volatileEvents_[i].active);
+      } else if (i >= tgt.volatileEvents_.size()) {
+        viols.push_back(volatileEvents_[i].active);
+      } else {
+        const auto &s = volatileEvents_[i];
+        const auto &t = tgt.volatileEvents_[i];
+        Z3Expr detDiff = (s.nbytes != t.nbytes)
+                             ? s.active
+                             : s.active.land(s.addr.ne(t.addr));
+        viols.push_back(detDiff);
+      }
     }
+    return ctx().mkOr(viols);
+  }
+
+  // Compact active volatile accesses into dynamic-order trace slots so dead or
+  // mutually-exclusive branch volatile loads do not desynchronize indices.
+  auto compactTrace = [&](const std::vector<VolatileEvent> &evs,
+                          Z3Expr &cntOut, std::vector<Z3Expr> &addrsOut,
+                          std::vector<Z3Expr> &bytesOut) {
+    cntOut = ctx().bvVal(0, 32);
+    addrsOut.assign(maxN, ctx().bvVal(0, env_.ptrBits));
+    bytesOut.assign(maxN, ctx().bvVal(0, 32));
+    for (const auto &ev : evs) {
+      for (size_t k = 0; k < maxN; ++k) {
+        Z3Expr hit = ev.active.land(cntOut.eq(ctx().bvVal(k, 32)));
+        addrsOut[k] = ctx().ite(hit, ev.addr, addrsOut[k]);
+        bytesOut[k] = ctx().ite(hit, ctx().bvVal(ev.nbytes, 32), bytesOut[k]);
+      }
+      cntOut = cntOut.bvadd(ctx().ite(ev.active, ctx().bvVal(1, 32), ctx().bvVal(0, 32)));
+    }
+  };
+  Z3Expr sCnt, tCnt;
+  std::vector<Z3Expr> sAddrs, tAddrs, sBytes, tBytes;
+  compactTrace(volatileEvents_, sCnt, sAddrs, sBytes);
+  compactTrace(tgt.volatileEvents_, tCnt, tAddrs, tBytes);
+  std::vector<Z3Expr> viols;
+  viols.reserve(maxN + 1);
+  viols.push_back(sCnt.ne(tCnt));
+  for (size_t k = 0; k < maxN; ++k) {
+    Z3Expr activeK = ctx().bvVal(k, 32).bvult(sCnt);
+    viols.push_back(activeK.land(sAddrs[k].ne(tAddrs[k]).lor(sBytes[k].ne(tBytes[k]))));
   }
   return ctx().mkOr(viols);
 }

@@ -1,0 +1,13 @@
+// Verify an infinite multi-block CFG loop in @tgt exceeding --unroll (leaving
+// tgtRets empty) does not crash Verifier.
+// RUN: %veriton-tv --unroll=2 %s | grep -q "Transformation seems to be correct!"
+module {
+  tt.func @src(%x: i32) -> i32 {
+    tt.return %x : i32
+  }
+  tt.func @tgt(%x: i32) -> i32 {
+    cf.br ^loop
+  ^loop:
+    cf.br ^loop
+  }
+}

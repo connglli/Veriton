@@ -3,9 +3,13 @@
 #include "SemanticsDetail.h"
 #include "veriton/Verifier.h"
 
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include <algorithm>
 #include <bit>
@@ -94,9 +98,9 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv,
     ptrStride = mlirScalarByteWidth(pt.getPointeeType());
 
   for (size_t d = 0; d < rank; ++d) {
-    int64_t cont = (d < contVec.size()) ? contVec[d] : 1;
+    int64_t cont = (d < contVec.size() && contVec[d] > 0) ? contVec[d] : 1;
     int64_t div = (d < divVec.size()) ? divVec[d] : 1;
-    int64_t cons = (d < consVec.size()) ? consVec[d] : 1;
+    int64_t cons = (d < consVec.size() && consVec[d] > 0) ? consVec[d] : 1;
     int64_t dimSz = shape[d];
     for (size_t f = 0; f < tv.numel(); ++f) {
       int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(dimSz));
@@ -353,14 +357,34 @@ inline void collectUsedGridPreconds(llvm::ArrayRef<mlir::Operation *> funcs,
                                     SharedEnv &shared,
                                     std::vector<Z3Expr> &preconds) {
   bool axisUsed[3] = {false, false, false};
+  llvm::SmallPtrSet<mlir::Operation *, 16> visited;
+  std::vector<mlir::Operation *> worklist;
   for (mlir::Operation *fn : funcs) {
-    if (!fn)
-      continue;
+    if (fn && visited.insert(fn).second)
+      worklist.push_back(fn);
+  }
+  while (!worklist.empty()) {
+    mlir::Operation *fn = worklist.back();
+    worklist.pop_back();
+    auto mod = fn->getParentOfType<mlir::ModuleOp>();
     fn->walk([&](mlir::Operation *op) {
       if (auto pid = mlir::dyn_cast<mlir::triton::GetProgramIdOp>(op))
         axisUsed[static_cast<unsigned>(pid.getAxis())] = true;
       else if (auto np = mlir::dyn_cast<mlir::triton::GetNumProgramsOp>(op))
         axisUsed[static_cast<unsigned>(np.getAxis())] = true;
+      else if (mod) {
+        mlir::StringRef calleeName;
+        if (auto tc = mlir::dyn_cast<mlir::triton::CallOp>(op))
+          calleeName = tc.getCallee();
+        else if (auto fc = mlir::dyn_cast<mlir::func::CallOp>(op))
+          calleeName = fc.getCallee();
+        if (!calleeName.empty()) {
+          if (auto callee = mod.lookupSymbol<mlir::FunctionOpInterface>(calleeName)) {
+            if (!callee.isExternal() && visited.insert(callee.getOperation()).second)
+              worklist.push_back(callee.getOperation());
+          }
+        }
+      }
     });
   }
   Z3Ctx &ctx = shared.ctx;

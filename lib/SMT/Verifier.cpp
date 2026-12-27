@@ -119,7 +119,9 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
 
   std::vector<Z3Expr> viols;
   std::vector<Z3Expr> poisonViols;
-  if (!srcRets.empty()) {
+  if (!srcRets.empty() && !tgtRets.empty()) {
+    if (srcRets.size() != tgtRets.size())
+      return {VerifyStatus::Error, "Return value count mismatch", {}, elapsed()};
     std::unordered_set<RetPairKey, RetPairKeyHash> seenPairs;
     auto addScalarRef = [&](const Elem &se, const Elem &te, Type ty) {
       Z3Expr pViol = se.np.land(te.np.lnot());

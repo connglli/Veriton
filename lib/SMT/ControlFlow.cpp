@@ -3,6 +3,7 @@
 
 #include "ControlFlowDetail.h"
 #include "OpRegistry.h"
+#include "VerifierDetail.h"
 #include "veriton/Semantics.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -200,12 +201,15 @@ bool SymbolicExecutor::execStructuredControlFlow(
     const auto &ct = std::get<TensorVal>(env[o.getCondition()]);
     const Elem &ce = ct.elems[0];
     st_.addUB(pathCond.land(ce.np.lnot()));
+    Z3Expr condPath = pathCond.land(ce.np);
+    if (condPath.isFalse())
+      return bindFallback();
     Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
 
     if (cBool.isTrue()) {
       auto tEnv = env;
       std::vector<SymVal> tRets;
-      if (!execBlockOps(o.getThenRegion().front(), tEnv, pathCond, tRets, nullptr))
+      if (!execBlockOps(o.getThenRegion().front(), tEnv, condPath, tRets, nullptr))
         return false;
       for (unsigned i = 0; i < o.getNumResults() && i < tRets.size(); ++i)
         setRes(i, std::move(tRets[i]));
@@ -215,7 +219,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
       std::vector<SymVal> fRets;
       if (!o.getElseRegion().empty()) {
         auto fEnv = env;
-        if (!execBlockOps(o.getElseRegion().front(), fEnv, pathCond, fRets, nullptr))
+        if (!execBlockOps(o.getElseRegion().front(), fEnv, condPath, fRets, nullptr))
           return false;
       }
       for (unsigned i = 0; i < o.getNumResults() && i < fRets.size(); ++i)
@@ -226,7 +230,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
     auto snap0 = st_.snapshot();
     auto tEnv = env;
     std::vector<SymVal> tRets;
-    if (!execBlockOps(o.getThenRegion().front(), tEnv, pathCond.land(cBool), tRets, nullptr))
+    if (!execBlockOps(o.getThenRegion().front(), tEnv, condPath.land(cBool), tRets, nullptr))
       return false;
     auto tSnap = st_.snapshot();
 
@@ -234,7 +238,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
     std::vector<SymVal> fRets;
     if (!o.getElseRegion().empty()) {
       auto fEnv = env;
-      if (!execBlockOps(o.getElseRegion().front(), fEnv, pathCond.land(cBool.lnot()), fRets, nullptr))
+      if (!execBlockOps(o.getElseRegion().front(), fEnv, condPath.land(cBool.lnot()), fRets, nullptr))
         return false;
     }
     auto fSnap = st_.snapshot();
@@ -256,59 +260,54 @@ bool SymbolicExecutor::execStructuredControlFlow(
     const Elem &ubE = ubT.elems[0];
     const Elem &stE = stT.elems[0];
     bool isUnsigned = o.getUnsignedCmp();
-    st_.addUB(pathCond.land(lbE.np.lnot().lor(ubE.np.lnot()).lor(stE.np.lnot())));
+    Z3Expr boundsDef = lbE.np.land(ubE.np).land(stE.np);
+    st_.addUB(pathCond.land(boundsDef.lnot()));
+    Z3Expr loopPath = pathCond.land(boundsDef);
 
     std::vector<SymVal> curArgs;
     for (Value init : o.getInitArgs())
       curArgs.push_back(env[init]);
+    if (loopPath.isFalse()) {
+      for (unsigned i = 0; i < o.getNumResults(); ++i)
+        setRes(i, curArgs[i]);
+      return true;
+    }
     Block &body = o.getRegion().front();
     Type ivTy = o.getInductionVar().getType();
 
-    // Fast exact unrolling when bounds are static constants
+    // Fast exact unrolling when bounds are static constants (simulating exact
+    // modular IV wrap-around up to maxUnroll steps).
     Z3Expr lbS = lbE.val.simplify(), ubS = ubE.val.simplify(), stS = stE.val.simplify();
     uint64_t lbU = 0, ubU = 0, stU = 0;
-    if (lbS.bvSize() <= 64 && lbS.isBVNumeral(lbU) && ubS.isBVNumeral(ubU) && stS.isBVNumeral(stU)) {
+    if (lbS.bvSize() <= 64 && lbS.isBVNumeral(lbU) && ubS.isBVNumeral(ubU) &&
+        stS.isBVNumeral(stU)) {
       unsigned bw = lbS.bvSize();
+      uint64_t mask = (bw == 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
       auto toSigned = [&](uint64_t u) -> int64_t {
         if (bw == 64) return static_cast<int64_t>(u);
         uint64_t signBit = 1ULL << (bw - 1);
         return (u & signBit) ? static_cast<int64_t>(u | (~0ULL << bw)) : static_cast<int64_t>(u);
       };
-      bool positiveStep = isUnsigned ? (stU > 0) : (toSigned(stU) > 0);
-      if (positiveStep) {
-        uint64_t stepMag = isUnsigned ? stU : static_cast<uint64_t>(toSigned(stU));
-        uint64_t iters = 0;
-        if (isUnsigned) {
-          if (lbU < ubU) {
-            uint64_t diff = ubU - lbU;
-            iters = 1ULL + (diff - 1ULL) / stepMag;
-          }
-        } else {
-          int64_t lbI = toSigned(lbU), ubI = toSigned(ubU);
-          if (lbI < ubI) {
-            uint64_t diff = static_cast<uint64_t>(ubI) - static_cast<uint64_t>(lbI);
-            iters = 1ULL + (diff - 1ULL) / stepMag;
-          }
-        }
-        if (iters > st_.maxUnroll) {
-          st_.hitUnrollBound = st_.hitUnrollBound.lor(pathCond);
-          iters = st_.maxUnroll;
-        }
-        for (uint64_t k = 0; k < iters; ++k) {
-          uint64_t ivVal = lbU + k * stU;
-          llvm::DenseMap<Value, SymVal> subEnv = env;
-          subEnv[body.getArgument(0)] = TensorVal{{}, ivTy, {Elem{ctx.bvVal(ivVal, bw), ctx.boolVal(true)}}};
-          for (size_t i = 0; i < curArgs.size(); ++i)
-            subEnv[body.getArgument(i + 1)] = curArgs[i];
-          std::vector<SymVal> nextArgs;
-          if (!execBlockOps(body, subEnv, pathCond, nextArgs, nullptr))
-            return false;
-          curArgs = std::move(nextArgs);
-        }
-        for (unsigned i = 0; i < o.getNumResults(); ++i)
-          setRes(i, curArgs[i]);
-        return true;
+      auto inBounds = [&](uint64_t iv) -> bool {
+        return isUnsigned ? (iv < (ubU & mask)) : (toSigned(iv) < toSigned(ubU & mask));
+      };
+      uint64_t curIvU = lbU & mask;
+      for (unsigned iter = 0; iter < st_.maxUnroll && inBounds(curIvU); ++iter) {
+        llvm::DenseMap<Value, SymVal> subEnv = env;
+        subEnv[body.getArgument(0)] = TensorVal{{}, ivTy, {Elem{ctx.bvVal(curIvU, bw), ctx.boolVal(true)}}};
+        for (size_t i = 0; i < curArgs.size(); ++i)
+          subEnv[body.getArgument(i + 1)] = curArgs[i];
+        std::vector<SymVal> nextArgs;
+        if (!execBlockOps(body, subEnv, loopPath, nextArgs, nullptr))
+          return false;
+        curArgs = std::move(nextArgs);
+        curIvU = (curIvU + stU) & mask;
       }
+      if (inBounds(curIvU))
+        st_.addHitUnrollBound(loopPath);
+      for (unsigned i = 0; i < o.getNumResults(); ++i)
+        setRes(i, curArgs[i]);
+      return true;
     }
 
     // Symbolic bounded unrolling with exact #sink-safe bound tracking
@@ -325,7 +324,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
       for (size_t i = 0; i < curArgs.size(); ++i)
         subEnv[body.getArgument(i + 1)] = curArgs[i];
       std::vector<SymVal> nextArgs;
-      if (!execBlockOps(body, subEnv, pathCond.land(stepCond), nextArgs, nullptr))
+      if (!execBlockOps(body, subEnv, loopPath.land(stepCond), nextArgs, nullptr))
         return false;
       auto snap1 = st_.snapshot();
       st_.mergeFromIf(stepCond, snap1, snap0);
@@ -338,7 +337,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
       alive = stepCond;
     }
     Z3Expr stillIn = alive.land(isUnsigned ? curIv.val.bvult(ubE.val) : curIv.val.bvslt(ubE.val));
-    st_.hitUnrollBound = st_.hitUnrollBound.lor(pathCond.land(stillIn));
+    st_.addHitUnrollBound(loopPath.land(stillIn));
     for (unsigned i = 0; i < o.getNumResults(); ++i)
       setRes(i, curArgs[i]);
     return true;
@@ -370,7 +369,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
       Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
       std::vector<SymVal> yielded(condRes.begin() + 1, condRes.end());
 
-      Z3Expr exitNow = alive.land(cBool.lnot());
+      Z3Expr exitNow = alive.land(ce.np).land(cBool.lnot());
       if (!hasFinal) {
         finalVals = yielded;
         hasFinal = true;
@@ -381,7 +380,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
           finalVals[i] = std::move(*m);
         }
       }
-      Z3Expr stepCond = alive.land(cBool);
+      Z3Expr stepCond = alive.land(ce.np).land(cBool);
       if (stepCond.simplify().isFalse()) {
         alive = ctx.boolVal(false);
         break;
@@ -402,7 +401,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
       }
       alive = stepCond;
     }
-    st_.hitUnrollBound = st_.hitUnrollBound.lor(pathCond.land(alive));
+    st_.addHitUnrollBound(pathCond.land(alive));
     if (!hasFinal)
       return bindFallback();
     for (unsigned i = 0; i < o.getNumResults() && i < finalVals.size(); ++i)
@@ -472,14 +471,25 @@ static bool callOpToSMT(Operation &op, StringRef calleeName, ValueRange operands
     return false;
   }
   if (ec.st.callDepth >= std::max(8u, ec.st.maxUnroll)) {
-    ec.st.hitUnrollBound = ec.st.hitUnrollBound.lor(ec.pathCond);
+    ec.st.addHitUnrollBound(ec.pathCond);
     return bindRegionResults(op, ec, {});
   }
   Region &body = callee->getRegion(0);
   Block &entry = body.front();
   llvm::DenseMap<Value, SymVal> callEnv;
-  for (size_t i = 0; i < entry.getNumArguments() && i < operands.size(); ++i)
+  for (size_t i = 0; i < entry.getNumArguments() && i < operands.size(); ++i) {
     callEnv[entry.getArgument(i)] = ec.env[operands[i]];
+    if (DictionaryAttr attrs = callee.getArgAttrDict(i)) {
+      if (std::holds_alternative<TensorVal>(ec.env[operands[i]])) {
+        std::vector<Z3Expr> hintUBs;
+        verifier_detail::collectArgHintConstraints(
+            ec.ctx(), std::get<TensorVal>(ec.env[operands[i]]), attrs,
+            /*isTargetUB=*/true, /*skipScalarDiv=*/false, hintUBs);
+        for (const auto &u : hintUBs)
+          ec.st.addUB(ec.pathCond.land(u));
+      }
+    }
+  }
   ++ec.st.callDepth;
   std::vector<SymVal> rets;
   bool ok = ec.execRegionCFG(body, &entry, std::move(callEnv), ec.pathCond, rets);

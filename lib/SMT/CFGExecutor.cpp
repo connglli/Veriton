@@ -249,7 +249,7 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
         if (isBackedge) {
           unsigned limit = edgeCond.isTrue() ? constMaxPasses : symMaxPasses;
           if (pass >= limit) {
-            globalHitUnroll = globalHitUnroll.lor(edgeCond);
+            globalHitUnroll = globalHitUnroll.lor(edgeCond.land(globalUB.lnot()));
             return;
           }
         }
@@ -285,16 +285,18 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
         if (auto cbr = dyn_cast<cf::CondBranchOp>(op)) {
           const auto &ct = std::get<TensorVal>(env[cbr.getCondition()]);
           const Elem &ce = ct.elems[0];
-          st_.addUB(reachCond.land(ce.np.lnot()));
+          Z3Expr condDef = (ce.np.isTrue() || ce.np.isFalse()) ? ce.np : ce.np.simplify();
+          st_.addUB(reachCond.land(condDef.lnot()));
           globalUB = globalUB.lor(st_.ub);
           globalHitUnroll = globalHitUnroll.lor(st_.hitUnrollBound);
 
           Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
+          Z3Expr liveCond = reachCond.land(condDef);
           MemorySnapshot snap = st_.mem.snapshot();
           pushSuccEdge(cbr.getTrueDest(), cbr.getTrueDestOperands(),
-                       reachCond.land(cBool), snap);
+                       liveCond.land(cBool), snap);
           pushSuccEdge(cbr.getFalseDest(), cbr.getFalseDestOperands(),
-                       reachCond.land(cBool.lnot()), snap);
+                       liveCond.land(cBool.lnot()), snap);
           terminated = true;
           break;
         }
@@ -325,7 +327,7 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
     outRets.clear();
   }
   st_.ub = globalUB;
-  st_.hitUnrollBound = globalHitUnroll;
+  st_.hitUnrollBound = globalHitUnroll.land(globalUB.lnot());
   return true;
 }
 
