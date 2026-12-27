@@ -31,14 +31,26 @@ struct SymIdx {
   bool isStatic = true;
   int64_t staticVal = 0;
   Z3Expr symVal;
+  // Optional strided dynamic decomposition for fast SMEM indexing:
+  // flatIdx == stridedBase + dynIdx * stridedStride for k in [0, stridedCount).
+  bool nonWrapping = false;
+  bool isStrided = false;
+  int64_t stridedBase = 0;
+  int64_t stridedStride = 0;
+  int64_t stridedCount = 0;
+  Z3Expr stridedDynIdx;
 
-  static SymIdx fromConst(int64_t v) { return SymIdx{true, v, {}}; }
-  static SymIdx fromSym(Z3Expr e) {
+  static SymIdx fromConst(int64_t v) { return SymIdx{true, v, {}, true}; }
+  static SymIdx fromSym(Z3Expr e, bool nonWrap = false) {
     Z3Expr s = e.simplify();
     uint64_t u = 0;
     if (s.isBVNumeral(u))
       return fromConst(static_cast<int64_t>(u));
-    return SymIdx{false, 0, s};
+    SymIdx idx;
+    idx.isStatic = false;
+    idx.symVal = std::move(s);
+    idx.nonWrapping = nonWrap;
+    return idx;
   }
 };
 
@@ -75,7 +87,14 @@ struct SharedBuffer {
   int bufId = -1;
   llvm::SmallVector<int64_t, 4> shape;
   mlir::Type elemType;
-  std::vector<Elem> elems;
+  size_t numElems = 0;
+  std::vector<Elem> elems; // used while !useArray
+  bool useArray = false;   // lazily promoted to compact Array(bvK, ...) on large dynamic access
+  unsigned idxBits = 1;
+  Z3Expr valArr;
+  Z3Expr npArr;
+  std::optional<Z3Expr> rawBitsArr;
+  std::optional<Z3Expr> anyZeroArr;
   Z3Expr alive;
 };
 
@@ -201,12 +220,14 @@ public:
 private:
   static void recordUB(Z3Ctx &c, Z3Expr &ubOut, const Z3Expr &cond);
   void applyAsyncCopy(const PendingAsyncCopy &copy);
+  SharedBuffer mergeSharedBuffer(const Z3Expr &cond, const SharedBuffer &tb,
+                                 const SharedBuffer &fb) const;
 
   GlobalMemEnv &env_;
   Z3Expr mem_;
   Z3Expr memNp_;
   bool memNpAllTrue_ = false;
-  std::map<int, SharedBuffer> smem_;
+  mutable std::map<int, SharedBuffer> smem_;
   int nextBufId_ = 0;
   std::vector<PendingAsyncCopy> curAsyncGroup_;
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups_;

@@ -2210,8 +2210,9 @@ bool SymbolicExecutor::execOp(Operation &op,
     MemDescVal out = md;
     out.shape = getShapeVec(o.getType());
     Z3Expr iv = ie.val;
+    bool nonWrap = (iv.bvSize() <= 32);
     if (iv.bvSize() < 64) iv = iv.zext(64 - iv.bvSize());
-    out.prefixIndices.push_back(SymIdx::fromSym(iv));
+    out.prefixIndices.push_back(SymIdx::fromSym(iv, nonWrap));
     setRes(0, std::move(out));
     return true;
   }

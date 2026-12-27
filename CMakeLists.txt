@@ -37,7 +37,7 @@ target_compile_definitions(veriton_common PRIVATE ${TRITON_TOOL_DEFINES})
 target_compile_options(veriton_common PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
 
 # Shared Z3 symbolic memory model, control flow, semantics, and verification engine
-add_library(veriton_smt OBJECT Memory.cpp ControlFlow.cpp Semantics.cpp Verifier.cpp)
+add_library(veriton_smt OBJECT Memory.cpp SharedMemory.cpp ControlFlow.cpp Semantics.cpp Verifier.cpp)
 target_include_directories(veriton_smt PRIVATE ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
 target_compile_definitions(veriton_smt PRIVATE ${TRITON_TOOL_DEFINES})
 target_compile_options(veriton_smt PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
