@@ -4,6 +4,7 @@
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 
 using namespace mlir;
 
@@ -89,6 +90,10 @@ template <> struct OpSMT<ub::PoisonOp> {
   static bool toSMT(ub::PoisonOp p, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
     Type rty = p.getType();
+    if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(rty)) {
+      ec.st.errorMsg = "Unsupported ub.poison type";
+      return false;
+    }
     Type ety = getElemType(rty);
     auto shape = getShapeVec(rty);
     unsigned pbw = ec.st.mem.ptrBits();
