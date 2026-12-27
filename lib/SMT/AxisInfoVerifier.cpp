@@ -80,10 +80,20 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     }
 
     Z3Solver solver(ctx, opts.timeoutMs);
-    for (const auto &p : preconds)
-      solver.add(p);
-    solver.add(st.hitUnrollBound.lnot());
-    solver.add(st.ub.lnot());
+    bool solverDirty = false;
+    auto prepareSolver = [&]() {
+      if (solverDirty)
+        solver.reset();
+      solver.setTimeout(opts.timeoutMs);
+      for (const auto &p : preconds)
+        if (!p.isTrue())
+          solver.add(p);
+      if (!st.hitUnrollBound.isFalse())
+        solver.add(st.hitUnrollBound.lnot());
+      if (!st.ub.isFalse())
+        solver.add(st.ub.lnot());
+      solverDirty = true;
+    };
 
     for (const RecordedVal &rv : recorded) {
       Value val = rv.val;
@@ -156,8 +166,11 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         continue;
       ++checked;
 
-      solver.push();
-      solver.add(rv.reachCond.land(ctx.mkOr(viols)));
+      Z3Expr query = rv.reachCond.land(ctx.mkOr(viols));
+      if (query.isFalse())
+        continue;
+      prepareSolver();
+      solver.add(query);
       Z3_lbool res = solver.check();
       if (res == Z3_L_TRUE) {
         Z3Model m = solver.model();
@@ -191,7 +204,6 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
                 "Solver unknown on AxisInfo: " + solver.reasonUnknown(),
                 opStr, {}, checked, elapsed()};
       }
-      solver.pop();
     }
   }
 

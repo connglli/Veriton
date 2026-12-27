@@ -197,19 +197,28 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   }
 
   Z3Solver solver(ctx, opts.timeoutMs);
-  for (const auto &p : preconds)
-    solver.add(p);
-  solver.add(st.hitUnrollBound.lnot());
+  bool solverDirty = false;
+  auto prepareSolver = [&]() {
+    if (solverDirty)
+      solver.reset();
+    solver.setTimeout(opts.timeoutMs);
+    for (const auto &p : preconds)
+      if (!p.isTrue())
+        solver.add(p);
+    if (!st.hitUnrollBound.isFalse())
+      solver.add(st.hitUnrollBound.lnot());
+    solverDirty = true;
+  };
 
   if (!st.ub.isTrue()) {
-    solver.push();
-    solver.add(st.ub.lnot());
+    prepareSolver();
+    if (!st.ub.isFalse())
+      solver.add(st.ub.lnot());
     Z3_lbool rDef = solver.check();
     if (rDef == Z3_L_TRUE) {
       res.definedReachable = true;
       res.definedExample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
     }
-    solver.pop();
     if (rDef == Z3_L_UNDEF) {
       res.outcome = ExecOutcome::Unknown;
       res.reason = "Solver unknown on definedness: " + solver.reasonUnknown();
@@ -219,14 +228,13 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   }
 
   if (!st.ub.isFalse()) {
-    solver.push();
+    prepareSolver();
     solver.add(st.ub);
     Z3_lbool rUB = solver.check();
     if (rUB == Z3_L_TRUE) {
       res.ubReachable = true;
       res.ubCounterexample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
     }
-    solver.pop();
     if (rUB == Z3_L_UNDEF) {
       res.outcome = ExecOutcome::Unknown;
       res.reason = "Solver unknown on UB check: " + solver.reasonUnknown();
@@ -254,15 +262,15 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     }
     Z3Expr anyPoison = ctx.mkOr(poisonConds);
     if (!anyPoison.isFalse()) {
-      solver.push();
-      solver.add(st.ub.lnot());
+      prepareSolver();
+      if (!st.ub.isFalse())
+        solver.add(st.ub.lnot());
       solver.add(anyPoison);
       Z3_lbool rP = solver.check();
       if (rP == Z3_L_TRUE) {
         res.poisonReturnReachable = true;
         res.poisonCounterexample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
       }
-      solver.pop();
       if (rP == Z3_L_UNDEF) {
         res.outcome = ExecOutcome::Unknown;
         res.reason = "Solver unknown on poison check: " + solver.reasonUnknown();

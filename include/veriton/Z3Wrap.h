@@ -6,6 +6,8 @@
 #include <z3.h>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace veriton {
@@ -394,6 +396,7 @@ std::string z3VersionString();
 struct FPAbstractor {
   Z3Ctx &ctx;
   std::vector<std::pair<std::string, Z3_func_decl>> ufTable;
+  std::unordered_map<Z3_ast, Z3Expr> memo;
   bool abstractedAny = false;
 
   explicit FPAbstractor(Z3Ctx &c) : ctx(c) {}

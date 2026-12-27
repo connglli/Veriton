@@ -17,11 +17,23 @@ template <> struct OpSMT<triton::LoadOp> {
     unsigned nbytes = mlirScalarByteWidth(ety);
     TensorVal out{getShapeVec(rty), ety, {}};
     out.elems.reserve(ptrT.numel());
+    bool useCSE = !o.getIsVolatile() && ptrT.numel() > 1;
+    std::unordered_map<ElemTripleKey, Elem, ElemTripleKeyHash> loadCache;
+    Elem dummyKey{ctx.boolVal(true), ctx.boolVal(true)};
+    Elem defFb{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(false)};
     for (size_t i = 0; i < ptrT.numel(); ++i) {
       const Elem &ep = ptrT.elems[i];
+      const Elem &em = maskT ? maskT->elems[i] : dummyKey;
+      const Elem &eo = (maskT && otherT) ? otherT->elems[i] : defFb;
+      if (useCSE) {
+        ElemTripleKey key{makeElemKey(ep), makeElemKey(em), makeElemKey(eo)};
+        if (auto it = loadCache.find(key); it != loadCache.end()) {
+          out.elems.push_back(it->second);
+          continue;
+        }
+      }
       Z3Expr m = ctx.boolVal(true);
       if (maskT) {
-        const Elem &em = maskT->elems[i];
         ec.st.addUB(ec.pathCond.land(em.np.lnot()));
         m = em.val.eq(ctx.bvVal(1, 1));
       }
@@ -30,13 +42,10 @@ template <> struct OpSMT<triton::LoadOp> {
       Elem loaded = o.getIsVolatile()
                         ? ec.st.loadVolatileBytes(ep.val, nbytes, ety, active)
                         : ec.st.loadBytes(ep.val, nbytes, ety, active);
-      if (maskT) {
-        Elem fb = otherT ? otherT->elems[i]
-                         : Elem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(false)};
-        out.elems.push_back(iteElem(ctx, m, loaded, fb));
-      } else {
-        out.elems.push_back(loaded);
-      }
+      Elem res = maskT ? iteElem(ctx, m, loaded, eo) : loaded;
+      if (useCSE)
+        loadCache.emplace(ElemTripleKey{makeElemKey(ep), makeElemKey(em), makeElemKey(eo)}, res);
+      out.elems.push_back(std::move(res));
     }
     ec.setRes(*o, 0, std::move(out));
     return true;

@@ -233,6 +233,34 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     return r;
   };
 
+  auto tryUFFastPath = [&](const char *label, const Z3Expr &query) -> bool {
+    FPAbstractor fpAbs(ctx);
+    Z3Expr absQuery = fpAbs.abstractExpr(query);
+    if (!fpAbs.abstractedAny)
+      return false;
+    Z3Expr simpQuery = absQuery.simplify();
+    if (simpQuery.isFalse()) {
+      ++stats.ufFastPathHits;
+      return true;
+    }
+    Z3Solver ufSolver(ctx, std::min<unsigned>(opts.timeoutMs, 80));
+    for (const auto &p : preconds)
+      if (!p.isTrue())
+        ufSolver.add(fpAbs.abstractExpr(p));
+    if (!srcSt.hitUnrollBound.isFalse())
+      ufSolver.add(fpAbs.abstractExpr(srcSt.hitUnrollBound.lnot()));
+    if (!tgtSt.hitUnrollBound.isFalse())
+      ufSolver.add(fpAbs.abstractExpr(tgtSt.hitUnrollBound.lnot()));
+    if (!srcSt.ub.isFalse())
+      ufSolver.add(fpAbs.abstractExpr(srcSt.ub.lnot()));
+    ufSolver.add(simpQuery);
+    if (runCheck(label, ufSolver) == Z3_L_FALSE) {
+      ++stats.ufFastPathHits;
+      return true;
+    }
+    return false;
+  };
+
   // Check 1: Target UB
   if (needUBCheck) {
     prepareSolver(opts.timeoutMs);
@@ -250,34 +278,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   // exact IEEE-754 bit-blasting; if a value mismatch is found and poison mismatch is
   // syntactically possible, briefly probe poison first to match Alive2 priority).
   if (needRetCheck) {
-    bool provenByUF = false;
-    {
-      FPAbstractor fpAbs(ctx);
-      Z3Expr absRetViol = fpAbs.abstractExpr(anyRetViol);
-      if (fpAbs.abstractedAny) {
-        Z3Expr simpViol = absRetViol.simplify();
-        if (simpViol.isFalse()) {
-          provenByUF = true;
-          ++stats.ufFastPathHits;
-        } else {
-          Z3Solver ufSolver(ctx, std::min<unsigned>(opts.timeoutMs, 80));
-          for (const auto &p : preconds)
-            if (!p.isTrue())
-              ufSolver.add(fpAbs.abstractExpr(p));
-          if (!srcSt.hitUnrollBound.isFalse())
-            ufSolver.add(fpAbs.abstractExpr(srcSt.hitUnrollBound.lnot()));
-          if (!tgtSt.hitUnrollBound.isFalse())
-            ufSolver.add(fpAbs.abstractExpr(tgtSt.hitUnrollBound.lnot()));
-          if (!srcSt.ub.isFalse())
-            ufSolver.add(fpAbs.abstractExpr(srcSt.ub.lnot()));
-          ufSolver.add(simpViol);
-          if (runCheck("return_uf_fastpath", ufSolver) == Z3_L_FALSE) {
-            provenByUF = true;
-            ++stats.ufFastPathHits;
-          }
-        }
-      }
-    }
+    bool provenByUF = tryUFFastPath("return_uf_fastpath", anyRetViol);
     if (!provenByUF) {
       Z3_lbool rVal = Z3_L_UNDEF;
       if (viols.size() > 16) {
@@ -345,8 +346,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     }
   }
 
-  // Check 3: Global memory
-  if (needMemCheck) {
+  // Check 3: Global memory (with sound-for-UNSAT uninterpreted FP fast path)
+  if (needMemCheck && !tryUFFastPath("memory_uf_fastpath", mq.mismatchCond)) {
     prepareSolver(opts.timeoutMs);
     solver.add(mq.mismatchCond);
     Z3_lbool rMem = runCheck("global_memory", solver);

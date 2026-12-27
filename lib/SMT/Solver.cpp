@@ -146,8 +146,6 @@ std::string z3VersionString() {
 
 Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
   Z3_context c = ctx.raw();
-  std::unordered_map<Z3_ast, Z3_ast> memo;
-  std::vector<Z3_ast> owned;
 
   auto getOrMakeUF = [&](Z3_decl_kind dk, const std::vector<Z3_ast> &args,
                          Z3_sort retSort) -> Z3_func_decl {
@@ -173,9 +171,9 @@ Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
 
   auto rec = [&](auto &self, Z3_ast a) -> Z3_ast {
     if (auto it = memo.find(a); it != memo.end())
-      return it->second;
+      return it->second.raw();
     if (Z3_get_ast_kind(c, a) != Z3_APP_AST) {
-      memo[a] = a;
+      memo.emplace(a, Z3Expr(c, a));
       return a;
     }
     Z3_app app = Z3_to_app(c, a);
@@ -209,21 +207,14 @@ Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
       }
       Z3_func_decl uf = getOrMakeUF(dk, newArgs, Z3_get_sort(c, a));
       out = Z3_mk_app(c, uf, nargs, newArgs.data());
-      Z3_inc_ref(c, out);
-      owned.push_back(out);
     } else if (changed) {
       out = Z3_update_term(c, a, nargs, newArgs.data());
-      Z3_inc_ref(c, out);
-      owned.push_back(out);
     }
-    memo[a] = out;
-    return out;
+    auto [ins, _] = memo.emplace(a, Z3Expr(c, out));
+    return ins->second.raw();
   };
 
-  Z3Expr res(c, rec(rec, e.raw()));
-  for (Z3_ast o : owned)
-    Z3_dec_ref(c, o);
-  return res;
+  return Z3Expr(c, rec(rec, e.raw()));
 }
 
 } // namespace veriton

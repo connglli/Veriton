@@ -55,14 +55,29 @@ static void forEachDescElem(ExecContext &ec, const TensorDescVal &td,
   }
   ec.st.addUB(ec.pathCond.land(metaOk.lnot()));
 
+  // Hoist 1D per-dimension bounds checks and stride multiplies so an MxN block
+  // creates O(M + N) Z3 nodes instead of O(M * N).
+  std::vector<std::vector<Z3Expr>> dimInBounds(rank);
+  std::vector<std::vector<Z3Expr>> dimTerm(rank);
+  for (size_t d = 0; d < rank; ++d) {
+    dimInBounds[d].reserve(static_cast<size_t>(bsh[d]));
+    dimTerm[d].reserve(static_cast<size_t>(bsh[d]));
+    for (int64_t c = 0; c < bsh[d]; ++c) {
+      Z3Expr off = idx64[d].bvadd(ctx.bvVal(static_cast<uint64_t>(c), 64));
+      dimInBounds[d].push_back(off.bvsge(zero64).land(off.bvslt(shape64[d])));
+      dimTerm[d].push_back(off.bvmul(td.strides[d].val));
+    }
+  }
+
   llvm::SmallVector<int64_t, 4> coords;
   for (size_t f = 0; f < numel; ++f) {
     coordsFromFlat(f, bsh, coords);
-    Z3Expr inBounds = ctx.boolVal(true), totalOff64 = zero64;
-    for (size_t d = 0; d < rank; ++d) {
-      Z3Expr off = idx64[d].bvadd(ctx.bvVal(static_cast<uint64_t>(coords[d]), 64));
-      inBounds = inBounds.land(off.bvsge(zero64)).land(off.bvslt(shape64[d]));
-      totalOff64 = totalOff64.bvadd(off.bvmul(td.strides[d].val));
+    Z3Expr inBounds = dimInBounds[0][static_cast<size_t>(coords[0])];
+    Z3Expr totalOff64 = dimTerm[0][static_cast<size_t>(coords[0])];
+    for (size_t d = 1; d < rank; ++d) {
+      size_t c = static_cast<size_t>(coords[d]);
+      inBounds = inBounds.land(dimInBounds[d][c]);
+      totalOff64 = totalOff64.bvadd(dimTerm[d][c]);
     }
     Z3Expr byteOff = totalOff64.bvmul(elemBytes64);
     if (ptrBits < 64) byteOff = byteOff.extract(ptrBits - 1, 0);
@@ -93,6 +108,15 @@ static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td,
   ec.st.addUB(ec.pathCond.land(yOffE.np.land(td.shape[0].np).land(td.shape[1].np).lnot()));
   Z3Expr strideOk = td.base.np.land(td.strides[0].np).land(td.strides[1].np);
 
+  std::vector<Z3Expr> colOk, colTerm;
+  colOk.reserve(static_cast<size_t>(bsh[1]));
+  colTerm.reserve(static_cast<size_t>(bsh[1]));
+  for (int64_t c = 0; c < bsh[1]; ++c) {
+    Z3Expr off1 = y64.bvadd(ctx.bvVal(static_cast<uint64_t>(c), 64));
+    colOk.push_back(off1.bvsge(zero64).land(off1.bvslt(shape1)));
+    colTerm.push_back(off1.bvmul(td.strides[1].val));
+  }
+
   for (int64_t r = 0; r < bsh[0]; ++r) {
     const Elem &xe = xOffT.elems[static_cast<size_t>(r)];
     ec.st.addUB(ec.pathCond.land(xe.np.lnot()));
@@ -100,9 +124,9 @@ static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td,
     Z3Expr rowOk = off0.bvsge(zero64).land(off0.bvslt(shape0));
     Z3Expr rowTerm = off0.bvmul(td.strides[0].val);
     for (int64_t c = 0; c < bsh[1]; ++c) {
-      Z3Expr off1 = y64.bvadd(ctx.bvVal(static_cast<uint64_t>(c), 64));
-      Z3Expr inBounds = rowOk.land(off1.bvsge(zero64)).land(off1.bvslt(shape1));
-      Z3Expr byteOff = rowTerm.bvadd(off1.bvmul(td.strides[1].val)).bvmul(elemBytes64);
+      size_t cu = static_cast<size_t>(c);
+      Z3Expr inBounds = rowOk.land(colOk[cu]);
+      Z3Expr byteOff = rowTerm.bvadd(colTerm[cu]).bvmul(elemBytes64);
       if (ptrBits < 64) byteOff = byteOff.extract(ptrBits - 1, 0);
       Z3Expr active = ec.pathCond.land(inBounds);
       ec.st.addUB(active.land(strideOk.lnot()));

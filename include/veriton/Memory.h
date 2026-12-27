@@ -180,6 +180,7 @@ struct MemorySnapshot {
   std::vector<PendingAsyncCopy> curAsyncGroup;
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups;
   std::vector<SlotStoreEntry> recentStores;
+  bool memHistoryComplete = true;
 };
 
 struct MemoryRefinementQuery {
@@ -268,6 +269,8 @@ private:
   std::vector<WrittenRange> writtenAddrs_;
   std::vector<VolatileEvent> volatileEvents_;
   std::vector<SlotStoreEntry> recentStores_;
+  bool memHistoryComplete_ = true;
+  bool hasReadInitMem_ = false;
 };
 
 } // namespace veriton

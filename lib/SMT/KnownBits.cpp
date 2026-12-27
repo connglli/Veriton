@@ -172,18 +172,24 @@ void computeKnownBits(Z3_context c, Z3_ast ast, unsigned bw,
     computeKnownBits(c, Z3_get_app_arg(c, app, 0), bw, zA, oA, depth + 1);
     computeKnownBits(c, Z3_get_app_arg(c, app, 1), bw, zB, oB, depth + 1);
     uint64_t cv = 0;
-    if (Z3_get_ast_kind(c, Z3_get_app_arg(c, app, 1)) == Z3_NUMERAL_AST &&
-        Z3_get_numeral_uint64(c, Z3_get_app_arg(c, app, 1), &cv) &&
-        cv > 0 && (cv & (cv - 1)) == 0) {
-      unsigned tz = static_cast<unsigned>(std::countr_zero(cv));
-      if (tz < bw) {
-        knownZero = maskBW((zA << tz) | maskBW(~0ULL, tz), bw);
-        knownOne = maskBW(oA << tz, bw);
-      } else {
-        knownZero = fullMask;
+    auto foldPow2 = [&](uint64_t zOther, uint64_t oOther, Z3_ast constArg) -> bool {
+      if (Z3_get_ast_kind(c, constArg) == Z3_NUMERAL_AST &&
+          Z3_get_numeral_uint64(c, constArg, &cv) &&
+          cv > 0 && (cv & (cv - 1)) == 0) {
+        unsigned tz = static_cast<unsigned>(std::countr_zero(cv));
+        if (tz < bw) {
+          knownZero = maskBW((zOther << tz) | maskBW(~0ULL, tz), bw);
+          knownOne = maskBW(oOther << tz, bw);
+        } else {
+          knownZero = fullMask;
+        }
+        return true;
       }
+      return false;
+    };
+    if (foldPow2(zA, oA, Z3_get_app_arg(c, app, 1)) ||
+        foldPow2(zB, oB, Z3_get_app_arg(c, app, 0)))
       return;
-    }
     unsigned tzA = (zA == fullMask) ? bw : static_cast<unsigned>(std::countr_zero(~zA));
     unsigned tzB = (zB == fullMask) ? bw : static_cast<unsigned>(std::countr_zero(~zB));
     unsigned tz = std::min(bw, tzA + tzB);

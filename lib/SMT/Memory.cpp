@@ -281,6 +281,7 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
       }
     }
     if (!forwarded) {
+      hasReadInitMem_ = true;
       chunks.push_back(mem_.select(slot));
       if (!memNpAllTrue_)
         nps.push_back(memNp_.select(slot));
@@ -377,8 +378,10 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
     if (updateNp)
       memNp_ = memNp_.store(slot, ctx().ite(active, e.np, memNp_.select(slot)));
     SlotAddrInfo si = decomposeSlotAddr(slot, slotBits);
-    if (recentStores_.size() >= kMaxRecentStores)
+    if (recentStores_.size() >= kMaxRecentStores) {
       recentStores_.erase(recentStores_.begin());
+      memHistoryComplete_ = false;
+    }
     recentStores_.push_back(SlotStoreEntry{slot, si.baseAst, si.constOff,
                                            si.isConstSlot, si.constSlotVal,
                                            chunk, e.np, active});
@@ -407,6 +410,36 @@ MemoryRefinementQuery MemoryState::buildGlobalRefinementMismatch(const MemorySta
   };
   addRanges(writtenAddrs_);
   addRanges(tgt.writtenAddrs_);
+
+  // Pure-BV fast path: when neither execution read initial memory directly and
+  // both hold a complete bounded write history, replay stores over a scalar
+  // initial byte so Check 3 stays in pure QF_BV without Z3 Array reasoning.
+  if (memHistoryComplete_ && tgt.memHistoryComplete_ &&
+      !hasReadInitMem_ && !tgt.hasReadInitMem_ &&
+      (recentStores_.size() + tgt.recentStores_.size() <= 32)) {
+    Z3Expr initVal = ctx().constVar("mem_probe_init_val", ctx().bvSort(8 * env_.granularity));
+    Z3Expr initNp = env_.initMemNpAllTrue
+                        ? ctx().boolVal(true)
+                        : ctx().constVar("mem_probe_init_np", ctx().boolSort());
+    auto replay = [&](const std::vector<SlotStoreEntry> &stores, bool allTrueNp,
+                      Z3Expr &outVal, Z3Expr &outNp) {
+      outVal = initVal;
+      outNp = allTrueNp ? ctx().boolVal(true) : initNp;
+      for (const auto &st : stores) {
+        if (st.active.isFalse())
+          continue;
+        Z3Expr hit = st.active.land(probeSlot.eq(st.slot));
+        outVal = ctx().ite(hit, st.val, outVal);
+        if (!allTrueNp)
+          outNp = ctx().ite(hit, st.np, outNp);
+      }
+    };
+    Z3Expr srcNp;
+    replay(recentStores_, memNpAllTrue_, q.srcByte, srcNp);
+    replay(tgt.recentStores_, tgt.memNpAllTrue_, q.tgtByte, q.tgtNp);
+    q.mismatchCond = ctx().mkOr(writtenConds).land(srcNp).land(q.tgtNp.lnot().lor(q.srcByte.ne(q.tgtByte)));
+    return q;
+  }
 
   q.srcByte = mem_.select(probeSlot);
   q.tgtByte = tgt.mem_.select(probeSlot);
@@ -445,7 +478,7 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
 
 MemorySnapshot MemoryState::snapshot() const {
   return MemorySnapshot{mem_, memNp_, memNpAllTrue_, smem_, curAsyncGroup_,
-                        pendingAsyncGroups_, recentStores_};
+                        pendingAsyncGroups_, recentStores_, memHistoryComplete_};
 }
 
 void MemoryState::restore(const MemorySnapshot &s) {
@@ -456,11 +489,18 @@ void MemoryState::restore(const MemorySnapshot &s) {
   curAsyncGroup_ = s.curAsyncGroup;
   pendingAsyncGroups_ = s.pendingAsyncGroups;
   recentStores_ = s.recentStores;
+  memHistoryComplete_ = s.memHistoryComplete;
 }
 
 void MemoryState::mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
                               const MemorySnapshot &fSnap) {
-  recentStores_.clear();
+  if (tSnap.mem.raw() == fSnap.mem.raw() && tSnap.memNp.raw() == fSnap.memNp.raw()) {
+    recentStores_ = tSnap.recentStores;
+    memHistoryComplete_ = tSnap.memHistoryComplete;
+  } else {
+    recentStores_.clear();
+    memHistoryComplete_ = false;
+  }
   mem_ = ctx().ite(cond, tSnap.mem, fSnap.mem);
   if (tSnap.memNpAllTrue && fSnap.memNpAllTrue) {
     memNpAllTrue_ = true;
