@@ -41,7 +41,7 @@ static void promoteBufferToArray(Z3Ctx &ctx, SharedBuffer &buf, unsigned ptrBits
   Z3Sort idxSort = ctx.bvSort(buf.idxBits);
   Z3Expr defVal = defaultScalarVal(ctx, buf.elemType, ptrBits);
 
-  bool anyRawBits = trackFPRawBits && isa<FloatType>(buf.elemType);
+  bool anyRawBits = trackFPRawBits && isa<FloatType>(buf.elemType) && !isa<Float8E4M3FNType>(buf.elemType);
   bool anyAnyZero = false;
   bool allUniform = !buf.elems.empty();
   for (size_t i = 0; i < buf.elems.size(); ++i) {

@@ -90,7 +90,33 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
     const auto &valT = std::get<TensorVal>(ec.env[o.getVal()]);
     const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
     Type ety = valT.elemType;
+    bool isFP = isa<FloatType>(ety);
+    bool isE4 = isFP8E4M3FN(ety);
+    auto rmwOp = o.getAtomicRmwOp();
+    if (rmwOp == triton::RMWOp::FADD && !isFP) {
+      ec.st.errorMsg = "Unsupported tt.atomic_rmw fadd on non-float type";
+      return false;
+    }
+    if (isFP && (rmwOp == triton::RMWOp::ADD || rmwOp == triton::RMWOp::AND ||
+                 rmwOp == triton::RMWOp::OR || rmwOp == triton::RMWOp::XOR ||
+                 rmwOp == triton::RMWOp::UMAX || rmwOp == triton::RMWOp::UMIN)) {
+      ec.st.errorMsg = "Unsupported integer tt.atomic_rmw op on float type";
+      return false;
+    }
     unsigned nbytes = mlirScalarByteWidth(ety);
+    Z3Sort f32 = ctx.fpSort(8, 24);
+    auto fpMinMax = [&](const Z3Expr &a, const Z3Expr &b, bool isMin) -> Z3Expr {
+      Z3Expr fa = isE4 ? fp8E4M3FNToF16(ctx, a) : a;
+      Z3Expr fb = isE4 ? fp8E4M3FNToF16(ctx, b) : b;
+      Z3Sort s = fa.sort();
+      Z3Expr bothZ = fa.fpIsZero().land(fb.fpIsZero());
+      Z3Expr zeroRes = isMin ? ctx.ite(fa.fpIsNeg().lor(fb.fpIsNeg()), ctx.fpZero(s, true), ctx.fpZero(s, false))
+                             : ctx.ite(fa.fpIsPos().lor(fb.fpIsPos()), ctx.fpZero(s, false), ctx.fpZero(s, true));
+      Z3Expr cmp = isMin ? fa.fpLt(fb) : fa.fpGt(fb);
+      Z3Expr ord = ctx.ite(bothZ, zeroRes, ctx.ite(cmp, fa, fb));
+      Z3Expr res = ctx.ite(fa.fpIsNaN(), fb, ctx.ite(fb.fpIsNaN(), fa, ord));
+      return isE4 ? fpToFP8E4M3FN(ctx, ctx.rne(), res) : res;
+    };
     TensorVal out{valT.shape, ety, {}};
     for (size_t i = 0; i < ptrT.numel(); ++i) {
       const Elem &ep = ptrT.elems[i];
@@ -104,21 +130,35 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
       ec.st.addUB(active.land(ep.np.lnot()));
       Elem old = ec.st.loadBytes(ep.val, nbytes, ety, active);
       Z3Expr nv = old.val;
-      switch (o.getAtomicRmwOp()) {
+      switch (rmwOp) {
       case triton::RMWOp::ADD: nv = old.val.bvadd(ev.val); break;
-      case triton::RMWOp::FADD: nv = ctx.fpAdd(ctx.rne(), old.val, ev.val); break;
+      case triton::RMWOp::FADD:
+        if (isE4) {
+          nv = fpToFP8E4M3FN(ctx, ctx.rne(),
+                             ctx.fpAdd(ctx.rne(),
+                                       fp8E4M3FNToSort(ctx, ctx.rne(), old.val, f32),
+                                       fp8E4M3FNToSort(ctx, ctx.rne(), ev.val, f32)));
+        } else {
+          nv = ctx.fpAdd(ctx.rne(), old.val, ev.val);
+        }
+        break;
       case triton::RMWOp::AND: nv = old.val.bvand(ev.val); break;
       case triton::RMWOp::OR: nv = old.val.bvor(ev.val); break;
       case triton::RMWOp::XOR: nv = old.val.bvxor(ev.val); break;
       case triton::RMWOp::XCHG: nv = ev.val; break;
-      case triton::RMWOp::MAX: nv = ctx.ite(old.val.bvsgt(ev.val), old.val, ev.val); break;
-      case triton::RMWOp::MIN: nv = ctx.ite(old.val.bvslt(ev.val), old.val, ev.val); break;
+      case triton::RMWOp::MAX:
+        nv = isFP ? fpMinMax(old.val, ev.val, false) : ctx.ite(old.val.bvsgt(ev.val), old.val, ev.val);
+        break;
+      case triton::RMWOp::MIN:
+        nv = isFP ? fpMinMax(old.val, ev.val, true) : ctx.ite(old.val.bvslt(ev.val), old.val, ev.val);
+        break;
       case triton::RMWOp::UMAX: nv = ctx.ite(old.val.bvugt(ev.val), old.val, ev.val); break;
       case triton::RMWOp::UMIN: nv = ctx.ite(old.val.bvult(ev.val), old.val, ev.val); break;
       }
-      Z3Expr newNp = (o.getAtomicRmwOp() == triton::RMWOp::XCHG) ? ev.np : old.np.land(ev.np);
-      std::optional<Z3Expr> newRB = (o.getAtomicRmwOp() == triton::RMWOp::XCHG) ? ev.rawBits : std::nullopt;
-      ec.st.storeBytes(ep.val, Elem{nv, newNp, newRB, std::nullopt}, ety, active);
+      Z3Expr newNp = (rmwOp == triton::RMWOp::XCHG) ? ev.np : old.np.land(ev.np);
+      std::optional<Z3Expr> newRB = (rmwOp == triton::RMWOp::XCHG) ? ev.rawBits : std::nullopt;
+      std::optional<Z3Expr> newAZ = (rmwOp == triton::RMWOp::XCHG) ? ev.anyZero : std::nullopt;
+      ec.st.storeBytes(ep.val, Elem{nv, newNp, newRB, newAZ}, ety, active);
       out.elems.push_back(
           maskT ? iteElem(ctx, m, old, Elem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(false)})
                 : old);

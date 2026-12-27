@@ -64,7 +64,8 @@ template <> struct OpEval<math::AbsIOp> {
     for (const auto &e : a.elems) {
       if (e.poison) { out.elems.push_back({true, 0}); continue; }
       int64_t s = toS(e.bits, bw);
-      out.elems.push_back({false, maskU(s < 0 ? static_cast<uint64_t>(-s) : e.bits, bw)});
+      uint64_t u = maskU(e.bits, bw);
+      out.elems.push_back({false, maskU(s < 0 ? (0ULL - u) : u, bw)});
     }
     ec.setR(*o, 0, std::move(out));
     return true;
@@ -185,6 +186,8 @@ template <> struct OpEval<math::CopySignOp> {
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     CTensor out{a.shape, a.elemTy, {}};
     for (size_t i = 0; i < a.elems.size(); ++i) {
+      if (hasNsz || b.elems[i].anyZero)
+        ec.st.approxHit = true;
       if (a.elems[i].poison || b.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
       llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy), fb = toAPF(b.elems[i].bits, a.elemTy), fr = fa;
       fr.copySign(fb);

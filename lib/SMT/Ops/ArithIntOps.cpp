@@ -45,7 +45,7 @@ template <> struct OpSMT<arith::ConstantOp> {
       tv.elems.push_back(Elem{apIntToBV(ctx, ia.getValue()), ctx.boolVal(true)});
     } else if (auto fa = dyn_cast<FloatAttr>(val)) {
       std::optional<Z3Expr> rb;
-      if (ec.st.shared().mem.trackFPRawBits)
+      if (ec.st.shared().mem.trackFPRawBits && !isFP8E4M3FN(ety))
         rb = apIntToBV(ctx, fa.getValue().bitcastToAPInt());
       tv.elems.push_back(Elem{apFloatToFP(ctx, fa.getValue(), ety), ctx.boolVal(true), std::move(rb), std::nullopt});
     } else if (auto dea = dyn_cast<DenseElementsAttr>(val)) {
@@ -58,7 +58,7 @@ template <> struct OpSMT<arith::ConstantOp> {
         } else if (isa<FloatType>(ety)) {
           llvm::APFloat apf = dea.getSplatValue<llvm::APFloat>();
           e.val = apFloatToFP(ctx, apf, ety);
-          if (ec.st.shared().mem.trackFPRawBits)
+          if (ec.st.shared().mem.trackFPRawBits && !isFP8E4M3FN(ety))
             e.rawBits = apIntToBV(ctx, apf.bitcastToAPInt());
         }
         tv.elems.assign(n, e);
@@ -68,7 +68,7 @@ template <> struct OpSMT<arith::ConstantOp> {
       } else if (isa<FloatType>(ety)) {
         for (const llvm::APFloat &apf : dea.getValues<llvm::APFloat>()) {
           std::optional<Z3Expr> rb;
-          if (ec.st.shared().mem.trackFPRawBits)
+          if (ec.st.shared().mem.trackFPRawBits && !isFP8E4M3FN(ety))
             rb = apIntToBV(ctx, apf.bitcastToAPInt());
           tv.elems.push_back(Elem{apFloatToFP(ctx, apf, ety), ctx.boolVal(true), std::move(rb), std::nullopt});
         }

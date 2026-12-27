@@ -115,6 +115,22 @@ bool SymbolicExecutor::execOp(Operation &op,
                               llvm::DenseMap<Value, SymVal> &env,
                               const Z3Expr &pathCond,
                               std::vector<RecordedVal> *recorded) {
+  auto checkFloatTy = [&](Type ty) -> bool {
+    Type ety = getElemType(ty);
+    if (isa<FloatType>(ety) &&
+        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
+             Float8E5M2Type, Float8E4M3FNType>(ety)) {
+      st_.errorMsg = "Unsupported floating-point type";
+      return false;
+    }
+    return true;
+  };
+  for (Type rty : op.getResultTypes())
+    if (!checkFloatTy(rty))
+      return false;
+  for (Type oty : op.getOperandTypes())
+    if (!checkFloatTy(oty))
+      return false;
   ExecContext ec{*this, st_, env, pathCond, recorded};
   if (auto res = SMTOpRegistry::instance().dispatch(op, ec))
     return *res;

@@ -73,6 +73,8 @@ public:
     return mem.loadVolatileBytes(addr, nbytes, elemTy, active, ub);
   }
   void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy, const Z3Expr &active) {
+    if (e.anyZero && !e.anyZero->isFalse() && !active.isFalse())
+      approxs.push_back("fastmath_nsz_sign_observable");
     mem.storeBytes(addr, e, elemTy, active, ub);
   }
 

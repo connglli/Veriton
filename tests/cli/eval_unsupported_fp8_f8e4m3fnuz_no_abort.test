@@ -1,0 +1,16 @@
+// Verify unsupported float pointee (!tt.ptr<f8E4M3FNUZ>) returns clean exit 2
+// instead of aborting in APFloat under veriton-tv --concrete-precheck and veriton-eval.
+// RUN: bash -c '%veriton-tv --concrete-precheck %s; test $? -eq 2'
+// RUN: bash -c '%veriton-eval --eval --func=src %s; test $? -eq 2'
+module {
+  tt.func @src(%p: !tt.ptr<f8E4M3FNUZ>) -> f8E4M3FNUZ {
+    %v = tt.load %p : !tt.ptr<f8E4M3FNUZ>
+    %r = arith.addf %v, %v : f8E4M3FNUZ
+    tt.return %r : f8E4M3FNUZ
+  }
+  tt.func @tgt(%p: !tt.ptr<f8E4M3FNUZ>) -> f8E4M3FNUZ {
+    %v = tt.load %p : !tt.ptr<f8E4M3FNUZ>
+    %r = arith.addf %v, %v : f8E4M3FNUZ
+    tt.return %r : f8E4M3FNUZ
+  }
+}

@@ -21,7 +21,14 @@ bool isSupportedEvalType(Type ty) {
   if (isa<FloatType>(ety))
     return isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
                Float8E5M2Type, Float8E4M3FNType>(ety);
-  return isa<IndexType, triton::PointerType>(ety);
+  if (auto pt = dyn_cast<triton::PointerType>(ety)) {
+    Type pty = pt.getPointeeType();
+    if (isa<FloatType>(pty))
+      return isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
+                 Float8E5M2Type, Float8E4M3FNType>(pty);
+    return true;
+  }
+  return isa<IndexType>(ety);
 }
 
 bool elemEqual(const CElem &a, const CElem &b, Type ty) {
@@ -245,6 +252,8 @@ CElem EvalState::loadVolatileBytes(uint64_t addr, unsigned nb, Type ety) {
 }
 
 void EvalState::storeBytes(uint64_t addr, const CElem &e, Type ety) {
+  if (e.anyZero)
+    approxHit = true;
   unsigned nb = mlirScalarByteWidth(ety);
   uint64_t raw = maskU(e.bits, mlirScalarBitWidth(ety));
   for (unsigned k = 0; k < nb; ++k) {

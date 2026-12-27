@@ -80,19 +80,36 @@ template <> struct OpSMT<triton::DotOp> {
             }
           }
           Elem acc = c.elems[ci];
+          bool cIsE4 = isFP8E4M3FN(c.elemType);
+          Z3Sort f32 = ctx.fpSort(8, 24);
           for (int64_t ki = 0; ki < K; ++ki) {
             const Elem &ea = a.elems[static_cast<size_t>(bi * M * K + mi * K + ki)];
             const Elem &eb = b.elems[static_cast<size_t>(bi * K * N + ki * N + ni)];
             if (isFP) {
-              Z3Sort s = acc.val.sort();
-              Z3Expr va = isFP8E4M3FN(a.elemType)
-                              ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, s)
-                              : ((ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s));
-              Z3Expr vb = isFP8E4M3FN(b.elemType)
-                              ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, s)
-                              : ((eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s));
-              acc = Elem{ctx.fpAdd(ctx.rne(), acc.val, ctx.fpMul(ctx.rne(), va, vb)),
-                         acc.np.land(ea.np).land(eb.np)};
+              if (cIsE4) {
+                Z3Expr va = isFP8E4M3FN(a.elemType)
+                                ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, f32)
+                                : fp8E4M3FNToSort(ctx, ctx.rne(), fpToFP8E4M3FN(ctx, ctx.rne(), ea.val), f32);
+                Z3Expr vb = isFP8E4M3FN(b.elemType)
+                                ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, f32)
+                                : fp8E4M3FNToSort(ctx, ctx.rne(), fpToFP8E4M3FN(ctx, ctx.rne(), eb.val), f32);
+                Z3Expr prod8 = fpToFP8E4M3FN(ctx, ctx.rne(), ctx.fpMul(ctx.rne(), va, vb));
+                Z3Expr sum8 = fpToFP8E4M3FN(ctx, ctx.rne(),
+                                            ctx.fpAdd(ctx.rne(),
+                                                      fp8E4M3FNToSort(ctx, ctx.rne(), acc.val, f32),
+                                                      fp8E4M3FNToSort(ctx, ctx.rne(), prod8, f32)));
+                acc = Elem{sum8, acc.np.land(ea.np).land(eb.np)};
+              } else {
+                Z3Sort s = acc.val.sort();
+                Z3Expr va = isFP8E4M3FN(a.elemType)
+                                ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, s)
+                                : ((ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s));
+                Z3Expr vb = isFP8E4M3FN(b.elemType)
+                                ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, s)
+                                : ((eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s));
+                acc = Elem{ctx.fpAdd(ctx.rne(), acc.val, ctx.fpMul(ctx.rne(), va, vb)),
+                           acc.np.land(ea.np).land(eb.np)};
+              }
             } else {
               unsigned bw = acc.val.bvSize();
               Z3Expr va = (ea.val.bvSize() < bw) ? ea.val.sext(bw - ea.val.bvSize()) : ea.val;

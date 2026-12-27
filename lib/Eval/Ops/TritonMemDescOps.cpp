@@ -75,6 +75,18 @@ template <> struct OpEval<triton::AtomicRMWOp> {
     const auto &vt = std::get<CTensor>(ec.env[o.getVal()]);
     const CTensor *mt = o.getMask() ? &std::get<CTensor>(ec.env[o.getMask()]) : nullptr;
     unsigned nb = mlirScalarByteWidth(vt.elemTy), bw = mlirScalarBitWidth(vt.elemTy);
+    bool isFP = isa<FloatType>(vt.elemTy);
+    auto rmwOp = o.getAtomicRmwOp();
+    if (rmwOp == triton::RMWOp::FADD && !isFP) {
+      ec.st.err = "Unsupported tt.atomic_rmw fadd on non-float type";
+      return false;
+    }
+    if (isFP && (rmwOp == triton::RMWOp::ADD || rmwOp == triton::RMWOp::AND ||
+                 rmwOp == triton::RMWOp::OR || rmwOp == triton::RMWOp::XOR ||
+                 rmwOp == triton::RMWOp::UMAX || rmwOp == triton::RMWOp::UMIN)) {
+      ec.st.err = "Unsupported integer tt.atomic_rmw op on float type";
+      return false;
+    }
     CTensor out{vt.shape, vt.elemTy, {}};
     for (size_t i = 0; i < pt.elems.size(); ++i) {
       bool m = true;
@@ -86,17 +98,24 @@ template <> struct OpEval<triton::AtomicRMWOp> {
         if (pt.elems[i].poison) { ec.st.setUB("atomic_rmw poison ptr"); return true; }
         CElem old = ec.st.loadBytes(pt.elems[i].bits, nb, vt.elemTy);
         CElem ev = vt.elems[i];
-        CElem nv{(o.getAtomicRmwOp() == triton::RMWOp::XCHG) ? ev.poison : (old.poison || ev.poison), 0};
+        CElem nv{(rmwOp == triton::RMWOp::XCHG) ? ev.poison : (old.poison || ev.poison), 0,
+                 (rmwOp == triton::RMWOp::XCHG) ? ev.anyZero : false};
         if (!nv.poison) {
-          switch (o.getAtomicRmwOp()) {
+          switch (rmwOp) {
           case triton::RMWOp::ADD: nv.bits = maskU(old.bits + ev.bits, bw); break;
           case triton::RMWOp::FADD: { auto f = toAPF(old.bits, vt.elemTy); f.add(toAPF(ev.bits, vt.elemTy), llvm::APFloat::rmNearestTiesToEven); nv.bits = fromAPFCanon(f); break; }
           case triton::RMWOp::AND: nv.bits = old.bits & ev.bits; break;
           case triton::RMWOp::OR:  nv.bits = old.bits | ev.bits; break;
           case triton::RMWOp::XOR: nv.bits = old.bits ^ ev.bits; break;
           case triton::RMWOp::XCHG: nv.bits = ev.bits; break;
-          case triton::RMWOp::MAX: nv.bits = toS(old.bits, bw) > toS(ev.bits, bw) ? old.bits : ev.bits; break;
-          case triton::RMWOp::MIN: nv.bits = toS(old.bits, bw) < toS(ev.bits, bw) ? old.bits : ev.bits; break;
+          case triton::RMWOp::MAX:
+            nv.bits = isFP ? fromAPFCanon(llvm::maximumnum(toAPF(old.bits, vt.elemTy), toAPF(ev.bits, vt.elemTy)))
+                           : (toS(old.bits, bw) > toS(ev.bits, bw) ? old.bits : ev.bits);
+            break;
+          case triton::RMWOp::MIN:
+            nv.bits = isFP ? fromAPFCanon(llvm::minimumnum(toAPF(old.bits, vt.elemTy), toAPF(ev.bits, vt.elemTy)))
+                           : (toS(old.bits, bw) < toS(ev.bits, bw) ? old.bits : ev.bits);
+            break;
           case triton::RMWOp::UMAX: nv.bits = old.bits > ev.bits ? old.bits : ev.bits; break;
           case triton::RMWOp::UMIN: nv.bits = old.bits < ev.bits ? old.bits : ev.bits; break;
           }

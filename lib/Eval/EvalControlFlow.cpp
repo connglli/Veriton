@@ -218,13 +218,26 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
 
 bool ConcreteExec::execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
                           llvm::DenseMap<Value, CVal> *rec) {
-  for (Type rty : op.getResultTypes()) {
-    Type ety = getElemType(rty);
+  auto checkScalarTy = [&](Type ty) -> bool {
+    Type ety = getElemType(ty);
     if (auto it = dyn_cast<IntegerType>(ety); it && it.getWidth() > 64) {
       st_.err = "Unsupported integer width > 64";
       return false;
     }
-  }
+    if (isa<FloatType>(ety) &&
+        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
+             Float8E5M2Type, Float8E4M3FNType>(ety)) {
+      st_.err = "Unsupported floating-point type";
+      return false;
+    }
+    return true;
+  };
+  for (Type rty : op.getResultTypes())
+    if (!checkScalarTy(rty))
+      return false;
+  for (Type oty : op.getOperandTypes())
+    if (!checkScalarTy(oty))
+      return false;
   EvalContext ec{*this, st_, env, rec};
   if (auto res = EvalOpRegistry::instance().dispatch(op, ec))
     return *res;

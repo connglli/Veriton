@@ -56,7 +56,7 @@ template <> struct OpSMT<arith::MulFOp> {
     Z3Ctx &ctx = ec.ctx();
     return ec.runFPBinOp(*o, o.getFastmath(), [&](const Z3Expr &x, const Z3Expr &y) {
       return ctx.fpMul(ctx.rne(), x, y);
-    });
+    }, ExecContext::FPBinKind::Mul);
   }
 };
 
@@ -65,7 +65,7 @@ template <> struct OpSMT<arith::DivFOp> {
     Z3Ctx &ctx = ec.ctx();
     return ec.runFPBinOp(*o, o.getFastmath(), [&](const Z3Expr &x, const Z3Expr &y) {
       return ctx.fpDiv(ctx.rne(), x, y);
-    });
+    }, ExecContext::FPBinKind::Div);
   }
 };
 
@@ -84,14 +84,14 @@ template <> struct OpSMT<arith::RemFOp> {
           aBV.extract(bw - 1, bw - 1).concat(adjBV.extract(bw - 2, 0)), s);
       Z3Expr invalid = a.fpIsNaN().lor(b.fpIsNaN()).lor(a.fpIsInf()).lor(b.fpIsZero());
       return ctx.ite(invalid, ctx.fpNaN(s), ctx.ite(b.fpIsInf(), a, signedRes));
-    });
+    }, ExecContext::FPBinKind::Rem);
   }
 };
 
 template <> struct OpSMT<arith::MinimumFOp> {
   static bool toSMT(arith::MinimumFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPMinMaxOp(*o, o.getFastmath(), [&](const Z3Expr &x, const Z3Expr &y) {
+    return ec.runFPMinMaxOp(*o, o.getFastmath(), /*isMin=*/true, [&](const Z3Expr &x, const Z3Expr &y) {
       Z3Sort s = x.sort();
       Z3Expr isNan = x.fpIsNaN().lor(y.fpIsNaN());
       Z3Expr negZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsNeg().lor(y.fpIsNeg()));
@@ -103,7 +103,7 @@ template <> struct OpSMT<arith::MinimumFOp> {
 template <> struct OpSMT<arith::MaximumFOp> {
   static bool toSMT(arith::MaximumFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPMinMaxOp(*o, o.getFastmath(), [&](const Z3Expr &x, const Z3Expr &y) {
+    return ec.runFPMinMaxOp(*o, o.getFastmath(), /*isMin=*/false, [&](const Z3Expr &x, const Z3Expr &y) {
       Z3Sort s = x.sort();
       Z3Expr isNan = x.fpIsNaN().lor(y.fpIsNaN());
       Z3Expr posZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsPos().lor(y.fpIsPos()));
@@ -115,7 +115,7 @@ template <> struct OpSMT<arith::MaximumFOp> {
 template <> struct OpSMT<arith::MinNumFOp> {
   static bool toSMT(arith::MinNumFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPMinMaxOp(*o, o.getFastmath(), [&](const Z3Expr &x, const Z3Expr &y) {
+    return ec.runFPMinMaxOp(*o, o.getFastmath(), /*isMin=*/true, [&](const Z3Expr &x, const Z3Expr &y) {
       Z3Sort s = x.sort();
       Z3Expr negZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsNeg().lor(y.fpIsNeg()));
       return ctx.ite(x.fpIsNaN(), y,
@@ -128,7 +128,7 @@ template <> struct OpSMT<arith::MinNumFOp> {
 template <> struct OpSMT<arith::MaxNumFOp> {
   static bool toSMT(arith::MaxNumFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPMinMaxOp(*o, o.getFastmath(), [&](const Z3Expr &x, const Z3Expr &y) {
+    return ec.runFPMinMaxOp(*o, o.getFastmath(), /*isMin=*/false, [&](const Z3Expr &x, const Z3Expr &y) {
       Z3Sort s = x.sort();
       Z3Expr posZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsPos().lor(y.fpIsPos()));
       return ctx.ite(x.fpIsNaN(), y,
@@ -160,10 +160,11 @@ template <> struct OpSMT<arith::NegFOp> {
       Z3Expr np = e.np;
       ec.checkFMF1(*o, fmf, e.val, r, np);
       std::optional<Z3Expr> rb;
-      if (e.rawBits) {
-        unsigned bw = e.rawBits->bvSize();
-        Z3Expr sbit = e.rawBits->extract(bw - 1, bw - 1).bvxor(ctx.bvVal(1, 1));
-        rb = sbit.concat(e.rawBits->extract(bw - 2, 0));
+      if (e.rawBits || ec.st.shared().mem.trackFPRawBits) {
+        Z3Expr srcBV = elemToBV(ctx, e);
+        unsigned bw = srcBV.bvSize();
+        Z3Expr sbit = srcBV.extract(bw - 1, bw - 1).bvxor(ctx.bvVal(1, 1));
+        rb = sbit.concat(srcBV.extract(bw - 2, 0));
       }
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : e.anyZero;
       return Elem{r, np, rb, az};

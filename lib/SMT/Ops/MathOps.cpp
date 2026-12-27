@@ -20,7 +20,9 @@ static bool fpRoundToSMT(Operation &op, ExecContext &ec, arith::FastMathFlags fm
     Z3Expr r = isE4 ? fpToFP8E4M3FN(ctx, ctx.rne(), rf) : rf;
     Z3Expr np = e.np;
     ec.checkFMF1(op, fmf, fv, rf, np);
-    std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(rf.fpIsZero()) : std::nullopt;
+    std::optional<Z3Expr> az =
+        hasNsz ? std::optional<Z3Expr>(rf.fpIsZero())
+               : (e.anyZero ? std::optional<Z3Expr>(rf.fpIsZero().land(*e.anyZero)) : std::nullopt);
     return Elem{r, np, std::nullopt, az};
   });
   ec.setRes(op, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
@@ -39,12 +41,19 @@ static bool unaryMathUFToSMT(Operation &op, ExecContext &ec,
     return false;
   }
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
+  bool inE4 = isFP8E4M3FN(a.elemType);
+  bool outE4 = isFP8E4M3FN(dstEt);
   auto uf = ec.st.shared().getUF(op.getName().getStringRef().str(), {*sIn}, *sOut);
   auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
-    Z3Expr r = ctx.mkApp(uf, {e.val});
+    Z3Expr arg = inE4 ? ctx.ite(fp8E4M3FNIsNaN(ctx, e.val), ctx.bvVal(0x7F, 8), e.val) : e.val;
+    Z3Expr r = ctx.mkApp(uf, {arg});
+    if (outE4)
+      r = ctx.ite(fp8E4M3FNIsNaN(ctx, r), ctx.bvVal(0x7F, 8), r);
     Z3Expr np = e.np;
-    ec.checkFMF1(op, fmf, e.val, r, np);
-    std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
+    Z3Expr inFP = inE4 ? fp8E4M3FNToF16(ctx, arg) : arg;
+    Z3Expr outFP = outE4 ? fp8E4M3FNToF16(ctx, r) : r;
+    ec.checkFMF1(op, fmf, inFP, outFP, np);
+    std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(outFP.fpIsZero()) : std::nullopt;
     return Elem{r, np, std::nullopt, az};
   });
   ec.setRes(op, 0, TensorVal{a.shape, dstEt, std::move(elems)});
@@ -132,6 +141,10 @@ template <> struct OpSMT<math::FmaOp> {
       Z3Expr resFP = isE4 ? fp8E4M3FNToF16(ctx, r) : rf;
       Z3Expr np = ea.np.land(eb.np).land(ecv.np);
       ec.checkFMF3(*o, fmf, fa, fb, fc, resFP, np);
+      if (!hasNsz && ((ea.anyZero && !ea.anyZero->isFalse()) ||
+                      (eb.anyZero && !eb.anyZero->isFalse()) ||
+                      (ecv.anyZero && !ecv.anyZero->isFalse())))
+        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero()) : std::nullopt;
       return Elem{r, np, std::nullopt, az};
     });
@@ -155,7 +168,9 @@ template <> struct OpSMT<math::SqrtOp> {
       Z3Expr resFP = isE4 ? fp8E4M3FNToF16(ctx, r) : rf;
       Z3Expr np = e.np;
       ec.checkFMF1(*o, fmf, fv, resFP, np);
-      std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero()) : std::nullopt;
+      std::optional<Z3Expr> az =
+          hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero())
+                 : (e.anyZero ? std::optional<Z3Expr>(resFP.fpIsZero().land(*e.anyZero)) : std::nullopt);
       return Elem{r, np, std::nullopt, az};
     });
     ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
@@ -188,6 +203,8 @@ template <> struct OpSMT<math::CopySignOp> {
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     if (isFP8E4M3FN(a.elemType)) {
       auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+        if (hasNsz || (eb.anyZero && !eb.anyZero->isFalse()))
+          ec.st.approxs.push_back("fastmath_nsz_sign_observable");
         Z3Expr r = eb.val.extract(7, 7).concat(ea.val.extract(6, 0));
         Z3Expr np = ea.np.land(eb.np);
         ec.checkFMF2(*o, fmf, fp8E4M3FNToF16(ctx, ea.val), fp8E4M3FNToF16(ctx, eb.val),
@@ -199,6 +216,8 @@ template <> struct OpSMT<math::CopySignOp> {
       return true;
     }
     auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+      if (hasNsz || (eb.anyZero && !eb.anyZero->isFalse()))
+        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
       Z3Expr bNeg = eb.rawBits
                         ? eb.rawBits->extract(eb.rawBits->bvSize() - 1, eb.rawBits->bvSize() - 1)
                               .eq(ctx.bvVal(1, 1))

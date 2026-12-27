@@ -37,7 +37,9 @@ template <> struct OpEval<triton::DotOp> {
               fc.add(fa, llvm::APFloat::rmNearestTiesToEven);
               acc = {false, fromAPFCanon(fc)};
             } else {
-              acc = {false, maskU(acc.bits + static_cast<uint64_t>(toS(ea.bits, abw) * toS(eb.bits, bbw)), cbw)};
+              uint64_t va = static_cast<uint64_t>(toS(ea.bits, abw));
+              uint64_t vb = static_cast<uint64_t>(toS(eb.bits, bbw));
+              acc = {false, maskU(acc.bits + va * vb, cbw)};
             }
           }
           out.elems.push_back(acc);

@@ -79,7 +79,9 @@ static bool fpWidthCastToSMT(Operation &op, ExecContext &ec, arith::FastMathFlag
     }
     Z3Expr np = e.np;
     ec.checkFMF1(op, fmf, srcFP, resFP, np);
-    std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero()) : std::nullopt;
+    std::optional<Z3Expr> az =
+        hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero())
+               : (e.anyZero ? std::optional<Z3Expr>(resFP.fpIsZero().land(*e.anyZero)) : std::nullopt);
     return Elem{r, np, std::nullopt, az};
   });
   ec.setRes(op, 0, TensorVal{a.shape, dstEt, std::move(elems)});
@@ -200,6 +202,8 @@ template <> struct OpSMT<arith::BitcastOp> {
       return false;
     }
     auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
+      if (e.anyZero && !e.anyZero->isFalse())
+        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
       Z3Expr bv = elemToBV(ctx, e);
       if (dstSortOpt->isFP())
         return Elem{ctx.fpFromBV(bv, *dstSortOpt), e.np, bv, std::nullopt};

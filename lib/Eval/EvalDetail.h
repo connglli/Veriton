@@ -61,6 +61,7 @@ inline bool hasApproxFMF(mlir::arith::FastMathFlags fmf) {
   return mlir::arith::bitEnumContainsAny(
       fmf, mlir::arith::FastMathFlags::reassoc |
                mlir::arith::FastMathFlags::arcp |
+               mlir::arith::FastMathFlags::contract |
                mlir::arith::FastMathFlags::afn);
 }
 
@@ -122,13 +123,18 @@ struct EvalContext {
     return true;
   }
 
+  enum class FPBinKind { AddSub, Mul, Div, Rem };
+
   template <typename Fn>
-  bool runFPBin(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+  bool runFPBin(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn,
+                FPBinKind kind = FPBinKind::AddSub) const {
     if (hasApproxFMF(fmf))
       st.approxHit = true;
     const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
     const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+    if (kind == FPBinKind::Div && hasNsz)
+      st.approxHit = true;
     CTensor out{a.shape, a.elemTy, {}};
     out.elems.reserve(a.elems.size());
     for (size_t i = 0; i < a.elems.size(); ++i) {
@@ -136,6 +142,11 @@ struct EvalContext {
         out.elems.push_back({true, 0});
         continue;
       }
+      bool aAZ = a.elems[i].anyZero, bAZ = b.elems[i].anyZero;
+      if (kind == FPBinKind::Div && bAZ)
+        st.approxHit = true;
+      if ((kind == FPBinKind::AddSub || kind == FPBinKind::Rem) && !hasNsz && (aAZ || bAZ))
+        st.approxHit = true;
       llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
       llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
       llvm::APFloat fr = fn(fa, fb);
@@ -143,14 +154,18 @@ struct EvalContext {
         out.elems.push_back({true, 0});
         continue;
       }
-      out.elems.push_back({false, fromAPFCanon(fr), hasNsz && fr.isZero()});
+      bool az = hasNsz ? fr.isZero()
+                       : (fr.isZero() &&
+                          ((kind == FPBinKind::Mul && (aAZ || bAZ)) ||
+                           (kind == FPBinKind::Div && aAZ)));
+      out.elems.push_back({false, fromAPFCanon(fr), az});
     }
     setR(op, 0, std::move(out));
     return true;
   }
 
   template <typename Fn>
-  bool runFPMinMax(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+  bool runFPMinMax(mlir::Operation &op, mlir::arith::FastMathFlags fmf, bool isMin, Fn &&fn) const {
     if (hasApproxFMF(fmf))
       st.approxHit = true;
     const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
@@ -173,13 +188,21 @@ struct EvalContext {
       bool az = false;
       if (fr.isZero()) {
         bool aZ = fa.isZero(), bZ = fb.isZero();
-        if (aZ && bZ)
-          az = a.elems[i].anyZero || b.elems[i].anyZero ||
-               (hasNsz && (fa.isNegative() != fb.isNegative()));
-        else if (aZ)
-          az = a.elems[i].anyZero;
-        else if (bZ)
-          az = b.elems[i].anyZero;
+        bool azA = a.elems[i].anyZero, azB = b.elems[i].anyZero;
+        if (aZ && bZ) {
+          bool aCanPos = azA || !fa.isNegative(), aCanNeg = azA || fa.isNegative();
+          bool bCanPos = azB || !fb.isNegative(), bCanNeg = azB || fb.isNegative();
+          if (hasNsz)
+            az = (aCanPos || bCanPos) && (aCanNeg || bCanNeg);
+          else if (isMin)
+            az = (aCanPos && bCanPos) && (aCanNeg || bCanNeg);
+          else
+            az = (aCanPos || bCanPos) && (aCanNeg && bCanNeg);
+        } else if (aZ) {
+          az = azA;
+        } else if (bZ) {
+          az = azB;
+        }
       }
       out.elems.push_back({false, fromAPFCanon(fr), az});
     }

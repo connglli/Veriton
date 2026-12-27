@@ -302,20 +302,31 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMLoadOp> {
       bool isMin = (o.getRedOp() && *o.getRedOp() == triton::nvidia_gpu::TMEMLoadReduceModifier::MIN);
       bool doAbs = o.getAbs().value_or(false);
       bool propNaN = o.getNaN().value_or(false);
+      bool redIsFP = isa<FloatType>(md.elemTy);
+      unsigned rbw = mlirScalarBitWidth(md.elemTy);
       CTensor redOut{getShapeVec(o.getRed().getType()), md.elemTy, {}};
       for (int64_t m = 0; m < M; ++m) {
         auto prep = [&](CElem e) -> CElem {
           if (e.poison || !doAbs) return e;
-          return {false, fromAPF(llvm::abs(toAPF(e.bits, md.elemTy)))};
+          if (redIsFP)
+            return {false, fromAPF(llvm::abs(toAPF(e.bits, md.elemTy)))};
+          int64_t sv = toS(e.bits, rbw);
+          uint64_t uv = maskU(e.bits, rbw);
+          return {false, maskU(sv < 0 ? (0ULL - uv) : uv, rbw)};
         };
         CElem acc = prep(out.elems[static_cast<size_t>(m * N)]);
         for (int64_t n = 1; n < N; ++n) {
           CElem cur = prep(out.elems[static_cast<size_t>(m * N + n)]);
           if (acc.poison || cur.poison) { acc = {true, 0}; continue; }
-          llvm::APFloat fa = toAPF(acc.bits, md.elemTy), fc = toAPF(cur.bits, md.elemTy);
-          llvm::APFloat nr = propNaN ? (isMin ? llvm::minimum(fa, fc) : llvm::maximum(fa, fc))
-                                     : (isMin ? llvm::minnum(fa, fc) : llvm::maxnum(fa, fc));
-          acc = {false, fromAPFCanon(nr)};
+          if (redIsFP) {
+            llvm::APFloat fa = toAPF(acc.bits, md.elemTy), fc = toAPF(cur.bits, md.elemTy);
+            llvm::APFloat nr = propNaN ? (isMin ? llvm::minimum(fa, fc) : llvm::maximum(fa, fc))
+                                       : (isMin ? llvm::minimumnum(fa, fc) : llvm::maximumnum(fa, fc));
+            acc = {false, fromAPFCanon(nr)};
+          } else {
+            int64_t sa = toS(acc.bits, rbw), sc = toS(cur.bits, rbw);
+            acc = (isMin ? (sc < sa) : (sc > sa)) ? cur : acc;
+          }
         }
         redOut.elems.push_back(acc);
       }
@@ -373,9 +384,19 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
         return (k >= 0 && static_cast<size_t>(k) < b.elems.size()) ? b.elems[static_cast<size_t>(k)] : CElem{true, 0};
       };
       int64_t M = mdA.shape[0], K = mdA.shape[1], N = mdB.shape[1];
+      Type tyA = o.getAElementType();
+      Type tyB = o.getBElementType();
+      if (!tyA) tyA = mdA.elemTy;
+      if (!tyB) tyB = mdB.elemTy;
       bool isFP = isa<FloatType>(mdD.elemTy), isU = o.getIsUnsigned(), useD = (ue.bits & 1) != 0;
+      if (isFP && (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) ||
+                   !isSupportedEvalType(tyA) || !isSupportedEvalType(tyB))) {
+        ec.st.err = "Unsupported tc_gen5_mma FP operand element type";
+        return false;
+      }
       unsigned dbw = mlirScalarBitWidth(mdD.elemTy);
-      unsigned abw = mlirScalarBitWidth(mdA.elemTy), bbw = mlirScalarBitWidth(mdB.elemTy);
+      unsigned abw = mlirScalarBitWidth(tyA), bbw = mlirScalarBitWidth(tyB);
+      std::vector<CElem> outD(static_cast<size_t>(M * N));
       for (int64_t m = 0; m < M; ++m)
         for (int64_t n = 0; n < N; ++n) {
           CElem prod{false, 0};
@@ -385,10 +406,10 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
             for (int64_t k = 0; k < K; ++k) {
               CElem ea = safeRead(bufA, ixA[m * K + k]), eb = safeRead(bufB, ixB[k * N + n]);
               if (ea.poison || eb.poison) { p = true; continue; }
-              llvm::APFloat fa = toAPF(ea.bits, mdA.elemTy), fb = toAPF(eb.bits, mdB.elemTy);
+              llvm::APFloat fa = toAPF(ea.bits, tyA), fb = toAPF(eb.bits, tyB);
               bool l = false;
-              if (mdA.elemTy != mdD.elemTy) fa.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
-              if (mdB.elemTy != mdD.elemTy) fb.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
+              if (tyA != mdD.elemTy) fa.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
+              if (tyB != mdD.elemTy) fb.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
               fa.multiply(fb, llvm::APFloat::rmNearestTiesToEven);
               if (k == 0) acc = fa; else acc.add(fa, llvm::APFloat::rmNearestTiesToEven);
             }
@@ -416,9 +437,13 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
               res = {false, maskU(ed.bits + prod.bits, dbw)};
             }
           }
+          outD[static_cast<size_t>(m * N + n)] = res;
+        }
+      for (int64_t m = 0; m < M; ++m)
+        for (int64_t n = 0; n < N; ++n) {
           int64_t dk = ixD[m * N + n];
           if (dk >= 0 && static_cast<size_t>(dk) < bufD.elems.size())
-            bufD.elems[static_cast<size_t>(dk)] = res;
+            bufD.elems[static_cast<size_t>(dk)] = outD[static_cast<size_t>(m * N + n)];
         }
     }
     if (o.getToken())

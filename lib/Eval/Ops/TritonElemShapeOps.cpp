@@ -76,8 +76,11 @@ static bool evalBitcastLike(Operation &op, EvalContext &ec) {
   Type rty = op.getResult(0).getType(), dstEt = getElemType(rty);
   unsigned dbw = mlirScalarBitWidth(dstEt);
   CTensor out{getShapeVec(rty), dstEt, {}};
-  for (const auto &e : a.elems)
+  for (const auto &e : a.elems) {
+    if (e.anyZero)
+      ec.st.approxHit = true;
     out.elems.push_back(e.poison ? CElem{true, 0} : CElem{false, maskU(e.bits, dbw)});
+  }
   ec.setR(op, 0, std::move(out));
   return true;
 }
@@ -120,6 +123,8 @@ template <> struct OpEval<triton::ClampFOp> {
     bool propNan = (o.getPropagateNan() == triton::PropagateNan::ALL);
     CTensor out{xt.shape, xt.elemTy, {}};
     for (size_t i = 0; i < xt.elems.size(); ++i) {
+      if (xt.elems[i].anyZero || lot.elems[i].anyZero || hit.elems[i].anyZero)
+        ec.st.approxHit = true;
       if (xt.elems[i].poison || lot.elems[i].poison || hit.elems[i].poison) {
         out.elems.push_back({true, 0});
         continue;
@@ -128,7 +133,7 @@ template <> struct OpEval<triton::ClampFOp> {
       llvm::APFloat lo = toAPF(lot.elems[i].bits, xt.elemTy);
       llvm::APFloat hi = toAPF(hit.elems[i].bits, xt.elemTy);
       llvm::APFloat res = propNan ? llvm::minimum(llvm::maximum(x, lo), hi)
-                                  : llvm::minnum(llvm::maxnum(x, lo), hi);
+                                  : llvm::minimumnum(llvm::maximumnum(x, lo), hi);
       out.elems.push_back({false, fromAPFCanon(res)});
     }
     ec.setR(*o, 0, std::move(out));

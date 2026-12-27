@@ -324,23 +324,41 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
             continue;
           }
         }
-        auto prep = [&](const Elem &e) -> Elem { return Elem{doAbs ? e.val.fpAbs() : e.val, e.np}; };
+        bool redIsFP = isa<FloatType>(md.elemType);
+        bool redIsE4 = isFP8E4M3FN(md.elemType);
+        auto prep = [&](const Elem &e) -> Elem {
+          if (redIsFP) {
+            Z3Expr fv = redIsE4 ? fp8E4M3FNToF16(ctx, e.val) : e.val;
+            return Elem{doAbs ? fv.fpAbs() : fv, e.np};
+          }
+          if (!doAbs)
+            return e;
+          Z3Expr z = ctx.bvVal(0, e.val.bvSize());
+          return Elem{ctx.ite(e.val.bvslt(z), e.val.bvneg(), e.val), e.np};
+        };
         Elem acc = prep(out.elems[static_cast<size_t>(m * N)]);
         for (int64_t n = 1; n < N; ++n) {
           Elem cur = prep(out.elems[static_cast<size_t>(m * N + n)]);
-          Z3Expr cmp = isMin ? cur.val.fpLt(acc.val) : cur.val.fpGt(acc.val);
-          Z3Expr zeroTie = acc.val.fpIsZero().land(cur.val.fpIsZero());
-          Z3Expr tieWin = isMin ? cur.val.fpIsNeg() : acc.val.fpIsNeg();
-          Z3Expr pickCur = ctx.ite(zeroTie, tieWin, cmp);
-          Z3Expr nv = propNaN
-                          ? ctx.ite(acc.val.fpIsNaN().lor(cur.val.fpIsNaN()),
-                                    ctx.fpNaN(acc.val.sort()),
-                                    ctx.ite(pickCur, cur.val, acc.val))
-                          : ctx.ite(acc.val.fpIsNaN(), cur.val,
-                                    ctx.ite(cur.val.fpIsNaN(), acc.val,
-                                            ctx.ite(pickCur, cur.val, acc.val)));
-          acc = Elem{nv, acc.np.land(cur.np)};
+          if (redIsFP) {
+            Z3Expr cmp = isMin ? cur.val.fpLt(acc.val) : cur.val.fpGt(acc.val);
+            Z3Expr zeroTie = acc.val.fpIsZero().land(cur.val.fpIsZero());
+            Z3Expr tieWin = isMin ? cur.val.fpIsNeg() : acc.val.fpIsNeg();
+            Z3Expr pickCur = ctx.ite(zeroTie, tieWin, cmp);
+            Z3Expr nv = propNaN
+                            ? ctx.ite(acc.val.fpIsNaN().lor(cur.val.fpIsNaN()),
+                                      ctx.fpNaN(acc.val.sort()),
+                                      ctx.ite(pickCur, cur.val, acc.val))
+                            : ctx.ite(acc.val.fpIsNaN(), cur.val,
+                                      ctx.ite(cur.val.fpIsNaN(), acc.val,
+                                              ctx.ite(pickCur, cur.val, acc.val)));
+            acc = Elem{nv, acc.np.land(cur.np)};
+          } else {
+            Z3Expr pickCur = isMin ? cur.val.bvslt(acc.val) : cur.val.bvsgt(acc.val);
+            acc = Elem{ctx.ite(pickCur, cur.val, acc.val), acc.np.land(cur.np)};
+          }
         }
+        if (redIsE4)
+          acc = Elem{fpToFP8E4M3FN(ctx, ctx.rne(), acc.val), acc.np};
         if (M > 1) rowCache.emplace(rowKey, acc);
         redOut.elems.push_back(acc);
       }
@@ -395,7 +413,18 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     auto elemsD = ec.st.mem.readBuffer(mdD.bufId, *idxD, active, ec.st.ub, /*checkAsyncHazard=*/false);
 
     int64_t M = mdA.shape[0], K = mdA.shape[1], N = mdB.shape[1];
+    Type tyA = o.getAElementType();
+    Type tyB = o.getBElementType();
+    if (!tyA) tyA = mdA.elemType;
+    if (!tyB) tyB = mdB.elemType;
     bool isFP = isa<FloatType>(mdD.elemType);
+    if (isFP) {
+      if (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) ||
+          !mlirScalarToZ3Sort(ctx, tyA) || !mlirScalarToZ3Sort(ctx, tyB)) {
+        ec.st.errorMsg = "Unsupported tc_gen5_mma FP operand element type";
+        return false;
+      }
+    }
     bool isUnsigned = o.getIsUnsigned();
 
     bool aUniformRows = true;
@@ -422,6 +451,18 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
       return true;
     }
 
+    auto convertFPInput = [&](const Elem &e, Type storageTy, Type semTy, const Z3Sort &dstSort) -> Z3Expr {
+      if (isFP8E4M3FN(semTy)) {
+        Z3Expr bv = e.val.sort().isBV() ? e.val : elemToBV(ctx, e);
+        return fp8E4M3FNToSort(ctx, ctx.rne(), bv, dstSort);
+      }
+      Z3Expr fpVal = e.val;
+      if (fpVal.sort().isBV()) {
+        auto srcSort = mlirScalarToZ3Sort(ctx, semTy);
+        fpVal = ctx.fpFromBV(fpVal, *srcSort);
+      }
+      return (fpVal.sort() == dstSort) ? fpVal : ctx.fpToFP(ctx.rne(), fpVal, dstSort);
+    };
     auto computeDot = [&](int64_t m, int64_t n) -> Elem {
       if (isFP) {
         Z3Sort s = elemsD[0].val.sort();
@@ -429,12 +470,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
         for (int64_t k = 0; k < K; ++k) {
           const Elem &ea = elemsA[static_cast<size_t>(m * K + k)];
           const Elem &eb = elemsB[static_cast<size_t>(k * N + n)];
-          Z3Expr va = isFP8E4M3FN(mdA.elemType)
-                          ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, s)
-                          : ((ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s));
-          Z3Expr vb = isFP8E4M3FN(mdB.elemType)
-                          ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, s)
-                          : ((eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s));
+          Z3Expr va = convertFPInput(ea, mdA.elemType, tyA, s);
+          Z3Expr vb = convertFPInput(eb, mdB.elemType, tyB, s);
           Z3Expr prod = ctx.fpMul(ctx.rne(), va, vb);
           acc = (k == 0) ? Elem{prod, ea.np.land(eb.np)}
                          : Elem{ctx.fpAdd(ctx.rne(), acc.val, prod), acc.np.land(ea.np).land(eb.np)};

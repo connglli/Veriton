@@ -78,7 +78,7 @@ static bool evalIntToFP(Operation &op, EvalContext &ec, bool isS, bool nneg = fa
     if (nneg && toS(maskU(e.bits, sbw), sbw) < 0) { out.elems.push_back({true, 0}); continue; }
     llvm::APFloat f(fpSem(dstEt));
     f.convertFromAPInt(llvm::APInt(sbw, e.bits), isS, llvm::APFloat::rmNearestTiesToEven);
-    out.elems.push_back({false, fromAPF(f)});
+    out.elems.push_back({false, fromAPFCanon(f)});
   }
   ec.setR(op, 0, std::move(out));
   return true;
@@ -117,37 +117,37 @@ template <> struct OpEval<arith::SubFOp> {
 };
 template <> struct OpEval<arith::MulFOp> {
   static bool eval(arith::MulFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.multiply(b, llvm::APFloat::rmNearestTiesToEven); return a; });
+    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.multiply(b, llvm::APFloat::rmNearestTiesToEven); return a; }, EvalContext::FPBinKind::Mul);
   }
 };
 template <> struct OpEval<arith::DivFOp> {
   static bool eval(arith::DivFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.divide(b, llvm::APFloat::rmNearestTiesToEven); return a; });
+    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.divide(b, llvm::APFloat::rmNearestTiesToEven); return a; }, EvalContext::FPBinKind::Div);
   }
 };
 template <> struct OpEval<arith::RemFOp> {
   static bool eval(arith::RemFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.mod(b); return a; });
+    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.mod(b); return a; }, EvalContext::FPBinKind::Rem);
   }
 };
 template <> struct OpEval<arith::MinimumFOp> {
   static bool eval(arith::MinimumFOp o, EvalContext &ec) {
-    return ec.runFPMinMax(*o, o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimum(a, b); });
+    return ec.runFPMinMax(*o, o.getFastmath(), /*isMin=*/true, [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimum(a, b); });
   }
 };
 template <> struct OpEval<arith::MaximumFOp> {
   static bool eval(arith::MaximumFOp o, EvalContext &ec) {
-    return ec.runFPMinMax(*o, o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximum(a, b); });
+    return ec.runFPMinMax(*o, o.getFastmath(), /*isMin=*/false, [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximum(a, b); });
   }
 };
 template <> struct OpEval<arith::MinNumFOp> {
   static bool eval(arith::MinNumFOp o, EvalContext &ec) {
-    return ec.runFPMinMax(*o, o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minnum(a, b); });
+    return ec.runFPMinMax(*o, o.getFastmath(), /*isMin=*/true, [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimumnum(a, b); });
   }
 };
 template <> struct OpEval<arith::MaxNumFOp> {
   static bool eval(arith::MaxNumFOp o, EvalContext &ec) {
-    return ec.runFPMinMax(*o, o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maxnum(a, b); });
+    return ec.runFPMinMax(*o, o.getFastmath(), /*isMin=*/false, [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximumnum(a, b); });
   }
 };
 
@@ -243,8 +243,11 @@ template <> struct OpEval<arith::BitcastOp> {
     Type rty = o.getType(), dstEt = getElemType(rty);
     unsigned dbw = mlirScalarBitWidth(dstEt);
     CTensor out{getShapeVec(rty), dstEt, {}};
-    for (const auto &e : a.elems)
+    for (const auto &e : a.elems) {
+      if (e.anyZero)
+        ec.st.approxHit = true;
       out.elems.push_back(e.poison ? CElem{true, 0} : CElem{false, maskU(e.bits, dbw)});
+    }
     ec.setR(*o, 0, std::move(out));
     return true;
   }

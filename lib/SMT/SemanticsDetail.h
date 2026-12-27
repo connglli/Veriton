@@ -289,6 +289,7 @@ struct ExecContext {
     if (mlir::arith::bitEnumContainsAny(
             fmf, mlir::arith::FastMathFlags::reassoc |
                      mlir::arith::FastMathFlags::arcp |
+                     mlir::arith::FastMathFlags::contract |
                      mlir::arith::FastMathFlags::afn)) {
       st.approxs.push_back("fastmath(" + op.getName().getStringRef().str() + ")");
     }
@@ -304,6 +305,7 @@ struct ExecContext {
     if (mlir::arith::bitEnumContainsAny(
             fmf, mlir::arith::FastMathFlags::reassoc |
                      mlir::arith::FastMathFlags::arcp |
+                     mlir::arith::FastMathFlags::contract |
                      mlir::arith::FastMathFlags::afn)) {
       st.approxs.push_back("fastmath(" + op.getName().getStringRef().str() + ")");
     }
@@ -343,12 +345,32 @@ struct ExecContext {
     return true;
   }
 
+  enum class FPBinKind { AddSub, Mul, Div, Rem };
+
   template <typename Fn>
-  bool runFPBinOp(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+  bool runFPBinOp(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn,
+                  FPBinKind kind = FPBinKind::AddSub) const {
     Z3Ctx &c = ctx();
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+    if (kind == FPBinKind::Div && hasNsz)
+      st.approxs.push_back("fastmath_nsz_sign_observable");
+    auto computeAZ = [&](const Elem &ea, const Elem &eb, const Z3Expr &resIsZero) -> std::optional<Z3Expr> {
+      bool aHasAZ = ea.anyZero && !ea.anyZero->isFalse();
+      bool bHasAZ = eb.anyZero && !eb.anyZero->isFalse();
+      if (kind == FPBinKind::Div && bHasAZ)
+        st.approxs.push_back("fastmath_nsz_sign_observable");
+      if ((kind == FPBinKind::AddSub || kind == FPBinKind::Rem) && !hasNsz && (aHasAZ || bHasAZ))
+        st.approxs.push_back("fastmath_nsz_sign_observable");
+      if (hasNsz)
+        return resIsZero;
+      if (kind == FPBinKind::Mul && (aHasAZ || bHasAZ))
+        return resIsZero.land(elemAnyZero(c, ea).lor(elemAnyZero(c, eb)));
+      if (kind == FPBinKind::Div && aHasAZ)
+        return resIsZero.land(*ea.anyZero);
+      return std::nullopt;
+    };
     if (isFP8E4M3FN(a.elemType)) {
       Z3Sort f32 = c.fpSort(8, 24);
       auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
@@ -358,8 +380,7 @@ struct ExecContext {
         Z3Expr r8 = fpToFP8E4M3FN(c, c.rne(), rf32);
         Z3Expr np = ea.np.land(eb.np);
         checkFMF2(op, fmf, fa, fb, fp8E4M3FNToF16(c, r8), np);
-        std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(c, r8)) : std::nullopt;
-        return Elem{r8, np, std::nullopt, az};
+        return Elem{r8, np, std::nullopt, computeAZ(ea, eb, fp8E4M3FNIsZero(c, r8))};
       });
       setRes(op, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
       return true;
@@ -368,19 +389,37 @@ struct ExecContext {
       Z3Expr r = fn(ea.val, eb.val);
       Z3Expr np = ea.np.land(eb.np);
       checkFMF2(op, fmf, ea.val, eb.val, r, np);
-      std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      return Elem{r, np, std::nullopt, az};
+      return Elem{r, np, std::nullopt, computeAZ(ea, eb, r.fpIsZero())};
     });
     setRes(op, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
 
   template <typename Fn>
-  bool runFPMinMaxOp(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+  bool runFPMinMaxOp(mlir::Operation &op, mlir::arith::FastMathFlags fmf, bool isMin, Fn &&fn) const {
     Z3Ctx &c = ctx();
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+    auto calcMinMaxAZ = [&](const Elem &ea, const Elem &eb,
+                            const Z3Expr &aZ, const Z3Expr &bZ,
+                            const Z3Expr &aNeg, const Z3Expr &bNeg,
+                            const Z3Expr &rZ) -> std::optional<Z3Expr> {
+      if (!hasNsz && !ea.anyZero && !eb.anyZero)
+        return std::nullopt;
+      Z3Expr azA = elemAnyZero(c, ea);
+      Z3Expr azB = elemAnyZero(c, eb);
+      Z3Expr bothZ = aZ.land(bZ);
+      Z3Expr aCanPos = azA.lor(aNeg.lnot());
+      Z3Expr aCanNeg = azA.lor(aNeg);
+      Z3Expr bCanPos = azB.lor(bNeg.lnot());
+      Z3Expr bCanNeg = azB.lor(bNeg);
+      Z3Expr bothAZ = hasNsz
+                          ? aCanPos.lor(bCanPos).land(aCanNeg.lor(bCanNeg))
+                          : (isMin ? aCanPos.land(bCanPos).land(aCanNeg.lor(bCanNeg))
+                                   : aCanPos.lor(bCanPos).land(aCanNeg.land(bCanNeg)));
+      return rZ.land(c.ite(bothZ, bothAZ, c.ite(aZ, azA, azB)));
+    };
     if (isFP8E4M3FN(a.elemType)) {
       auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
         Z3Expr x = fp8E4M3FNToF16(c, ea.val);
@@ -389,19 +428,10 @@ struct ExecContext {
         Z3Expr r8 = fpToFP8E4M3FN(c, c.rne(), r16);
         Z3Expr np = ea.np.land(eb.np);
         checkFMF2(op, fmf, x, y, r16, np);
-        std::optional<Z3Expr> az;
-        if (hasNsz || ea.anyZero || eb.anyZero) {
-          Z3Expr azA = elemAnyZero(c, ea);
-          Z3Expr azB = elemAnyZero(c, eb);
-          Z3Expr aZ = fp8E4M3FNIsZero(c, ea.val);
-          Z3Expr bZ = fp8E4M3FNIsZero(c, eb.val);
-          Z3Expr bothZ = aZ.land(bZ);
-          Z3Expr oppSignZ = bothZ.land(fp8E4M3FNIsNeg(c, ea.val).eq(fp8E4M3FNIsNeg(c, eb.val)).lnot());
-          az = fp8E4M3FNIsZero(c, r8).land(
-              c.ite(bothZ, azA.lor(azB).lor(hasNsz ? oppSignZ : c.boolVal(false)),
-                    c.ite(aZ, azA, azB)));
-        }
-        return Elem{r8, np, std::nullopt, az};
+        auto az = calcMinMaxAZ(ea, eb, fp8E4M3FNIsZero(c, ea.val), fp8E4M3FNIsZero(c, eb.val),
+                               fp8E4M3FNIsNeg(c, ea.val), fp8E4M3FNIsNeg(c, eb.val),
+                               fp8E4M3FNIsZero(c, r8));
+        return Elem{r8, np, std::nullopt, std::move(az)};
       });
       setRes(op, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
       return true;
@@ -412,19 +442,9 @@ struct ExecContext {
       Z3Expr r = fn(x, y);
       Z3Expr np = ea.np.land(eb.np);
       checkFMF2(op, fmf, x, y, r, np);
-      std::optional<Z3Expr> az;
-      if (hasNsz || ea.anyZero || eb.anyZero) {
-        Z3Expr azA = elemAnyZero(c, ea);
-        Z3Expr azB = elemAnyZero(c, eb);
-        Z3Expr aZ = x.fpIsZero();
-        Z3Expr bZ = y.fpIsZero();
-        Z3Expr bothZ = aZ.land(bZ);
-        Z3Expr oppSignZ = bothZ.land(x.fpIsNeg().eq(y.fpIsNeg()).lnot());
-        az = r.fpIsZero().land(
-            c.ite(bothZ, azA.lor(azB).lor(hasNsz ? oppSignZ : c.boolVal(false)),
-                  c.ite(aZ, azA, azB)));
-      }
-      return Elem{r, np, std::nullopt, az};
+      auto az = calcMinMaxAZ(ea, eb, x.fpIsZero(), y.fpIsZero(),
+                             x.fpIsNeg(), y.fpIsNeg(), r.fpIsZero());
+      return Elem{r, np, std::nullopt, std::move(az)};
     });
     setRes(op, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
