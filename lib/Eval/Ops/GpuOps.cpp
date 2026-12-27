@@ -377,7 +377,6 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
     CElem ue = std::get<CTensor>(ec.env[o.getUseD()]).elems[0];
     if (pe.poison) { ec.st.setUB("tc_gen5_mma poison pred"); return true; }
     if (pe.bits & 1) {
-      if (ue.poison) { ec.st.setUB("tc_gen5_mma poison useD"); return true; }
       if (mdA.poison || mdB.poison || mdD.poison) {
         ec.st.setUB("tc_gen5_mma poison memdesc");
         return true;
@@ -437,7 +436,9 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
           }
           CElem ed = safeRead(bufD, ixD[m * N + n]);
           CElem res = prod;
-          if (useD) {
+          if (ue.poison) {
+            res = {true, 0};
+          } else if (useD) {
             if (ed.poison || prod.poison) res = {true, 0};
             else if (isFP) {
               auto fd = toAPF(ed.bits, mdD.elemTy);

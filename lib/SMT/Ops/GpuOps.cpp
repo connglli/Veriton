@@ -412,7 +412,6 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     const Elem &useDE = std::get<TensorVal>(ec.env[o.getUseD()]).elems[0];
     ec.st.addUB(ec.pathCond.land(predE.np.lnot()));
     Z3Expr active = ec.pathCond.land(predE.val.eq(ctx.bvVal(1, 1)));
-    ec.st.addUB(active.land(useDE.np.lnot()));
     if (mdA.np) ec.st.addUB(active.land(mdA.np->lnot()));
     if (mdB.np) ec.st.addUB(active.land(mdB.np->lnot()));
     if (mdD.np) ec.st.addUB(active.land(mdD.np->lnot()));
@@ -523,7 +522,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
         const Elem &ed = elemsD[flat];
         Elem withD = isFP ? Elem{ctx.fpAdd(ctx.rne(), ed.val, prod.val), ed.np.land(prod.np)}
                           : Elem{ed.val.bvadd(prod.val), ed.np.land(prod.np)};
-        newElems.push_back(iteElem(ctx, useDBool, withD, prod));
+        Elem chosen = iteElem(ctx, useDBool, withD, prod);
+        newElems.push_back(Elem{chosen.val, chosen.np.land(useDE.np)});
       }
     }
     ec.st.mem.writeBuffer(mdD.bufId, *idxD, newElems, active, ec.st.ub, nullptr);
