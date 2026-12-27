@@ -7,6 +7,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <bit>
 #include <chrono>
 #include <limits>
 
@@ -32,6 +33,23 @@ static Z3Expr fpValueRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt) {
 
 static Z3Expr elemValRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt, Type ty) {
   return isa<FloatType>(ty) ? fpValueRefines(ctx, src, tgt) : src.val.eq(tgt.val);
+}
+
+// Exact unsigned divisibility check: val % divK == 0.
+// Uses low-bit extraction for powers of two to avoid bit-blasting a BV divider.
+static Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK) {
+  if (divK <= 1)
+    return ctx.boolVal(true);
+  unsigned bw = val.bvSize();
+  if ((divK & (divK - 1)) == 0) {
+    unsigned tz = static_cast<unsigned>(std::countr_zero(divK));
+    if (tz >= bw)
+      return val.eq(ctx.bvVal(0, bw));
+    return val.extract(tz - 1, 0).eq(ctx.bvVal(0, tz));
+  }
+  if (bw < 64 && divK >= (1ULL << bw))
+    return val.eq(ctx.bvVal(0, bw));
+  return val.bvurem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw));
 }
 
 static std::optional<SymVal> makeSymbolicArg(
@@ -78,10 +96,8 @@ static std::optional<SymVal> makeSymbolicArg(
   if (argAttrs && numel == 1 && sortOpt->isBV()) {
     if (auto divAttr = argAttrs.getAs<IntegerAttr>("tt.divisibility")) {
       int64_t divK = divAttr.getInt();
-      if (divK > 1) {
-        unsigned bw = sortOpt->bvSize();
-        preconds.push_back(tv.elems[0].val.bvurem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw)));
-      }
+      if (divK > 1)
+        preconds.push_back(isDivisibleBy(ctx, tv.elems[0].val, static_cast<uint64_t>(divK)));
     }
   }
   return SymVal{std::move(tv)};
@@ -194,9 +210,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
       if (auto divAttr = tgtAttrs.getAs<IntegerAttr>("tt.divisibility")) {
         int64_t divK = divAttr.getInt();
         if (divK > 1) {
-          unsigned bw = tv.elems[0].val.bvSize();
           tgtSt.addUB(tv.elems[0].np.land(
-              tv.elems[0].val.bvurem(ctx.bvVal(divK, bw)).ne(ctx.bvVal(0, bw))));
+              isDivisibleBy(ctx, tv.elems[0].val, static_cast<uint64_t>(divK)).lnot()));
         }
       }
     }
@@ -435,10 +450,8 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
           // Note: Triton's AxisInfo tracks pointer divisibility in BYTES (not elements).
           if (div > 1 && (cd % cont) == 0) {
             uint64_t modVal = static_cast<uint64_t>(div);
-            if (bw >= 64 || modVal < (1ULL << bw)) {
-              Z3Expr rem = tv.elems[f].val.bvurem(ctx.bvVal(modVal, bw));
-              viols.push_back(tv.elems[f].np.land(rem.ne(ctx.bvVal(0, bw))));
-            }
+            if (bw >= 64 || modVal < (1ULL << bw))
+              viols.push_back(tv.elems[f].np.land(isDivisibleBy(ctx, tv.elems[f].val, modVal).lnot()));
           }
 
           // Constancy: within group [g*cons .. (g+1)*cons - 1], elem[cd] == elem[g*cons]
