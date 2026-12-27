@@ -157,8 +157,9 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
     gcdBytes = (gcdBytes == 0) ? b : std::gcd(gcdBytes, b);
   };
 
-  // Tracking for compact pointer bitwidth (2b).
+  // Tracking for compact pointer bitwidth (2b) and lazy FP rawBits (3).
   bool ptrEscapes = hasPinnedPtrArg;
+  bool needsFPRawBits = false;
   __uint128_t maxFuncDisp = 0;
   uint64_t maxPtrDiv = 1;
 
@@ -209,12 +210,16 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
         Type ety = getElemType(o.getValue().getType());
         if (isa<triton::PointerType>(ety))
           ptrEscapes = true;
+        if (isa<FloatType>(ety))
+          needsFPRawBits = true;
         mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::AtomicStoreOp>(op)) {
         hasGlobalMemOp = true;
         Type ety = getElemType(o.getValue().getType());
         if (isa<triton::PointerType>(ety))
           ptrEscapes = true;
+        if (isa<FloatType>(ety))
+          needsFPRawBits = true;
         mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::AtomicRMWOp>(op)) {
         hasGlobalMemOp = true;
@@ -224,6 +229,8 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
           ptrEscapes = true;
           return;
         }
+        if (isa<FloatType>(ety))
+          needsFPRawBits = true;
         mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::gpu::AsyncCopyGlobalToLocalOp>(op)) {
         hasGlobalMemOp = true;
@@ -248,7 +255,10 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
       } else if (auto o = dyn_cast<triton::amdgpu::BufferStoreOp>(op)) {
         hasGlobalMemOp = true;
         ptrEscapes = true;
-        mergeGcd(mlirScalarByteWidth(getElemType(o.getValue().getType())));
+        Type ety = getElemType(o.getValue().getType());
+        if (isa<FloatType>(ety))
+          needsFPRawBits = true;
+        mergeGcd(mlirScalarByteWidth(ety));
       } else if (isa<triton::IntToPtrOp>(op)) {
         unsafeGranPtrOrigin = true;
         ptrEscapes = true;
@@ -257,6 +267,8 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
       } else if (isa<arith::BitcastOp, triton::BitcastOp>(op)) {
         Type srcEt = getElemType(op->getOperand(0).getType());
         Type dstEt = getElemType(op->getResult(0).getType());
+        if (isa<FloatType>(srcEt) || isa<FloatType>(dstEt))
+          needsFPRawBits = true;
         if (isa<triton::PointerType>(dstEt) != isa<triton::PointerType>(srcEt)) {
           ptrEscapes = true;
           if (isa<triton::PointerType>(dstEt))
@@ -382,6 +394,7 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
       cfg.ptrBits = K;
   }
 
+  cfg.trackFPRawBits = needsFPRawBits;
   return cfg;
 }
 
@@ -390,7 +403,8 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
       granularity(cfg.granularity ? cfg.granularity : 1u),
       granShift(static_cast<unsigned>(std::countr_zero(granularity))),
       ptrBits(cfg.ptrBits ? cfg.ptrBits : 64u),
-      initMemNpAllTrue(!cfg.allowPoisonInput) {
+      initMemNpAllTrue(!cfg.allowPoisonInput),
+      trackFPRawBits(cfg.trackFPRawBits) {
   assert((granularity & (granularity - 1)) == 0 && granularity <= 8);
   assert(ptrBits > granShift && ptrBits <= 64);
   unsigned slotBits = ptrBits - granShift;
@@ -449,8 +463,10 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
   Z3Expr allNp = memNpAllTrue_ ? ctx().boolVal(true) : ctx().mkAnd(nps);
 
   auto sortOpt = mlirScalarToZ3Sort(ctx(), elemTy, pbw);
-  if (sortOpt->isFP())
-    return Elem{ctx().fpFromBV(rawBV, *sortOpt), allNp, rawBV, std::nullopt};
+  if (sortOpt->isFP()) {
+    std::optional<Z3Expr> rb = env_.trackFPRawBits ? std::optional<Z3Expr>(rawBV) : std::nullopt;
+    return Elem{ctx().fpFromBV(rawBV, *sortOpt), allNp, std::move(rb), std::nullopt};
+  }
   unsigned bits = sortOpt->bvSize();
   if (bits < nbytes * 8)
     rawBV = rawBV.extract(bits - 1, 0);

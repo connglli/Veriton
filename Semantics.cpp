@@ -378,8 +378,10 @@ bool SymbolicExecutor::execOp(Operation &op,
     if (auto ia = dyn_cast<IntegerAttr>(val)) {
       tv.elems.push_back(Elem{apIntToBV(ctx, ia.getValue()), ctx.boolVal(true)});
     } else if (auto fa = dyn_cast<FloatAttr>(val)) {
-      Z3Expr rb = apIntToBV(ctx, fa.getValue().bitcastToAPInt());
-      tv.elems.push_back(Elem{apFloatToFP(ctx, fa.getValue(), ety), ctx.boolVal(true), rb, std::nullopt});
+      std::optional<Z3Expr> rb;
+      if (st_.shared().mem.trackFPRawBits)
+        rb = apIntToBV(ctx, fa.getValue().bitcastToAPInt());
+      tv.elems.push_back(Elem{apFloatToFP(ctx, fa.getValue(), ety), ctx.boolVal(true), std::move(rb), std::nullopt});
     } else if (auto dea = dyn_cast<DenseElementsAttr>(val)) {
       size_t n = numelFromShape(shape);
       tv.elems.reserve(n);
@@ -390,7 +392,8 @@ bool SymbolicExecutor::execOp(Operation &op,
         } else if (isa<FloatType>(ety)) {
           llvm::APFloat apf = dea.getSplatValue<llvm::APFloat>();
           e.val = apFloatToFP(ctx, apf, ety);
-          e.rawBits = apIntToBV(ctx, apf.bitcastToAPInt());
+          if (st_.shared().mem.trackFPRawBits)
+            e.rawBits = apIntToBV(ctx, apf.bitcastToAPInt());
         }
         tv.elems.assign(n, e);
       } else {
@@ -399,8 +402,10 @@ bool SymbolicExecutor::execOp(Operation &op,
             tv.elems.push_back(Elem{apIntToBV(ctx, ap), ctx.boolVal(true)});
         } else if (isa<FloatType>(ety)) {
           for (const llvm::APFloat &apf : dea.getValues<llvm::APFloat>()) {
-            Z3Expr rb = apIntToBV(ctx, apf.bitcastToAPInt());
-            tv.elems.push_back(Elem{apFloatToFP(ctx, apf, ety), ctx.boolVal(true), rb, std::nullopt});
+            std::optional<Z3Expr> rb;
+            if (st_.shared().mem.trackFPRawBits)
+              rb = apIntToBV(ctx, apf.bitcastToAPInt());
+            tv.elems.push_back(Elem{apFloatToFP(ctx, apf, ety), ctx.boolVal(true), std::move(rb), std::nullopt});
           }
         } else {
           st_.errorMsg = "Unsupported DenseElementsAttr element type";

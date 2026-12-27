@@ -96,6 +96,7 @@ struct GlobalMemConfig {
   bool allowPoisonInput = true;
   unsigned granularity = 1; // power of 2 in {1, 2, 4, 8} bytes per global memory slot
   unsigned ptrBits = 64;    // compact address bitwidth in [12, 64] for non-escaping pointers
+  bool trackFPRawBits = true; // true iff any op observes exact FP bit patterns (bitcast / FP store)
 };
 
 // Statically analyze functions to pick the largest sound power-of-two global
@@ -114,6 +115,7 @@ struct GlobalMemEnv {
   unsigned granShift = 0;   // log2(granularity)
   unsigned ptrBits = 64;    // bitwidth of !tt.ptr<...> values in this context
   bool initMemNpAllTrue = false;
+  bool trackFPRawBits = true;
   Z3Expr initMem;           // Array(bv(ptrBits - granShift), bv(8 * granularity))
   Z3Expr initMemNp;         // Array(bv(ptrBits - granShift), bool)
   Z3Expr validRead;         // Array(bv(ptrBits - granShift), bool)

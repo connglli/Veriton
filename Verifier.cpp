@@ -18,17 +18,20 @@ namespace veriton {
 namespace {
 
 static Z3Expr fpEqual(const Z3Expr &a, const Z3Expr &b) {
-  return a.fpIsNaN().land(b.fpIsNaN()).lor(a.fpToIEEEBV().eq(b.fpToIEEEBV()));
+  // In SMT-LIB FloatingPoint theory, structural `=` equates all NaNs, distinguishes
+  // +0.0 from -0.0, and avoids introducing fp.to_ieee_bv UF conversions.
+  return a.eq(b);
 }
 
 static Z3Expr fpValueRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt) {
-  Z3Expr bothNan = src.val.fpIsNaN().land(tgt.val.fpIsNaN());
-  Z3Expr exactEq = src.val.fpToIEEEBV().eq(tgt.val.fpToIEEEBV());
+  Z3Expr exactEq = src.val.eq(tgt.val);
+  if (!src.anyZero && !tgt.anyZero)
+    return exactEq;
   Z3Expr srcAZ = elemAnyZero(ctx, src);
   Z3Expr tgtAZ = elemAnyZero(ctx, tgt);
   Z3Expr zeroAnyOk = srcAZ.land(src.val.fpIsZero()).land(tgt.val.fpIsZero());
   Z3Expr tgtExactOk = exactEq.land(tgtAZ.land(tgt.val.fpIsZero()).lnot());
-  return bothNan.lor(zeroAnyOk).lor(tgtExactOk);
+  return zeroAnyOk.lor(tgtExactOk);
 }
 
 static Z3Expr elemValRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt, Type ty) {
@@ -54,8 +57,8 @@ static Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK) {
 
 static std::optional<SymVal> makeSymbolicArg(
     Z3Ctx &ctx, unsigned idx, Type ty, DictionaryAttr argAttrs,
-    bool allowPoisonInput, unsigned ptrBits, std::vector<Z3Expr> &preconds,
-    std::string &errOut) {
+    bool allowPoisonInput, unsigned ptrBits, bool trackFPRawBits,
+    std::vector<Z3Expr> &preconds, std::string &errOut) {
   if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(ty)) {
     errOut = "Unsupported function argument type";
     return std::nullopt;
@@ -97,10 +100,15 @@ static std::optional<SymVal> makeSymbolicArg(
                                   : ("arg" + std::to_string(idx) + "_" + std::to_string(k));
     Z3Expr np = allowPoisonInput ? ctx.constVar(nm + "_np", ctx.boolSort()) : ctx.boolVal(true);
     if (sortOpt->isFP()) {
-      unsigned bw = mlirScalarBitWidth(ety);
-      Z3Expr rawBV = ctx.constVar(nm + "_bits", ctx.bvSort(bw));
-      Z3Expr v = ctx.fpFromBV(rawBV, *sortOpt);
-      tv.elems.push_back(Elem{v, np, rawBV, std::nullopt});
+      if (trackFPRawBits) {
+        unsigned bw = mlirScalarBitWidth(ety);
+        Z3Expr rawBV = ctx.constVar(nm + "_bits", ctx.bvSort(bw));
+        Z3Expr v = ctx.fpFromBV(rawBV, *sortOpt);
+        tv.elems.push_back(Elem{v, np, rawBV, std::nullopt});
+      } else {
+        Z3Expr v = ctx.constVar(nm, *sortOpt);
+        tv.elems.push_back(Elem{v, np});
+      }
     } else if (isCompactPtr) {
       // Pin top 2 bits to 0b01 so p in [2^(K-2), 2^(K-1)) never wraps under addptr.
       Z3Expr freeBits = ctx.constVar(nm, ctx.bvSort(ptrBits - 2 - bakedDivBits));
@@ -215,7 +223,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   std::string errMsg;
   for (unsigned i = 0; i < srcArgTys.size(); ++i) {
     auto v = makeSymbolicArg(ctx, i, srcArgTys[i], srcFI.getArgAttrDict(i),
-                             opts.allowPoisonInput, shared.mem.ptrBits, preconds, errMsg);
+                             opts.allowPoisonInput, shared.mem.ptrBits,
+                             shared.mem.trackFPRawBits, preconds, errMsg);
     if (!v)
       return {VerifyStatus::Error, errMsg, {}, elapsed()};
     symArgs.push_back(std::move(*v));
@@ -392,7 +401,8 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     std::string errMsg;
     for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
       auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], fi.getArgAttrDict(i),
-                               opts.allowPoisonInput, shared.mem.ptrBits, preconds, errMsg);
+                               opts.allowPoisonInput, shared.mem.ptrBits,
+                               shared.mem.trackFPRawBits, preconds, errMsg);
       if (!v)
         return {VerifyStatus::Error, errMsg, "", {}, checked, elapsed()};
       symArgs.push_back(std::move(*v));
@@ -635,7 +645,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   std::string errMsg;
   for (unsigned i = 0; i < argTys.size(); ++i) {
     auto v = makeSymbolicArg(ctx, i, argTys[i], fi.getArgAttrDict(i),
-                             opts.allowPoisonInput, shared.mem.ptrBits, preconds, errMsg);
+                             opts.allowPoisonInput, shared.mem.ptrBits,
+                             shared.mem.trackFPRawBits, preconds, errMsg);
     if (!v) {
       res.outcome = ExecOutcome::Error;
       res.reason = errMsg;
