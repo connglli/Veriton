@@ -145,23 +145,23 @@ public:
 
   bool execFunc(mlir::Operation *fn, const std::vector<CVal> &args,
                 std::vector<CVal> &rets,
-                llvm::DenseMap<mlir::Value, CVal> *rec = nullptr);
+                std::vector<std::pair<mlir::Value, CVal>> *rec = nullptr);
 
   bool execRegion(mlir::Region &reg, llvm::DenseMap<mlir::Value, CVal> initEnv,
                   std::vector<CVal> &rets,
-                  llvm::DenseMap<mlir::Value, CVal> *rec = nullptr);
+                  std::vector<std::pair<mlir::Value, CVal>> *rec = nullptr);
 
 private:
   bool execBlock(mlir::Block &blk, llvm::DenseMap<mlir::Value, CVal> &env,
                  std::vector<CVal> &yielded,
-                 llvm::DenseMap<mlir::Value, CVal> *rec);
+                 std::vector<std::pair<mlir::Value, CVal>> *rec);
 
   bool execOp(mlir::Operation &op, llvm::DenseMap<mlir::Value, CVal> &env,
-              llvm::DenseMap<mlir::Value, CVal> *rec);
+              std::vector<std::pair<mlir::Value, CVal>> *rec);
 
   bool execStructuredControlFlow(mlir::Operation &op,
                                  llvm::DenseMap<mlir::Value, CVal> &env,
-                                 llvm::DenseMap<mlir::Value, CVal> *rec);
+                                 std::vector<std::pair<mlir::Value, CVal>> *rec);
 
   EvalState &st_;
 };

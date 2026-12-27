@@ -42,11 +42,39 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
   } restoreGuard{origArgAttrs};
 
   triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
+  // Restore original parameter attributes immediately after analysis (while
+  // keeping restoreGuard active) so callOpToSMT never enforces mutated callee
+  // attributes during symbolic verification.
+  for (auto &[op, attrs] : origArgAttrs) {
+    if (auto fi = dyn_cast<FunctionOpInterface>(op))
+      for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
+        fi.setArgAttrs(i, attrs[i]);
+  }
+
+  // Private callees with in-module call sites are verified in-context when
+  // executing their callers (callOpToSMT records callee args and body ops),
+  // avoiding false positives on sound IPA facts propagated from callers.
+  llvm::SmallPtrSet<Operation *, 16> calledPrivate;
+  mod.walk([&](Operation *op) {
+    StringRef calleeName;
+    if (auto tc = dyn_cast<triton::CallOp>(op))
+      calleeName = tc.getCallee();
+    else if (auto fc = dyn_cast<func::CallOp>(op))
+      calleeName = fc.getCallee();
+    if (!calleeName.empty()) {
+      if (auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName))
+        if (callee.isPrivate())
+          calledPrivate.insert(callee.getOperation());
+    }
+  });
+
   unsigned checked = 0;
 
   for (Operation &topOp : mod.getBody()->getOperations()) {
     auto fi = dyn_cast<FunctionOpInterface>(topOp);
     if (!fi || fi.isExternal())
+      continue;
+    if (fi.isPrivate() && calledPrivate.contains(&topOp))
       continue;
 
     Z3Ctx ctx;

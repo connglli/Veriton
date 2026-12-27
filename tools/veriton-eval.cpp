@@ -4,6 +4,7 @@
 #include "veriton/Eval.h"
 #include "RegisterTritonDialects.h"
 
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -346,24 +347,67 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
 }
 
 static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> &argMap) {
-  triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
+  llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> origArgAttrs;
   for (Operation &op : mod.getBody()->getOperations()) {
     auto fi = dyn_cast<FunctionOpInterface>(op);
     if (!fi || fi.isExternal())
       continue;
+    std::vector<DictionaryAttr> attrs;
+    attrs.reserve(fi.getNumArguments());
+    for (unsigned i = 0; i < fi.getNumArguments(); ++i)
+      attrs.push_back(fi.getArgAttrDict(i));
+    origArgAttrs[&op] = std::move(attrs);
+  }
+  triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
+  for (auto &[op, attrs] : origArgAttrs) {
+    if (auto fi = dyn_cast<FunctionOpInterface>(op))
+      for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
+        fi.setArgAttrs(i, attrs[i]);
+  }
+  llvm::SmallPtrSet<Operation *, 16> calledPrivate;
+  mod.walk([&](Operation *op) {
+    StringRef calleeName;
+    if (auto tc = dyn_cast<triton::CallOp>(op))
+      calleeName = tc.getCallee();
+    else if (auto fc = dyn_cast<func::CallOp>(op))
+      calleeName = fc.getCallee();
+    if (!calleeName.empty()) {
+      if (auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName))
+        if (callee.isPrivate())
+          calledPrivate.insert(callee.getOperation());
+    }
+  });
+  bool matchedAny = false;
+  for (Operation &op : mod.getBody()->getOperations()) {
+    auto fi = dyn_cast<FunctionOpInterface>(op);
+    if (!fi || fi.isExternal())
+      continue;
+    if (!FuncArg.empty()) {
+      if (fi.getName() != FuncArg)
+        continue;
+    } else if (fi.isPrivate() && calledPrivate.contains(&op)) {
+      continue;
+    }
+    matchedAny = true;
     std::vector<veriton::CVal> args;
     if (!buildArgs(fi, argMap, args))
       return 2;
     veriton::EvalState st;
     st.maxUnroll = UnrollArg;
     std::vector<veriton::CVal> rets;
-    llvm::DenseMap<Value, veriton::CVal> rec;
+    std::vector<std::pair<Value, veriton::CVal>> rec;
     if (!veriton::ConcreteExec(st).execFunc(&op, args, rets, &rec)) {
       llvm::outs() << "EVAL_UNSUPPORTED: " << st.err << "\n";
       return 2;
     }
-    if (st.ub || st.boundHit)
-      continue;
+    if (st.ub) {
+      llvm::outs() << "DISAGREE_SRC_UB: " << st.ubReason << "\n";
+      return 3;
+    }
+    if (st.boundHit) {
+      llvm::outs() << "EVAL_BOUND_HIT: loop/recursion unroll bound reached\n";
+      return 2;
+    }
     for (auto &[val, cv] : rec) {
       if (!std::holds_alternative<veriton::CTensor>(cv))
         continue;
@@ -426,6 +470,10 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
         }
       }
     }
+  }
+  if (!matchedAny) {
+    llvm::errs() << "EVAL_ERROR: No matching defined functions found\n";
+    return 2;
   }
   llvm::outs() << "AXISINFO_CONCRETE_OK\n";
   return 0;

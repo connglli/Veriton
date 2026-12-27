@@ -209,7 +209,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
     if (cBool.isTrue()) {
       auto tEnv = env;
       std::vector<SymVal> tRets;
-      if (!execBlockOps(o.getThenRegion().front(), tEnv, condPath, tRets, nullptr))
+      if (!execBlockOps(o.getThenRegion().front(), tEnv, condPath, tRets, recorded))
         return false;
       for (unsigned i = 0; i < o.getNumResults() && i < tRets.size(); ++i)
         setRes(i, std::move(tRets[i]));
@@ -219,7 +219,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
       std::vector<SymVal> fRets;
       if (!o.getElseRegion().empty()) {
         auto fEnv = env;
-        if (!execBlockOps(o.getElseRegion().front(), fEnv, condPath, fRets, nullptr))
+        if (!execBlockOps(o.getElseRegion().front(), fEnv, condPath, fRets, recorded))
           return false;
       }
       for (unsigned i = 0; i < o.getNumResults() && i < fRets.size(); ++i)
@@ -230,7 +230,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
     auto snap0 = st_.snapshot();
     auto tEnv = env;
     std::vector<SymVal> tRets;
-    if (!execBlockOps(o.getThenRegion().front(), tEnv, condPath.land(cBool), tRets, nullptr))
+    if (!execBlockOps(o.getThenRegion().front(), tEnv, condPath.land(cBool), tRets, recorded))
       return false;
     auto tSnap = st_.snapshot();
 
@@ -238,7 +238,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
     std::vector<SymVal> fRets;
     if (!o.getElseRegion().empty()) {
       auto fEnv = env;
-      if (!execBlockOps(o.getElseRegion().front(), fEnv, condPath.land(cBool.lnot()), fRets, nullptr))
+      if (!execBlockOps(o.getElseRegion().front(), fEnv, condPath.land(cBool.lnot()), fRets, recorded))
         return false;
     }
     auto fSnap = st_.snapshot();
@@ -294,11 +294,17 @@ bool SymbolicExecutor::execStructuredControlFlow(
       uint64_t curIvU = lbU & mask;
       for (unsigned iter = 0; iter < st_.maxUnroll && inBounds(curIvU); ++iter) {
         llvm::DenseMap<Value, SymVal> subEnv = env;
-        subEnv[body.getArgument(0)] = TensorVal{{}, ivTy, {Elem{ctx.bvVal(curIvU, bw), ctx.boolVal(true)}}};
-        for (size_t i = 0; i < curArgs.size(); ++i)
+        SymVal ivSym = TensorVal{{}, ivTy, {Elem{ctx.bvVal(curIvU, bw), ctx.boolVal(true)}}};
+        subEnv[body.getArgument(0)] = ivSym;
+        if (recorded)
+          recorded->push_back(RecordedVal{body.getArgument(0), ivSym, loopPath});
+        for (size_t i = 0; i < curArgs.size(); ++i) {
           subEnv[body.getArgument(i + 1)] = curArgs[i];
+          if (recorded)
+            recorded->push_back(RecordedVal{body.getArgument(i + 1), curArgs[i], loopPath});
+        }
         std::vector<SymVal> nextArgs;
-        if (!execBlockOps(body, subEnv, loopPath, nextArgs, nullptr))
+        if (!execBlockOps(body, subEnv, loopPath, nextArgs, recorded))
           return false;
         curArgs = std::move(nextArgs);
         curIvU = (curIvU + stU) & mask;
@@ -320,11 +326,18 @@ bool SymbolicExecutor::execStructuredControlFlow(
         break;
       auto snap0 = st_.snapshot();
       llvm::DenseMap<Value, SymVal> subEnv = env;
-      subEnv[body.getArgument(0)] = TensorVal{{}, ivTy, {curIv}};
-      for (size_t i = 0; i < curArgs.size(); ++i)
+      Z3Expr iterPath = loopPath.land(stepCond);
+      SymVal ivSym = TensorVal{{}, ivTy, {curIv}};
+      subEnv[body.getArgument(0)] = ivSym;
+      if (recorded)
+        recorded->push_back(RecordedVal{body.getArgument(0), ivSym, iterPath});
+      for (size_t i = 0; i < curArgs.size(); ++i) {
         subEnv[body.getArgument(i + 1)] = curArgs[i];
+        if (recorded)
+          recorded->push_back(RecordedVal{body.getArgument(i + 1), curArgs[i], iterPath});
+      }
       std::vector<SymVal> nextArgs;
-      if (!execBlockOps(body, subEnv, loopPath.land(stepCond), nextArgs, nullptr))
+      if (!execBlockOps(body, subEnv, iterPath, nextArgs, recorded))
         return false;
       auto snap1 = st_.snapshot();
       st_.mergeFromIf(stepCond, snap1, snap0);
@@ -356,10 +369,14 @@ bool SymbolicExecutor::execStructuredControlFlow(
     for (unsigned step = 0; step < st_.maxUnroll; ++step) {
       auto snap0 = st_.snapshot();
       llvm::DenseMap<Value, SymVal> bEnv = env;
-      for (size_t i = 0; i < curArgs.size(); ++i)
+      Z3Expr beforePath = pathCond.land(alive);
+      for (size_t i = 0; i < curArgs.size(); ++i) {
         bEnv[beforeBlk.getArgument(i)] = curArgs[i];
+        if (recorded)
+          recorded->push_back(RecordedVal{beforeBlk.getArgument(i), curArgs[i], beforePath});
+      }
       std::vector<SymVal> condRes;
-      if (!execBlockOps(beforeBlk, bEnv, pathCond.land(alive), condRes, nullptr))
+      if (!execBlockOps(beforeBlk, bEnv, beforePath, condRes, recorded))
         return false;
       auto snapB = st_.snapshot();
       st_.mergeFromIf(alive, snapB, snap0);
@@ -387,10 +404,14 @@ bool SymbolicExecutor::execStructuredControlFlow(
       }
       auto snap1 = st_.snapshot();
       llvm::DenseMap<Value, SymVal> aEnv = env;
-      for (size_t i = 0; i < yielded.size(); ++i)
+      Z3Expr afterPath = pathCond.land(stepCond);
+      for (size_t i = 0; i < yielded.size(); ++i) {
         aEnv[afterBlk.getArgument(i)] = yielded[i];
+        if (recorded)
+          recorded->push_back(RecordedVal{afterBlk.getArgument(i), yielded[i], afterPath});
+      }
       std::vector<SymVal> nextArgs;
-      if (!execBlockOps(afterBlk, aEnv, pathCond.land(stepCond), nextArgs, nullptr))
+      if (!execBlockOps(afterBlk, aEnv, afterPath, nextArgs, recorded))
         return false;
       auto snap2 = st_.snapshot();
       st_.mergeFromIf(stepCond, snap2, snap1);
@@ -479,6 +500,8 @@ static bool callOpToSMT(Operation &op, StringRef calleeName, ValueRange operands
   llvm::DenseMap<Value, SymVal> callEnv;
   for (size_t i = 0; i < entry.getNumArguments() && i < operands.size(); ++i) {
     callEnv[entry.getArgument(i)] = ec.env[operands[i]];
+    if (ec.recorded)
+      ec.recorded->push_back(RecordedVal{entry.getArgument(i), ec.env[operands[i]], ec.pathCond});
     if (DictionaryAttr attrs = callee.getArgAttrDict(i)) {
       if (std::holds_alternative<TensorVal>(ec.env[operands[i]])) {
         std::vector<Z3Expr> hintUBs;

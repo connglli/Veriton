@@ -13,21 +13,21 @@ namespace veriton {
 
 bool ConcreteExec::execFunc(Operation *fn, const std::vector<CVal> &args,
                             std::vector<CVal> &rets,
-                            llvm::DenseMap<Value, CVal> *rec) {
+                            std::vector<std::pair<Value, CVal>> *rec) {
   Region &body = fn->getRegion(0);
   Block &entry = body.front();
   llvm::DenseMap<Value, CVal> env;
   for (size_t i = 0; i < entry.getNumArguments() && i < args.size(); ++i) {
     env[entry.getArgument(i)] = args[i];
     if (rec)
-      (*rec)[entry.getArgument(i)] = args[i];
+      rec->emplace_back(entry.getArgument(i), args[i]);
   }
   return execRegion(body, std::move(env), rets, rec);
 }
 
 bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env,
                               std::vector<CVal> &rets,
-                              llvm::DenseMap<Value, CVal> *rec) {
+                              std::vector<std::pair<Value, CVal>> *rec) {
   Block *cur = &reg.front();
   unsigned steps = 0;
   while (cur) {
@@ -48,8 +48,11 @@ bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env,
         std::vector<CVal> vals;
         for (Value v : br.getDestOperands())
           vals.push_back(env[v]);
-        for (size_t i = 0; i < nextBlk->getNumArguments(); ++i)
+        for (size_t i = 0; i < nextBlk->getNumArguments(); ++i) {
           env[nextBlk->getArgument(i)] = vals[i];
+          if (rec)
+            rec->emplace_back(nextBlk->getArgument(i), vals[i]);
+        }
         break;
       }
       if (auto cbr = dyn_cast<cf::CondBranchOp>(op)) {
@@ -64,8 +67,11 @@ bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env,
         std::vector<CVal> vals;
         for (Value v : ops)
           vals.push_back(env[v]);
-        for (size_t i = 0; i < nextBlk->getNumArguments(); ++i)
+        for (size_t i = 0; i < nextBlk->getNumArguments(); ++i) {
           env[nextBlk->getArgument(i)] = vals[i];
+          if (rec)
+            rec->emplace_back(nextBlk->getArgument(i), vals[i]);
+        }
         break;
       }
       if (!execOp(op, env, rec))
@@ -80,7 +86,7 @@ bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env,
 
 bool ConcreteExec::execBlock(Block &blk, llvm::DenseMap<Value, CVal> &env,
                              std::vector<CVal> &yielded,
-                             llvm::DenseMap<Value, CVal> *rec) {
+                             std::vector<std::pair<Value, CVal>> *rec) {
   for (Operation &op : blk) {
     if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp, scf::ConditionOp,
             triton::ReduceReturnOp, triton::ScanReturnOp>(op)) {
@@ -99,12 +105,12 @@ bool ConcreteExec::execBlock(Block &blk, llvm::DenseMap<Value, CVal> &env,
 
 bool ConcreteExec::execStructuredControlFlow(Operation &op,
                                              llvm::DenseMap<Value, CVal> &env,
-                                             llvm::DenseMap<Value, CVal> *rec) {
+                                             std::vector<std::pair<Value, CVal>> *rec) {
   auto setR = [&](unsigned idx, CVal v) {
     Value res = op.getResult(idx);
     env[res] = v;
     if (rec)
-      (*rec)[res] = std::move(v);
+      rec->emplace_back(res, std::move(v));
   };
 
   if (auto o = dyn_cast<scf::IfOp>(op)) {
@@ -116,11 +122,11 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
     std::vector<CVal> res;
     if (c.bits & 1) {
       auto sub = env;
-      if (!execBlock(o.getThenRegion().front(), sub, res, nullptr))
+      if (!execBlock(o.getThenRegion().front(), sub, res, rec))
         return false;
     } else if (!o.getElseRegion().empty()) {
       auto sub = env;
-      if (!execBlock(o.getElseRegion().front(), sub, res, nullptr))
+      if (!execBlock(o.getElseRegion().front(), sub, res, rec))
         return false;
     }
     if (st_.ub || st_.boundHit)
@@ -154,11 +160,17 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
         return true;
       }
       auto sub = env;
-      sub[body.getArgument(0)] = CTensor{{}, lbT.elemTy, {{false, iv}}};
-      for (size_t i = 0; i < cur.size(); ++i)
+      CVal ivVal = CTensor{{}, lbT.elemTy, {{false, iv}}};
+      sub[body.getArgument(0)] = ivVal;
+      if (rec)
+        rec->emplace_back(body.getArgument(0), ivVal);
+      for (size_t i = 0; i < cur.size(); ++i) {
         sub[body.getArgument(i + 1)] = cur[i];
+        if (rec)
+          rec->emplace_back(body.getArgument(i + 1), cur[i]);
+      }
       std::vector<CVal> nxt;
-      if (!execBlock(body, sub, nxt, nullptr))
+      if (!execBlock(body, sub, nxt, rec))
         return false;
       if (st_.ub || st_.boundHit)
         return true;
@@ -182,10 +194,13 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
         return true;
       }
       auto bEnv = env;
-      for (size_t i = 0; i < cur.size(); ++i)
+      for (size_t i = 0; i < cur.size(); ++i) {
         bEnv[bef.getArgument(i)] = cur[i];
+        if (rec)
+          rec->emplace_back(bef.getArgument(i), cur[i]);
+      }
       std::vector<CVal> condRes;
-      if (!execBlock(bef, bEnv, condRes, nullptr))
+      if (!execBlock(bef, bEnv, condRes, rec))
         return false;
       if (st_.ub || st_.boundHit)
         return true;
@@ -201,10 +216,13 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
         return true;
       }
       auto aEnv = env;
-      for (size_t i = 0; i < yld.size(); ++i)
+      for (size_t i = 0; i < yld.size(); ++i) {
         aEnv[aft.getArgument(i)] = yld[i];
+        if (rec)
+          rec->emplace_back(aft.getArgument(i), yld[i]);
+      }
       std::vector<CVal> nxt;
-      if (!execBlock(aft, aEnv, nxt, nullptr))
+      if (!execBlock(aft, aEnv, nxt, rec))
         return false;
       if (st_.ub || st_.boundHit)
         return true;
@@ -217,7 +235,7 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
 }
 
 bool ConcreteExec::execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
-                          llvm::DenseMap<Value, CVal> *rec) {
+                          std::vector<std::pair<Value, CVal>> *rec) {
   auto checkScalarTy = [&](Type ty) -> bool {
     Type ety = getElemType(ty);
     if (auto it = dyn_cast<IntegerType>(ety); it && it.getWidth() > 64) {
@@ -356,6 +374,8 @@ static bool evalCallOp(Operation &op, StringRef calleeName, ValueRange operands,
   llvm::DenseMap<Value, CVal> callEnv;
   for (size_t i = 0; i < entry.getNumArguments() && i < operands.size(); ++i) {
     callEnv[entry.getArgument(i)] = ec.env[operands[i]];
+    if (ec.rec)
+      ec.rec->emplace_back(entry.getArgument(i), ec.env[operands[i]]);
     if (DictionaryAttr attrs = callee.getArgAttrDict(i)) {
       if (std::holds_alternative<CTensor>(ec.env[operands[i]]))
         checkConcreteArgHintsUB(std::get<CTensor>(ec.env[operands[i]]), attrs, ec.st);

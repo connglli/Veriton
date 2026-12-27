@@ -280,8 +280,8 @@ struct ExecContext {
                      llvm::DenseMap<mlir::Value, SymVal> initEnv,
                      const Z3Expr &pc, std::vector<SymVal> &outRets) const {
     if (region.hasOneBlock())
-      return exec.execBlockOps(*entry, initEnv, pc, outRets, nullptr);
-    return exec.execCFG(region, entry, std::move(initEnv), pc, outRets, nullptr);
+      return exec.execBlockOps(*entry, initEnv, pc, outRets, recorded);
+    return exec.execCFG(region, entry, std::move(initEnv), pc, outRets, recorded);
   }
 
   void checkFMF1(mlir::Operation &op, mlir::arith::FastMathFlags fmf,

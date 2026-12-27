@@ -71,12 +71,12 @@ struct EvalContext {
   ConcreteExec &exec;
   EvalState &st;
   llvm::DenseMap<mlir::Value, CVal> &env;
-  llvm::DenseMap<mlir::Value, CVal> *rec;
+  std::vector<std::pair<mlir::Value, CVal>> *rec;
 
   void setVal(mlir::Value v, CVal val) const {
     env[v] = val;
     if (rec)
-      (*rec)[v] = std::move(val);
+      rec->emplace_back(v, std::move(val));
   }
 
   void setR(mlir::Operation &op, unsigned idx, CVal val) const {
@@ -85,7 +85,7 @@ struct EvalContext {
 
   bool execBlock(mlir::Block &blk, llvm::DenseMap<mlir::Value, CVal> &subEnv,
                  std::vector<CVal> &yielded,
-                 llvm::DenseMap<mlir::Value, CVal> *r) const {
+                 std::vector<std::pair<mlir::Value, CVal>> *r) const {
     return exec.execBlock(blk, subEnv, yielded, r);
   }
 
@@ -95,7 +95,7 @@ struct EvalContext {
 
   bool execRegion(mlir::Region &reg, llvm::DenseMap<mlir::Value, CVal> initEnv,
                   std::vector<CVal> &rets) const {
-    return exec.execRegion(reg, std::move(initEnv), rets, nullptr);
+    return exec.execRegion(reg, std::move(initEnv), rets, rec);
   }
 
   template <typename Fn>

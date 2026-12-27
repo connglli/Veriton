@@ -143,7 +143,7 @@ template <> struct OpSMT<triton::ReduceOp> {
         outShape.push_back(srcShape[d]);
     size_t outN = numelFromShape(outShape);
     Block &comb = o.getCombineOp().front();
-    bool canMemo = (outN > 1) && isMemoryFreeRegion(o.getCombineOp());
+    bool canMemo = (outN > 1) && !ec.recorded && isMemoryFreeRegion(o.getCombineOp());
 
     std::vector<std::vector<Elem>> outLists(nIn);
     std::unordered_map<std::vector<Z3_ast>, std::vector<Elem>, AstVecHash> sliceCache;
@@ -188,7 +188,7 @@ template <> struct OpSMT<triton::ReduceOp> {
           subEnv[comb.getArgument(nIn + r)] = TensorVal{{}, srcs[r]->elemType, {srcs[r]->elems[fk]}};
         }
         std::vector<SymVal> nextAccs;
-        if (!ec.execBlock(comb, subEnv, ec.pathCond, nextAccs, nullptr))
+        if (!ec.execBlock(comb, subEnv, ec.pathCond, nextAccs, ec.recorded))
           return false;
         accs = std::move(nextAccs);
       }
@@ -227,7 +227,7 @@ template <> struct OpSMT<triton::ScanOp> {
         otherShape.push_back(srcShape[d]);
     size_t otherN = numelFromShape(otherShape);
     Block &comb = o.getCombineOp().front();
-    bool canMemo = (otherN > 1) && isMemoryFreeRegion(o.getCombineOp());
+    bool canMemo = (otherN > 1) && !ec.recorded && isMemoryFreeRegion(o.getCombineOp());
 
     std::vector<std::vector<Elem>> outLists(nIn, std::vector<Elem>(srcs[0]->numel()));
     std::unordered_map<std::vector<Z3_ast>, std::vector<std::vector<Elem>>, AstVecHash> scanCache;
@@ -284,7 +284,7 @@ template <> struct OpSMT<triton::ScanOp> {
             subEnv[comb.getArgument(nIn + r)] = cur[r];
           }
           std::vector<SymVal> nextAccs;
-          if (!ec.execBlock(comb, subEnv, ec.pathCond, nextAccs, nullptr))
+          if (!ec.execBlock(comb, subEnv, ec.pathCond, nextAccs, ec.recorded))
             return false;
           accs = std::move(nextAccs);
         }

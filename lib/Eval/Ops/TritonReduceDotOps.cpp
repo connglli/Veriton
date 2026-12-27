@@ -78,7 +78,7 @@ template <> struct OpEval<triton::ReduceOp> {
           sub[comb.getArgument(nIn + r)] = CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[fk]}};
         }
         std::vector<CVal> nxt;
-        if (!ec.execBlock(comb, sub, nxt, nullptr)) return false;
+        if (!ec.execBlock(comb, sub, nxt, ec.rec)) return false;
         if (ec.st.ub || ec.st.boundHit) return true;
         accs = std::move(nxt);
       }
@@ -125,7 +125,7 @@ template <> struct OpEval<triton::ScanOp> {
             sub[comb.getArgument(nIn + r)] = cur[r];
           }
           std::vector<CVal> nxt;
-          if (!ec.execBlock(comb, sub, nxt, nullptr)) return false;
+          if (!ec.execBlock(comb, sub, nxt, ec.rec)) return false;
           if (ec.st.ub || ec.st.boundHit) return true;
           accs = std::move(nxt);
         }
