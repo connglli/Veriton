@@ -1,0 +1,10 @@
+# Commit message rules checked by the commit-msg hook. Everything else uses
+# gitlint's defaults (including a non-empty body and wrapped body lines).
+[general]
+contrib=contrib-title-conventional-commits
+
+[title-max-length]
+line-length=50
+
+[contrib-title-conventional-commits]
+types=feat,fix,docs,style,refactor,perf,test,build,ci,chore,revert,deps

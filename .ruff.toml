@@ -1,0 +1,10 @@
+# Matches .clang-format: 100-column limit and 2-space indentation.
+line-length = 100
+indent-width = 2
+
+[lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[lint.per-file-ignores]
+# LLVM lit injects `config` into lit.cfg.py and prepends tests/ before imports.
+"tests/lit.cfg.py" = ["E402", "F821"]
