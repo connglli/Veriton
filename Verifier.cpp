@@ -133,9 +133,12 @@ static std::optional<SymVal> makeSymbolicArg(
   return SymVal{std::move(tv)};
 }
 
-static std::string fmtElem(const Z3Model &m, const Elem &e) {
+static std::string fmtElem(const Z3Model &m, const Elem &e,
+                           bool preserveNaNBits = false) {
   if (m.eval(e.np).isFalse())
     return "poison";
+  if (preserveNaNBits && e.rawBits && m.eval(e.val.fpIsNaN()).isTrue())
+    return m.eval(*e.rawBits).str();
   return m.eval(e.val).str();
 }
 
@@ -149,13 +152,13 @@ static std::map<std::string, std::string> extractCex(
     if (std::holds_alternative<TensorVal>(symArgs[i])) {
       const auto &tv = std::get<TensorVal>(symArgs[i]);
       if (tv.numel() == 1) {
-        cex["%arg" + std::to_string(i)] = fmtElem(m, tv.elems[0]);
+        cex["%arg" + std::to_string(i)] = fmtElem(m, tv.elems[0], /*preserveNaNBits=*/true);
       } else {
         std::string s = "[";
         size_t lim = std::min<size_t>(tv.numel(), 8);
         for (size_t k = 0; k < lim; ++k) {
           if (k) s += ", ";
-          s += fmtElem(m, tv.elems[k]);
+          s += fmtElem(m, tv.elems[k], /*preserveNaNBits=*/true);
         }
         if (tv.numel() > lim) s += ", ...";
         s += "]";
@@ -604,23 +607,23 @@ static std::map<std::string, std::string> extractSingleExecModel(
     const std::vector<SymVal> &symArgs,
     const std::vector<SymVal> &rets) {
   std::map<std::string, std::string> out;
-  auto fmtTV = [&](const TensorVal &tv) {
-    if (tv.numel() == 1) return fmtElem(m, tv.elems[0]);
+  auto fmtTV = [&](const TensorVal &tv, bool preserveNaNBits) {
+    if (tv.numel() == 1) return fmtElem(m, tv.elems[0], preserveNaNBits);
     std::string s = "[";
     size_t lim = std::min<size_t>(tv.numel(), 8);
     for (size_t k = 0; k < lim; ++k) {
       if (k) s += ", ";
-      s += fmtElem(m, tv.elems[k]);
+      s += fmtElem(m, tv.elems[k], preserveNaNBits);
     }
     if (tv.numel() > lim) s += ", ...";
     return s + "]";
   };
   for (size_t i = 0; i < symArgs.size(); ++i)
     if (std::holds_alternative<TensorVal>(symArgs[i]))
-      out["%arg" + std::to_string(i)] = fmtTV(std::get<TensorVal>(symArgs[i]));
+      out["%arg" + std::to_string(i)] = fmtTV(std::get<TensorVal>(symArgs[i]), /*preserveNaNBits=*/true);
   for (size_t i = 0; i < rets.size(); ++i)
     if (std::holds_alternative<TensorVal>(rets[i]))
-      out["ret_" + std::to_string(i)] = fmtTV(std::get<TensorVal>(rets[i]));
+      out["ret_" + std::to_string(i)] = fmtTV(std::get<TensorVal>(rets[i]), /*preserveNaNBits=*/false);
   return out;
 }
 

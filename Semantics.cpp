@@ -1186,14 +1186,21 @@ bool SymbolicExecutor::execOp(Operation &op,
       const Z3Expr &lo = elo.val;
       const Z3Expr &hi = ehi.val;
       Z3Sort s = x.sort();
-      Z3Expr v;
-      if (propNan) {
-        Z3Expr anyNan = x.fpIsNaN().lor(lo.fpIsNaN()).lor(hi.fpIsNaN());
-        v = ctx.ite(anyNan, ctx.fpNaN(s), ctx.ite(x.fpLt(lo), lo, ctx.ite(x.fpGt(hi), hi, x)));
-      } else {
-        Z3Expr mx = ctx.ite(x.fpIsNaN(), lo, ctx.ite(lo.fpIsNaN(), x, ctx.ite(x.fpGt(lo), x, lo)));
-        v = ctx.ite(mx.fpIsNaN(), hi, ctx.ite(hi.fpIsNaN(), mx, ctx.ite(mx.fpLt(hi), mx, hi)));
-      }
+      auto fpMax = [&](const Z3Expr &a, const Z3Expr &b) {
+        Z3Expr posZ = a.fpIsZero().land(b.fpIsZero()).land(a.fpIsPos().lor(b.fpIsPos()));
+        Z3Expr ord = ctx.ite(posZ, ctx.fpZero(s, false), ctx.ite(a.fpGt(b), a, b));
+        if (propNan)
+          return ctx.ite(a.fpIsNaN().lor(b.fpIsNaN()), ctx.fpNaN(s), ord);
+        return ctx.ite(a.fpIsNaN(), b, ctx.ite(b.fpIsNaN(), a, ord));
+      };
+      auto fpMin = [&](const Z3Expr &a, const Z3Expr &b) {
+        Z3Expr negZ = a.fpIsZero().land(b.fpIsZero()).land(a.fpIsNeg().lor(b.fpIsNeg()));
+        Z3Expr ord = ctx.ite(negZ, ctx.fpZero(s, true), ctx.ite(a.fpLt(b), a, b));
+        if (propNan)
+          return ctx.ite(a.fpIsNaN().lor(b.fpIsNaN()), ctx.fpNaN(s), ord);
+        return ctx.ite(a.fpIsNaN(), b, ctx.ite(b.fpIsNaN(), a, ord));
+      };
+      Z3Expr v = fpMin(fpMax(x, lo), hi);
       return Elem{v, ex.np.land(elo.np).land(ehi.np)};
     });
     setRes(0, TensorVal{xt.shape, xt.elemType, std::move(elems)});
