@@ -10,6 +10,7 @@
 #include <bit>
 #include <chrono>
 #include <limits>
+#include <unordered_set>
 
 using namespace mlir;
 
@@ -270,6 +271,50 @@ static std::map<std::string, std::string> extractCex(
   return cex;
 }
 
+static void collectUsedGridPreconds(llvm::ArrayRef<Operation *> funcs,
+                                    SharedEnv &shared,
+                                    std::vector<Z3Expr> &preconds) {
+  bool axisUsed[3] = {false, false, false};
+  for (Operation *fn : funcs) {
+    if (!fn)
+      continue;
+    fn->walk([&](Operation *op) {
+      if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
+        axisUsed[static_cast<unsigned>(pid.getAxis())] = true;
+      else if (auto np = dyn_cast<triton::GetNumProgramsOp>(op))
+        axisUsed[static_cast<unsigned>(np.getAxis())] = true;
+    });
+  }
+  Z3Ctx &ctx = shared.ctx;
+  Z3Expr z = ctx.bvVal(0, 32);
+  for (int i = 0; i < 3; ++i) {
+    if (!axisUsed[i])
+      continue;
+    preconds.push_back(shared.numProgs[i].bvsgt(z));
+    preconds.push_back(shared.progId[i].bvsge(z).land(shared.progId[i].bvslt(shared.numProgs[i])));
+  }
+}
+
+struct RetPairKey {
+  Z3_ast sv, snp, saz, tv, tnp, taz;
+  bool operator==(const RetPairKey &) const = default;
+};
+
+struct RetPairKeyHash {
+  size_t operator()(const RetPairKey &k) const {
+    auto mix = [](size_t h, const void *p) {
+      return h ^ (std::hash<const void *>{}(p) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    };
+    size_t h = std::hash<const void *>{}(k.sv);
+    h = mix(h, k.snp);
+    h = mix(h, k.saz);
+    h = mix(h, k.tv);
+    h = mix(h, k.tnp);
+    h = mix(h, k.taz);
+    return h;
+  }
+};
+
 } // namespace
 
 VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
@@ -300,11 +345,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
       {srcFunc, tgtFunc}, opts.allowPoisonInput, std::max(srcUnroll, tgtUnroll));
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
-  for (int i = 0; i < 3; ++i) {
-    Z3Expr z = ctx.bvVal(0, 32);
-    preconds.push_back(shared.numProgs[i].bvsgt(z));
-    preconds.push_back(shared.progId[i].bvsge(z).land(shared.progId[i].bvslt(shared.numProgs[i])));
-  }
+  collectUsedGridPreconds({srcFunc, tgtFunc}, shared, preconds);
 
   std::vector<SymVal> symArgs;
   std::string errMsg;
@@ -351,6 +392,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   std::vector<Z3Expr> viols;
   std::vector<Z3Expr> poisonViols;
   if (!srcRets.empty()) {
+    std::unordered_set<RetPairKey, RetPairKeyHash> seenPairs;
     for (size_t i = 0; i < srcRets.size(); ++i) {
       if (std::holds_alternative<TensorVal>(srcRets[i]) &&
           std::holds_alternative<TensorVal>(tgtRets[i])) {
@@ -358,10 +400,20 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
         const auto &tr = std::get<TensorVal>(tgtRets[i]);
         if (sr.numel() != tr.numel())
           return {VerifyStatus::Incorrect, "Return element count mismatch", {}, elapsed()};
+        if (sr.numel() > 1)
+          seenPairs.clear();
         for (size_t k = 0; k < sr.numel(); ++k) {
-          Z3Expr pViol = sr.elems[k].np.land(tr.elems[k].np.lnot());
-          Z3Expr vViol = sr.elems[k].np.land(tr.elems[k].np)
-                             .land(elemValRefines(ctx, sr.elems[k], tr.elems[k], sr.elemType).lnot());
+          const Elem &se = sr.elems[k];
+          const Elem &te = tr.elems[k];
+          if (sr.numel() > 1) {
+            RetPairKey pk{se.val.raw(), se.np.raw(), se.anyZero ? se.anyZero->raw() : nullptr,
+                          te.val.raw(), te.np.raw(), te.anyZero ? te.anyZero->raw() : nullptr};
+            if (!seenPairs.insert(pk).second)
+              continue;
+          }
+          Z3Expr pViol = se.np.land(te.np.lnot());
+          Z3Expr vViol = se.np.land(te.np)
+                             .land(elemValRefines(ctx, se, te, sr.elemType).lnot());
           poisonViols.push_back(pViol);
           viols.push_back(pViol.lor(vViol));
         }
@@ -384,24 +436,35 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   if (!needUBCheck && !needRetCheck && !needMemCheck && !needVolCheck)
     return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};
 
+  // Reuse one scope-0 Z3Solver across checks via reset() so Z3 runs full
+  // non-incremental tactics without rebuilding tactic objects or pushing scopes.
   Z3Solver solver(ctx, opts.timeoutMs);
-  for (const auto &p : preconds)
-    solver.add(p);
-  // #sink-safe unroll guard: both sides must finish within maxUnroll
-  solver.add(srcSt.hitUnrollBound.lnot());
-  solver.add(tgtSt.hitUnrollBound.lnot());
-  solver.add(srcSt.ub.lnot());
+  bool solverDirty = false;
+  auto prepareSolver = [&](unsigned timeoutMs) {
+    if (solverDirty)
+      solver.reset();
+    solver.setTimeout(timeoutMs);
+    for (const auto &p : preconds)
+      if (!p.isTrue())
+        solver.add(p);
+    if (!srcSt.hitUnrollBound.isFalse())
+      solver.add(srcSt.hitUnrollBound.lnot());
+    if (!tgtSt.hitUnrollBound.isFalse())
+      solver.add(tgtSt.hitUnrollBound.lnot());
+    if (!srcSt.ub.isFalse())
+      solver.add(srcSt.ub.lnot());
+    solverDirty = true;
+  };
 
   // Check 1: Target UB
   if (needUBCheck) {
-    solver.push();
+    prepareSolver(opts.timeoutMs);
     solver.add(tgtSt.ub);
     Z3_lbool rUB = solver.check();
     if (rUB == Z3_L_TRUE) {
       auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
       return {VerifyStatus::Incorrect, "Source is more defined than target (target triggered UB)", std::move(cex), elapsed()};
     }
-    solver.pop();
     if (rUB == Z3_L_UNDEF)
       return {VerifyStatus::Unknown, "Solver unknown on UB: " + solver.reasonUnknown(), {}, elapsed()};
   }
@@ -409,7 +472,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   // Check 2: Return values (single combined query for speed; if a value mismatch is found
   // and poison mismatch is syntactically possible, briefly probe poison first to match Alive2 priority).
   if (needRetCheck) {
-    solver.push();
+    prepareSolver(opts.timeoutMs);
     solver.add(anyRetViol);
     Z3_lbool rVal = solver.check();
     if (rVal == Z3_L_TRUE) {
@@ -425,33 +488,28 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
               isPoison = true;
         }
       }
-      solver.pop();
       if (!isPoison) {
         Z3Expr anyPoison = ctx.mkOr(poisonViols);
         if (!anyPoison.isFalse()) {
-          solver.push();
-          solver.setTimeout(std::min<unsigned>(opts.timeoutMs, 500));
+          prepareSolver(std::min<unsigned>(opts.timeoutMs, 500));
           solver.add(anyPoison);
           if (solver.check() == Z3_L_TRUE) {
             cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
             isPoison = true;
           }
-          solver.pop();
-          solver.setTimeout(opts.timeoutMs);
         }
       }
       return {VerifyStatus::Incorrect,
               isPoison ? "Target is more poisonous than source" : "Value mismatch",
               std::move(cex), elapsed()};
     }
-    solver.pop();
     if (rVal == Z3_L_UNDEF)
       return {VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown(), {}, elapsed()};
   }
 
   // Check 3: Global memory
   if (needMemCheck) {
-    solver.push();
+    prepareSolver(opts.timeoutMs);
     solver.add(mq.mismatchCond);
     Z3_lbool rMem = solver.check();
     if (rMem == Z3_L_TRUE) {
@@ -463,21 +521,19 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
       cex["tgt_mem_np"] = m.eval(mq.tgtNp).str();
       return {VerifyStatus::Incorrect, "Mismatch in global memory", std::move(cex), elapsed()};
     }
-    solver.pop();
     if (rMem == Z3_L_UNDEF)
       return {VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown(), {}, elapsed()};
   }
 
   // Check 4: Volatile memory access trace
   if (needVolCheck) {
-    solver.push();
+    prepareSolver(opts.timeoutMs);
     solver.add(volMismatch);
     Z3_lbool rVol = solver.check();
     if (rVol == Z3_L_TRUE) {
       auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
       return {VerifyStatus::Incorrect, "Volatile memory access mismatch", std::move(cex), elapsed()};
     }
-    solver.pop();
     if (rVol == Z3_L_UNDEF)
       return {VerifyStatus::Unknown, "Solver unknown on volatile accesses: " + solver.reasonUnknown(), {}, elapsed()};
   }
@@ -523,11 +579,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     memCfg.allowPoisonInput = opts.allowPoisonInput;
     SharedEnv shared(ctx, memCfg);
     std::vector<Z3Expr> preconds;
-    for (int i = 0; i < 3; ++i) {
-      Z3Expr z = ctx.bvVal(0, 32);
-      preconds.push_back(shared.numProgs[i].bvsgt(z));
-      preconds.push_back(shared.progId[i].bvsge(z).land(shared.progId[i].bvslt(shared.numProgs[i])));
-    }
+    collectUsedGridPreconds({&topOp}, shared, preconds);
     std::vector<SymVal> symArgs;
     std::string errMsg;
     const auto &savedAttrs = origArgAttrs[&topOp];
@@ -768,11 +820,7 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   GlobalMemConfig memCfg = analyzeGlobalMem({funcOp}, opts.allowPoisonInput, opts.maxUnroll, hasPinnedPtrArg);
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
-  for (int i = 0; i < 3; ++i) {
-    Z3Expr z = ctx.bvVal(0, 32);
-    preconds.push_back(shared.numProgs[i].bvsgt(z));
-    preconds.push_back(shared.progId[i].bvsge(z).land(shared.progId[i].bvslt(shared.numProgs[i])));
-  }
+  collectUsedGridPreconds({funcOp}, shared, preconds);
 
   std::vector<SymVal> symArgs;
   std::string errMsg;

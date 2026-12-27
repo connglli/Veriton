@@ -365,8 +365,12 @@ class Z3Solver {
 public:
   explicit Z3Solver(Z3Ctx &ctx, unsigned timeoutMs = 15000);
   ~Z3Solver();
+  Z3Solver(const Z3Solver &) = delete;
+  Z3Solver &operator=(const Z3Solver &) = delete;
+  Z3Solver(Z3Solver &&o) noexcept : ctx_(o.ctx_), s_(o.s_) { o.s_ = nullptr; }
 
   void setTimeout(unsigned timeoutMs);
+  void reset() { Z3_solver_reset(ctx_, s_); }
   void push() { Z3_solver_push(ctx_, s_); }
   void pop() { Z3_solver_pop(ctx_, s_, 1); }
   void add(const Z3Expr &e) { Z3_solver_assert(ctx_, s_, e.raw()); }

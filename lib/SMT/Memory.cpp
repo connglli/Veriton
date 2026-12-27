@@ -568,34 +568,54 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
     Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
     valids.push_back(env_.validRead.select(slot));
 
-    // Sound syntactic store-to-load forwarding: scan recent stores backwards,
-    // skipping only provably disjoint slots (same base with distinct mod-2^W offset
-    // or distinct numerals) and forwarding on unconditional exact slot matches.
+    // Sound syntactic store-to-load forwarding + bounded read-over-write unrolling:
+    // scan recentStores_ backwards for an unconditional exact slot match s_h.
+    // If found with <= 16 intervening may-alias stores, resolve directly to a
+    // pure-BV ite chain (completely eliminating the global Array from the term!).
     bool forwarded = false;
     if (!recentStores_.empty()) {
       SlotAddrInfo q = decomposeSlotAddr(slot, slotBits);
-      for (auto it = recentStores_.rbegin(); it != recentStores_.rend(); ++it) {
-        if (it->active.isFalse())
+      constexpr unsigned kMaxMayAliasIntervening = 16;
+      std::vector<size_t> mayAliasIdxs;
+      std::optional<size_t> baseHitIdx;
+      for (size_t rev = recentStores_.size(); rev > 0; --rev) {
+        size_t idx = rev - 1;
+        const auto &st = recentStores_[idx];
+        if (st.active.isFalse())
           continue;
-        bool sameSlot = (it->slot.raw() == slot.raw()) ||
-                        (q.isConstSlot && it->isConstSlot && q.constSlotVal == it->constSlotVal) ||
-                        (!q.isConstSlot && !it->isConstSlot && q.baseAst == it->baseAst &&
-                         q.constOff == it->constOff);
-        if (sameSlot) {
-          if (it->active.isTrue()) {
-            chunks.push_back(it->val);
-            if (!memNpAllTrue_)
-              nps.push_back(it->np);
-            forwarded = true;
-          }
+        bool sameSlot = (st.slot.raw() == slot.raw()) ||
+                        (q.isConstSlot && st.isConstSlot && q.constSlotVal == st.constSlotVal) ||
+                        (!q.isConstSlot && !st.isConstSlot && q.baseAst == st.baseAst &&
+                         q.constOff == st.constOff);
+        if (sameSlot && st.active.isTrue()) {
+          baseHitIdx = idx;
           break;
         }
         bool provablyDisjoint =
-            (q.isConstSlot && it->isConstSlot && q.constSlotVal != it->constSlotVal) ||
-            (!q.isConstSlot && !it->isConstSlot && q.baseAst == it->baseAst &&
-             q.constOff != it->constOff);
-        if (!provablyDisjoint)
+            !sameSlot &&
+            ((q.isConstSlot && st.isConstSlot && q.constSlotVal != st.constSlotVal) ||
+             (!q.isConstSlot && !st.isConstSlot && q.baseAst == st.baseAst &&
+              q.constOff != st.constOff));
+        if (provablyDisjoint)
+          continue;
+        if (mayAliasIdxs.size() >= kMaxMayAliasIntervening)
           break;
+        mayAliasIdxs.push_back(idx);
+      }
+      if (baseHitIdx) {
+        Z3Expr val = recentStores_[*baseHitIdx].val;
+        Z3Expr np = recentStores_[*baseHitIdx].np;
+        for (auto it = mayAliasIdxs.rbegin(); it != mayAliasIdxs.rend(); ++it) {
+          const auto &st = recentStores_[*it];
+          Z3Expr hit = st.active.land(slot.eq(st.slot));
+          val = ctx().ite(hit, st.val, val);
+          if (!memNpAllTrue_)
+            np = ctx().ite(hit, st.np, np);
+        }
+        chunks.push_back(std::move(val));
+        if (!memNpAllTrue_)
+          nps.push_back(std::move(np));
+        forwarded = true;
       }
     }
     if (!forwarded) {
