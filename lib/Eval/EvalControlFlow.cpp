@@ -1,4 +1,4 @@
-#include "EvalDetail.h"
+#include "EvalRegistry.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -217,24 +217,32 @@ bool ConcreteExec::execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
     }
   }
   EvalContext ec{*this, st_, env, rec};
-  StringRef ns = op.getDialect() ? op.getDialect()->getNamespace() : "";
-
-  std::optional<bool> res;
-  if (ns == "arith" || ns == "ub")
-    res = execEvalArithOrUBOp(op, ec);
-  else if (ns == "math")
-    res = execEvalMathOp(op, ec);
-  else if (ns == "tt" || ns == "amdg" || ns == "llvm")
-    res = execEvalTritonOp(op, ec);
-  else if (ns == "ttg" || ns == "ttng" || ns == "gluon" || ns == "builtin")
-    res = execEvalGpuOp(op, ec);
-  else if (ns == "scf")
-    return execStructuredControlFlow(op, env, rec);
-
-  if (res.has_value())
+  if (auto res = EvalOpRegistry::instance().dispatch(op, ec))
     return *res;
   st_.err = "Unsupported op: " + op.getName().getStringRef().str();
   return false;
+}
+
+template <> struct OpEval<scf::IfOp> {
+  static bool eval(scf::IfOp o, EvalContext &ec) { return ec.execStructuredCF(*o); }
+};
+template <> struct OpEval<scf::ForOp> {
+  static bool eval(scf::ForOp o, EvalContext &ec) { return ec.execStructuredCF(*o); }
+};
+template <> struct OpEval<scf::WhileOp> {
+  static bool eval(scf::WhileOp o, EvalContext &ec) { return ec.execStructuredCF(*o); }
+};
+
+void registerControlFlowEvalOps(EvalOpRegistry &reg) {
+  reg.add<scf::IfOp>();
+  reg.add<scf::ForOp>();
+  reg.add<scf::WhileOp>();
+  reg.addTerminator<cf::BranchOp>();
+  reg.addTerminator<cf::CondBranchOp>();
+  reg.addTerminator<func::ReturnOp>();
+  reg.addTerminator<triton::ReturnOp>();
+  reg.addTerminator<scf::YieldOp>();
+  reg.addTerminator<scf::ConditionOp>();
 }
 
 } // namespace veriton

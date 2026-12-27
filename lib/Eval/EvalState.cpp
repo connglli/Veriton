@@ -1,8 +1,9 @@
-#include "EvalDetail.h"
+#include "EvalRegistry.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/Support/Error.h"
 
+#include <algorithm>
 #include <sstream>
 
 using namespace mlir;
@@ -252,49 +253,36 @@ std::vector<int64_t> resolveMD(const CMemDesc &md) {
   return out;
 }
 
+EvalOpRegistry::EvalOpRegistry() {
+  registerArithIntEvalOps(*this);
+  registerArithFpCastEvalOps(*this);
+  registerMathEvalOps(*this);
+  registerTritonElemShapeEvalOps(*this);
+  registerTritonReduceDotEvalOps(*this);
+  registerTritonMemDescEvalOps(*this);
+  registerGpuEvalOps(*this);
+  registerControlFlowEvalOps(*this);
+}
+
+const EvalOpRegistry &EvalOpRegistry::instance() {
+  static const EvalOpRegistry reg;
+  return reg;
+}
+
+std::vector<std::string> EvalOpRegistry::supportedOps() const {
+  std::vector<std::string> ops;
+  ops.reserve(handlers_.size() + terminators_.size());
+  for (const auto &kv : handlers_)
+    ops.push_back(kv.getKey().str());
+  for (const auto &kv : terminators_)
+    if (!handlers_.count(kv.getKey()))
+      ops.push_back(kv.getKey().str());
+  std::sort(ops.begin(), ops.end());
+  return ops;
+}
+
 std::vector<std::string> getSupportedEvalOps() {
-  return {
-      "amdg.buffer_load", "amdg.buffer_store", "amdg.make_buffer_desc",
-      "arith.addf", "arith.addi", "arith.andi", "arith.bitcast",
-      "arith.ceildivsi", "arith.ceildivui", "arith.cmpf", "arith.cmpi",
-      "arith.constant", "arith.divf", "arith.divsi", "arith.divui",
-      "arith.extf", "arith.extsi", "arith.extui", "arith.floordivsi",
-      "arith.fptosi", "arith.fptoui", "arith.index_cast", "arith.index_castui",
-      "arith.maximumf", "arith.maxnumf", "arith.maxsi", "arith.maxui",
-      "arith.minimumf", "arith.minnumf", "arith.minsi", "arith.minui",
-      "arith.mulf", "arith.muli", "arith.negf", "arith.ori", "arith.remf",
-      "arith.remsi", "arith.remui", "arith.select", "arith.shli", "arith.shrsi",
-      "arith.shrui", "arith.sitofp", "arith.subf", "arith.subi", "arith.truncf",
-      "arith.trunci", "arith.uitofp", "arith.xori",
-      "builtin.unrealized_conversion_cast",
-      "cf.br", "cf.cond_br",
-      "func.return",
-      "gluon.convert_layout",
-      "llvm.intr.assume",
-      "math.absf", "math.absi", "math.ceil", "math.copysign", "math.cos",
-      "math.ctlz", "math.ctpop", "math.cttz", "math.erf", "math.exp",
-      "math.exp2", "math.floor", "math.fma", "math.log", "math.log2",
-      "math.round", "math.roundeven", "math.rsqrt", "math.sin", "math.sqrt",
-      "math.tanh", "math.trunc",
-      "scf.condition", "scf.for", "scf.if", "scf.while", "scf.yield",
-      "tt.addptr", "tt.assert", "tt.atomic_cas", "tt.atomic_load",
-      "tt.atomic_rmw", "tt.atomic_store", "tt.bitcast", "tt.broadcast",
-      "tt.cat", "tt.clampf", "tt.descriptor_gather", "tt.descriptor_load",
-      "tt.descriptor_scatter", "tt.descriptor_store", "tt.dot", "tt.expand_dims",
-      "tt.extern_elementwise", "tt.fp_to_fp", "tt.gather", "tt.get_num_programs",
-      "tt.get_program_id", "tt.histogram", "tt.int_to_ptr", "tt.join", "tt.load",
-      "tt.make_range", "tt.make_tensor_descriptor", "tt.mulhiui", "tt.precise_divf", "tt.precise_sqrt", "tt.ptr_to_int",
-      "tt.reduce", "tt.reduce.return", "tt.reshape", "tt.return", "tt.scan",
-      "tt.scan.return", "tt.splat", "tt.split", "tt.store", "tt.trans",
-      "tt.unsplat",
-      "ttg.async_commit_group", "ttg.async_copy_global_to_local",
-      "ttg.async_wait", "ttg.barrier", "ttg.convert_layout", "ttg.local_alloc",
-      "ttg.local_dealloc", "ttg.local_load", "ttg.local_store",
-      "ttg.memdesc_index", "ttg.memdesc_subslice", "ttg.memdesc_trans",
-      "ttng.tc_gen5_mma", "ttng.tmem_alloc", "ttng.tmem_load",
-      "ttng.tmem_store", "ttng.tmem_subslice", "ttng.tmem_wait",
-      "ub.poison",
-  };
+  return EvalOpRegistry::instance().supportedOps();
 }
 
 } // namespace veriton

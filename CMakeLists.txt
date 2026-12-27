@@ -68,10 +68,13 @@ target_compile_options(veriton_smt PRIVATE -O2 -fno-exceptions -fno-rtti -D__STD
 add_library(veriton_eval OBJECT
   lib/Eval/EvalState.cpp
   lib/Eval/EvalControlFlow.cpp
-  lib/Eval/EvalArith.cpp
-  lib/Eval/EvalMath.cpp
-  lib/Eval/EvalTriton.cpp
-  lib/Eval/EvalGpu.cpp
+  lib/Eval/Ops/ArithIntOps.cpp
+  lib/Eval/Ops/ArithFpCastOps.cpp
+  lib/Eval/Ops/MathOps.cpp
+  lib/Eval/Ops/TritonElemShapeOps.cpp
+  lib/Eval/Ops/TritonReduceDotOps.cpp
+  lib/Eval/Ops/TritonMemDescOps.cpp
+  lib/Eval/Ops/GpuOps.cpp
   lib/Eval/ConcretePrecheck.cpp
 )
 target_include_directories(veriton_eval PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS})

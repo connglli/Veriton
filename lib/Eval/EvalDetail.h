@@ -80,6 +80,10 @@ struct EvalContext {
     return exec.execBlock(blk, subEnv, yielded, r);
   }
 
+  bool execStructuredCF(mlir::Operation &op) const {
+    return exec.execStructuredControlFlow(op, env, rec);
+  }
+
   template <typename Fn>
   bool runIntBin(mlir::Operation &op, Fn &&fn, bool divPoisonUB = false) const {
     const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
@@ -166,10 +170,5 @@ struct EvalContext {
     return true;
   }
 };
-
-std::optional<bool> execEvalArithOrUBOp(mlir::Operation &op, EvalContext &ec);
-std::optional<bool> execEvalMathOp(mlir::Operation &op, EvalContext &ec);
-std::optional<bool> execEvalTritonOp(mlir::Operation &op, EvalContext &ec);
-std::optional<bool> execEvalGpuOp(mlir::Operation &op, EvalContext &ec);
 
 } // namespace veriton
