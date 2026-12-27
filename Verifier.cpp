@@ -298,41 +298,25 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   }
 
   // Check 3: Global memory
-  if (opts.checkMemory && (!srcSt.writtenAddrs.empty() || !tgtSt.writtenAddrs.empty())) {
-    Z3Expr probe = ctx.constVar("mem_probe_addr", ctx.bvSort(64));
-    std::vector<Z3Expr> writtenConds;
-    auto addRanges = [&](const std::vector<WrittenRange> &rs) {
-      for (const auto &r : rs) {
-        for (unsigned k = 0; k < r.nbytes; ++k) {
-          Z3Expr a = (k == 0) ? r.addr : r.addr.bvadd(ctx.bvVal(k, 64));
-          writtenConds.push_back(r.active.land(probe.eq(a)));
-        }
+  if (opts.checkMemory) {
+    auto mq = srcSt.mem.buildGlobalRefinementMismatch(tgtSt.mem);
+    if (mq.hasWrites) {
+      solver.push();
+      solver.add(mq.mismatchCond);
+      Z3_lbool rMem = solver.check();
+      if (rMem == Z3_L_TRUE) {
+        Z3Model m = solver.model();
+        auto cex = extractCex(m, symArgs, srcRets, tgtRets);
+        cex["mem_probe_addr"] = m.eval(mq.probeAddr).str();
+        cex["src_mem_byte"] = m.eval(mq.srcByte).str();
+        cex["tgt_mem_byte"] = m.eval(mq.tgtByte).str();
+        cex["tgt_mem_np"] = m.eval(mq.tgtNp).str();
+        return {VerifyStatus::Incorrect, "Mismatch in global memory", std::move(cex), elapsed()};
       }
-    };
-    addRanges(srcSt.writtenAddrs);
-    addRanges(tgtSt.writtenAddrs);
-
-    Z3Expr sb = srcSt.mem.select(probe);
-    Z3Expr tb = tgtSt.mem.select(probe);
-    Z3Expr snp = srcSt.memNp.select(probe);
-    Z3Expr tnp = tgtSt.memNp.select(probe);
-    Z3Expr mismatch = ctx.mkOr(writtenConds).land(snp).land(tnp.lnot().lor(sb.ne(tb)));
-
-    solver.push();
-    solver.add(mismatch);
-    Z3_lbool rMem = solver.check();
-    if (rMem == Z3_L_TRUE) {
-      Z3Model m = solver.model();
-      auto cex = extractCex(m, symArgs, srcRets, tgtRets);
-      cex["mem_probe_addr"] = m.eval(probe).str();
-      cex["src_mem_byte"] = m.eval(sb).str();
-      cex["tgt_mem_byte"] = m.eval(tb).str();
-      cex["tgt_mem_np"] = m.eval(tnp).str();
-      return {VerifyStatus::Incorrect, "Mismatch in global memory", std::move(cex), elapsed()};
+      solver.pop();
+      if (rMem == Z3_L_UNDEF)
+        return {VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown(), {}, elapsed()};
     }
-    solver.pop();
-    if (rMem == Z3_L_UNDEF)
-      return {VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown(), {}, elapsed()};
   }
 
   return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};

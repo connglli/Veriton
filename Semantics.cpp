@@ -98,62 +98,8 @@ static Z3Expr evalCmpF(Z3Ctx &ctx, arith::CmpFPredicate pred, const Z3Expr &a, c
 } // namespace
 
 //===----------------------------------------------------------------------===//
-// Scalar type helpers
+// Tensor helpers & SharedEnv / SymState
 //===----------------------------------------------------------------------===//
-
-std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, Type ty) {
-  if (isa<IndexType>(ty))
-    return ctx.bvSort(64);
-  if (auto it = dyn_cast<IntegerType>(ty))
-    return ctx.bvSort(std::max(1u, it.getWidth()));
-  if (isa<triton::PointerType>(ty))
-    return ctx.bvSort(64);
-  if (isa<Float16Type>(ty))
-    return ctx.fpSort(5, 11);
-  if (isa<BFloat16Type>(ty))
-    return ctx.fpSort(8, 8);
-  if (isa<Float32Type>(ty))
-    return ctx.fpSort(8, 24);
-  if (isa<Float64Type>(ty))
-    return ctx.fpSort(11, 53);
-  if (isa<Float8E5M2Type>(ty))
-    return ctx.fpSort(5, 3);
-  return std::nullopt;
-}
-
-Z3Expr defaultScalarVal(Z3Ctx &ctx, Type ty) {
-  auto sortOpt = mlirScalarToZ3Sort(ctx, ty);
-  assert(sortOpt.has_value());
-  if (sortOpt->isFP())
-    return ctx.fpZero(*sortOpt, false);
-  return ctx.bvVal(0, sortOpt->bvSize());
-}
-
-Z3Expr elemToBV(Z3Ctx &ctx, const Elem &e) {
-  if (!e.val.sort().isFP())
-    return e.val;
-  if (e.rawBits)
-    return *e.rawBits;
-  return e.val.fpToIEEEBV();
-}
-
-Z3Expr elemAnyZero(Z3Ctx &ctx, const Elem &e) {
-  return e.anyZero ? *e.anyZero : ctx.boolVal(false);
-}
-
-Elem iteElem(Z3Ctx &ctx, const Z3Expr &c, const Elem &a, const Elem &b) {
-  if (c.isTrue())
-    return a;
-  if (c.isFalse())
-    return b;
-  std::optional<Z3Expr> rb;
-  if (a.rawBits || b.rawBits)
-    rb = ctx.ite(c, elemToBV(ctx, a), elemToBV(ctx, b));
-  std::optional<Z3Expr> az;
-  if (a.anyZero || b.anyZero)
-    az = ctx.ite(c, elemAnyZero(ctx, a), elemAnyZero(ctx, b));
-  return Elem{ctx.ite(c, a.val, b.val), ctx.ite(c, a.np, b.np), rb, az};
-}
 
 TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const TensorVal &b) {
   assert(a.numel() == b.numel());
@@ -166,20 +112,8 @@ TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const Tenso
   return out;
 }
 
-//===----------------------------------------------------------------------===//
-// SharedEnv & SymState
-//===----------------------------------------------------------------------===//
-
-SharedEnv::SharedEnv(Z3Ctx &c, bool allowPoisonInput) : ctx(c) {
-  auto bv64 = ctx.bvSort(64);
-  auto bv8 = ctx.bvSort(8);
-  auto bSort = ctx.boolSort();
-  initMem = ctx.constVar("init_mem", ctx.arraySort(bv64, bv8));
-  initMemNp = allowPoisonInput
-                  ? ctx.constVar("init_mem_np", ctx.arraySort(bv64, bSort))
-                  : ctx.constArray(bv64, ctx.boolVal(true));
-  validRead = ctx.constVar("valid_read", ctx.arraySort(bv64, bSort));
-  validWrite = ctx.constVar("valid_write", ctx.arraySort(bv64, bSort));
+SharedEnv::SharedEnv(Z3Ctx &c, bool allowPoisonInput)
+    : ctx(c), mem(c, allowPoisonInput) {
   for (int i = 0; i < 3; ++i) {
     progId[i] = ctx.constVar("pid_" + std::to_string(i), ctx.bvSort(32));
     numProgs[i] = ctx.constVar("nprog_" + std::to_string(i), ctx.bvSort(32));
@@ -205,7 +139,7 @@ Z3_func_decl SharedEnv::getUF(const std::string &name,
 }
 
 SymState::SymState(SharedEnv &shared, unsigned maxUnroll, std::string prefix)
-    : mem(shared.initMem), memNp(shared.initMemNp),
+    : mem(shared.mem),
       ub(shared.ctx.boolVal(false)), hitUnrollBound(shared.ctx.boolVal(false)),
       maxUnroll(maxUnroll), shared_(shared), prefix_(std::move(prefix)) {}
 
@@ -215,160 +149,21 @@ void SymState::addUB(const Z3Expr &cond) {
   ub = cond.isTrue() ? ctx().boolVal(true) : ub.lor(cond);
 }
 
-Elem SymState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
-                         const Z3Expr &active) {
-  std::vector<Z3Expr> valids;
-  std::vector<Z3Expr> bytes;
-  std::vector<Z3Expr> nps;
-  valids.reserve(nbytes);
-  bytes.reserve(nbytes);
-  nps.reserve(nbytes);
-  for (unsigned k = 0; k < nbytes; ++k) {
-    Z3Expr a = (k == 0) ? addr : addr.bvadd(ctx().bvVal(k, 64));
-    valids.push_back(shared_.validRead.select(a));
-    bytes.push_back(mem.select(a));
-    nps.push_back(memNp.select(a));
-  }
-  addUB(active.land(ctx().mkAnd(valids).lnot()));
-
-  Z3Expr rawBV = bytes[nbytes - 1];
-  for (int k = static_cast<int>(nbytes) - 2; k >= 0; --k)
-    rawBV = rawBV.concat(bytes[k]);
-  Z3Expr allNp = ctx().mkAnd(nps);
-
-  auto sortOpt = mlirScalarToZ3Sort(ctx(), elemTy);
-  if (sortOpt->isFP())
-    return Elem{ctx().fpFromBV(rawBV, *sortOpt), allNp, rawBV, std::nullopt};
-  unsigned bits = sortOpt->bvSize();
-  if (bits < nbytes * 8)
-    rawBV = rawBV.extract(bits - 1, 0);
-  return Elem{rawBV, allNp};
-}
-
-void SymState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
-                          const Z3Expr &active) {
-  unsigned nbytes = mlirScalarByteWidth(elemTy);
-  std::vector<Z3Expr> valids;
-  valids.reserve(nbytes);
-  for (unsigned k = 0; k < nbytes; ++k) {
-    Z3Expr a = (k == 0) ? addr : addr.bvadd(ctx().bvVal(k, 64));
-    valids.push_back(shared_.validWrite.select(a));
-  }
-  addUB(active.land(ctx().mkAnd(valids).lnot()));
-  writtenAddrs.push_back(WrittenRange{addr, nbytes, active});
-
-  Z3Expr rawBV = elemToBV(ctx(), e);
-  if (rawBV.bvSize() < nbytes * 8)
-    rawBV = rawBV.zext(nbytes * 8 - rawBV.bvSize());
-
-  for (unsigned k = 0; k < nbytes; ++k) {
-    Z3Expr a = (k == 0) ? addr : addr.bvadd(ctx().bvVal(k, 64));
-    Z3Expr b = rawBV.extract(8 * k + 7, 8 * k);
-    mem = mem.store(a, ctx().ite(active, b, mem.select(a)));
-    memNp = memNp.store(a, ctx().ite(active, e.np, memNp.select(a)));
-  }
-}
-
 SymStateSnapshot SymState::snapshot() const {
-  return SymStateSnapshot{mem, memNp, ub, hitUnrollBound, smem, curAsyncGroup, pendingAsyncGroups};
+  return SymStateSnapshot{mem.snapshot(), ub, hitUnrollBound};
 }
 
 void SymState::restore(const SymStateSnapshot &s) {
-  mem = s.mem;
-  memNp = s.memNp;
+  mem.restore(s.mem);
   ub = s.ub;
   hitUnrollBound = s.hitUnrollBound;
-  smem = s.smem;
-  curAsyncGroup = s.curAsyncGroup;
-  pendingAsyncGroups = s.pendingAsyncGroups;
 }
 
 void SymState::mergeFromIf(const Z3Expr &cond, const SymStateSnapshot &tSnap,
                            const SymStateSnapshot &fSnap) {
-  mem = ctx().ite(cond, tSnap.mem, fSnap.mem);
-  memNp = ctx().ite(cond, tSnap.memNp, fSnap.memNp);
+  mem.mergeFromIf(cond, tSnap.mem, fSnap.mem);
   ub = ctx().ite(cond, tSnap.ub, fSnap.ub);
   hitUnrollBound = ctx().ite(cond, tSnap.hitUnrollBound, fSnap.hitUnrollBound);
-
-  std::map<int, SharedBuffer> merged;
-  for (const auto &[bid, tb] : tSnap.smem) {
-    auto it = fSnap.smem.find(bid);
-    if (it != fSnap.smem.end()) {
-      SharedBuffer sb = tb;
-      sb.alive = ctx().ite(cond, tb.alive, it->second.alive);
-      for (size_t i = 0; i < sb.elems.size(); ++i)
-        sb.elems[i] = iteElem(ctx(), cond, tb.elems[i], it->second.elems[i]);
-      merged[bid] = std::move(sb);
-    } else {
-      SharedBuffer sb = tb;
-      sb.alive = cond.land(tb.alive);
-      merged[bid] = std::move(sb);
-    }
-  }
-  for (const auto &[bid, fb] : fSnap.smem) {
-    if (!merged.count(bid)) {
-      SharedBuffer sb = fb;
-      sb.alive = cond.lnot().land(fb.alive);
-      merged[bid] = std::move(sb);
-    }
-  }
-  smem = std::move(merged);
-
-  curAsyncGroup.clear();
-  for (auto c : tSnap.curAsyncGroup) {
-    c.pathCond = cond.land(c.pathCond);
-    curAsyncGroup.push_back(std::move(c));
-  }
-  for (auto c : fSnap.curAsyncGroup) {
-    c.pathCond = cond.lnot().land(c.pathCond);
-    curAsyncGroup.push_back(std::move(c));
-  }
-  if (tSnap.pendingAsyncGroups.size() == fSnap.pendingAsyncGroups.size()) {
-    pendingAsyncGroups.resize(tSnap.pendingAsyncGroups.size());
-    for (size_t gi = 0; gi < tSnap.pendingAsyncGroups.size(); ++gi) {
-      pendingAsyncGroups[gi].clear();
-      for (auto c : tSnap.pendingAsyncGroups[gi]) {
-        c.pathCond = cond.land(c.pathCond);
-        pendingAsyncGroups[gi].push_back(std::move(c));
-      }
-      for (auto c : fSnap.pendingAsyncGroups[gi]) {
-        c.pathCond = cond.lnot().land(c.pathCond);
-        pendingAsyncGroups[gi].push_back(std::move(c));
-      }
-    }
-  }
-}
-
-void SymState::applyAsyncCopy(const PendingAsyncCopy &copy) {
-  auto it = smem.find(copy.bufId);
-  if (it == smem.end())
-    return;
-  SharedBuffer &buf = it->second;
-  for (size_t i = 0; i < copy.flatIndices.size(); ++i) {
-    const SymIdx &idx = copy.flatIndices[i];
-    const Elem &val = copy.values[i];
-    if (idx.isStatic) {
-      if (idx.staticVal >= 0 && static_cast<size_t>(idx.staticVal) < buf.elems.size())
-        buf.elems[idx.staticVal] = iteElem(ctx(), copy.pathCond, val, buf.elems[idx.staticVal]);
-    } else {
-      for (size_t bi = 0; bi < buf.elems.size(); ++bi) {
-        Z3Expr hit = copy.pathCond.land(idx.symVal.eq(ctx().bvVal(bi, 64)));
-        buf.elems[bi] = iteElem(ctx(), hit, val, buf.elems[bi]);
-      }
-    }
-  }
-}
-
-Z3Expr SymState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
-  std::vector<Z3Expr> conds;
-  for (const auto &c : curAsyncGroup)
-    if (c.bufId == bufId)
-      conds.push_back(pathCond.land(c.pathCond));
-  for (const auto &g : pendingAsyncGroups)
-    for (const auto &c : g)
-      if (c.bufId == bufId)
-        conds.push_back(pathCond.land(c.pathCond));
-  return shared_.ctx.mkOr(conds);
 }
 
 //===----------------------------------------------------------------------===//
@@ -518,67 +313,6 @@ std::optional<SymVal> SymbolicExecutor::iteSymVal(const Z3Expr &c,
                                 ba.elemType}};
   }
   return a;
-}
-
-std::optional<std::vector<SymIdx>> SymbolicExecutor::resolveMemDescIndices(const MemDescVal &md) {
-  size_t viewNumel = numelFromShape(md.shape);
-  size_t baseRank = md.baseShape.size();
-  llvm::SmallVector<int64_t, 4> strides(baseRank, 1);
-  for (int d = static_cast<int>(baseRank) - 2; d >= 0; --d)
-    strides[d] = strides[d + 1] * md.baseShape[d + 1];
-
-  std::vector<SymIdx> out;
-  out.reserve(viewNumel);
-  llvm::SmallVector<int64_t, 4> vCoords;
-  for (size_t vf = 0; vf < viewNumel; ++vf) {
-    coordsFromFlat(vf, md.shape, vCoords);
-    if (!md.perm.empty()) {
-      llvm::SmallVector<int64_t, 4> inv(vCoords.size(), 0);
-      for (size_t od = 0; od < md.perm.size(); ++od)
-        inv[md.perm[od]] = vCoords[od];
-      vCoords = inv;
-    }
-    std::vector<SymIdx> full = md.prefixIndices;
-    for (size_t d = 0; d < vCoords.size(); ++d) {
-      if (d < md.subviewOffsets.size()) {
-        const auto &off = md.subviewOffsets[d];
-        if (off.isStatic)
-          full.push_back(SymIdx::fromConst(vCoords[d] + off.staticVal));
-        else
-          full.push_back(SymIdx::fromSym(off.symVal.bvadd(st_.ctx().bvVal(vCoords[d], 64))));
-      } else {
-        full.push_back(SymIdx::fromConst(vCoords[d]));
-      }
-    }
-    if (full.size() != baseRank) {
-      st_.errorMsg = "MemDesc rank mismatch";
-      return std::nullopt;
-    }
-    bool allStatic = true;
-    int64_t sAcc = 0;
-    for (size_t d = 0; d < baseRank; ++d) {
-      if (!full[d].isStatic) {
-        allStatic = false;
-        break;
-      }
-      sAcc += full[d].staticVal * strides[d];
-    }
-    if (allStatic) {
-      out.push_back(SymIdx::fromConst(sAcc));
-    } else {
-      Z3Expr acc = st_.ctx().bvVal(0, 64);
-      for (size_t d = 0; d < baseRank; ++d) {
-        Z3Expr cv = full[d].isStatic ? st_.ctx().bvVal(full[d].staticVal, 64) : full[d].symVal;
-        if (cv.bvSize() < 64)
-          cv = cv.zext(64 - cv.bvSize());
-        else if (cv.bvSize() > 64)
-          cv = cv.extract(63, 0);
-        acc = acc.bvadd(cv.bvmul(st_.ctx().bvVal(strides[d], 64)));
-      }
-      out.push_back(SymIdx::fromSym(acc));
-    }
-  }
-  return out;
 }
 
 bool SymbolicExecutor::execOp(Operation &op,
@@ -2040,28 +1774,16 @@ bool SymbolicExecutor::execOp(Operation &op,
     auto mdTy = cast<triton::gpu::MemDescType>(o.getType());
     auto shape = getShapeVec(mdTy);
     Type ety = mdTy.getElementType();
-    size_t n = numelFromShape(shape);
-    int bid = st_.nextBufId++;
-    SharedBuffer sb;
-    sb.bufId = bid;
-    sb.shape = shape;
-    sb.elemType = ety;
-    sb.alive = ctx.boolVal(true);
-    if (o.getSrc()) {
-      sb.elems = std::get<TensorVal>(env[o.getSrc()]).elems;
-    } else {
-      sb.elems.assign(n, Elem{defaultScalarVal(ctx, ety), ctx.boolVal(false)});
-    }
-    st_.smem[bid] = std::move(sb);
+    std::vector<Elem> initElems;
+    if (o.getSrc())
+      initElems = std::get<TensorVal>(env[o.getSrc()]).elems;
+    int bid = st_.mem.allocBuffer(shape, ety, std::move(initElems));
     setRes(0, MemDescVal{bid, shape, shape, ety, {}, {}, {}});
     return true;
   }
   if (auto o = dyn_cast<triton::gpu::LocalDeallocOp>(op)) {
     const auto &md = std::get<MemDescVal>(env[o.getSrc()]);
-    st_.addUB(st_.hasPendingWriteTo(md.bufId, pathCond));
-    auto &buf = st_.smem.at(md.bufId);
-    st_.addUB(pathCond.land(buf.alive.lnot()));
-    buf.alive = ctx.ite(pathCond, ctx.boolVal(false), buf.alive);
+    st_.mem.deallocBuffer(md.bufId, pathCond, st_.ub, /*checkAsyncHazard=*/true);
     return true;
   }
   if (isa<triton::gpu::BarrierOp, triton::nvidia_gpu::TMEMWaitOp>(op))
@@ -2069,48 +1791,21 @@ bool SymbolicExecutor::execOp(Operation &op,
 
   if (auto o = dyn_cast<triton::gpu::LocalLoadOp>(op)) {
     const auto &md = std::get<MemDescVal>(env[o.getSrc()]);
-    st_.addUB(st_.hasPendingWriteTo(md.bufId, pathCond));
-    const auto &buf = st_.smem.at(md.bufId);
-    st_.addUB(pathCond.land(buf.alive.lnot()));
-    auto idxs = resolveMemDescIndices(md);
+    auto idxs = st_.mem.resolveViewIndices(md, st_.errorMsg);
     if (!idxs)
       return false;
-    TensorVal out{getShapeVec(o.getType()), md.elemType, {}};
-    out.elems.reserve(idxs->size());
-    for (const SymIdx &idx : *idxs) {
-      if (idx.isStatic) {
-        out.elems.push_back(buf.elems[idx.staticVal]);
-      } else {
-        Elem cur{defaultScalarVal(ctx, md.elemType), ctx.boolVal(false)};
-        for (int bi = static_cast<int>(buf.elems.size()) - 1; bi >= 0; --bi)
-          cur = iteElem(ctx, idx.symVal.eq(ctx.bvVal(bi, 64)), buf.elems[bi], cur);
-        out.elems.push_back(cur);
-      }
-    }
-    setRes(0, std::move(out));
+    auto elems = st_.mem.readBuffer(md.bufId, *idxs, pathCond, st_.ub, /*checkAsyncHazard=*/true);
+    setRes(0, TensorVal{getShapeVec(o.getType()), md.elemType, std::move(elems)});
     return true;
   }
 
   if (auto o = dyn_cast<triton::gpu::LocalStoreOp>(op)) {
     const auto &valT = std::get<TensorVal>(env[o.getSrc()]);
     const auto &md = std::get<MemDescVal>(env[o.getDst()]);
-    st_.addUB(st_.hasPendingWriteTo(md.bufId, pathCond));
-    auto &buf = st_.smem.at(md.bufId);
-    st_.addUB(pathCond.land(buf.alive.lnot()));
-    auto idxs = resolveMemDescIndices(md);
+    auto idxs = st_.mem.resolveViewIndices(md, st_.errorMsg);
     if (!idxs)
       return false;
-    for (size_t i = 0; i < idxs->size(); ++i) {
-      const SymIdx &idx = (*idxs)[i];
-      if (idx.isStatic) {
-        buf.elems[idx.staticVal] = iteElem(ctx, pathCond, valT.elems[i], buf.elems[idx.staticVal]);
-      } else {
-        for (size_t bi = 0; bi < buf.elems.size(); ++bi) {
-          Z3Expr hit = pathCond.land(idx.symVal.eq(ctx.bvVal(bi, 64)));
-          buf.elems[bi] = iteElem(ctx, hit, valT.elems[i], buf.elems[bi]);
-        }
-      }
-    }
+    st_.mem.writeBuffer(md.bufId, *idxs, valT.elems, pathCond, st_.ub, /*checkAsyncHazard=*/true);
     return true;
   }
 
@@ -2119,19 +1814,10 @@ bool SymbolicExecutor::execOp(Operation &op,
     auto mdTy = cast<triton::gpu::MemDescType>(o.getType());
     auto shape = getShapeVec(mdTy);
     Type ety = mdTy.getElementType();
-    size_t n = numelFromShape(shape);
-    int bid = st_.nextBufId++;
-    SharedBuffer sb;
-    sb.bufId = bid;
-    sb.shape = shape;
-    sb.elemType = ety;
-    sb.alive = ctx.boolVal(true);
-    if (o.getSrc()) {
-      sb.elems = std::get<TensorVal>(env[o.getSrc()]).elems;
-    } else {
-      sb.elems.assign(n, Elem{defaultScalarVal(ctx, ety), ctx.boolVal(false)});
-    }
-    st_.smem[bid] = std::move(sb);
+    std::vector<Elem> initElems;
+    if (o.getSrc())
+      initElems = std::get<TensorVal>(env[o.getSrc()]).elems;
+    int bid = st_.mem.allocBuffer(shape, ety, std::move(initElems));
     env[o.getResult()] = MemDescVal{bid, shape, shape, ety, {}, {}, {}};
     if (recordedEnv) (*recordedEnv)[o.getResult()] = env[o.getResult()];
     if (o.getToken()) {
@@ -2163,23 +1849,11 @@ bool SymbolicExecutor::execOp(Operation &op,
 
   if (auto o = dyn_cast<triton::nvidia_gpu::TMEMLoadOp>(op)) {
     const auto &md = std::get<MemDescVal>(env[o.getSrc()]);
-    const auto &buf = st_.smem.at(md.bufId);
-    st_.addUB(pathCond.land(buf.alive.lnot()));
-    auto idxs = resolveMemDescIndices(md);
+    auto idxs = st_.mem.resolveViewIndices(md, st_.errorMsg);
     if (!idxs)
       return false;
-    TensorVal out{getShapeVec(o.getResult().getType()), md.elemType, {}};
-    out.elems.reserve(idxs->size());
-    for (const SymIdx &idx : *idxs) {
-      if (idx.isStatic) {
-        out.elems.push_back(buf.elems[idx.staticVal]);
-      } else {
-        Elem cur{defaultScalarVal(ctx, md.elemType), ctx.boolVal(false)};
-        for (int bi = static_cast<int>(buf.elems.size()) - 1; bi >= 0; --bi)
-          cur = iteElem(ctx, idx.symVal.eq(ctx.bvVal(bi, 64)), buf.elems[bi], cur);
-        out.elems.push_back(cur);
-      }
-    }
+    auto elems = st_.mem.readBuffer(md.bufId, *idxs, pathCond, st_.ub, /*checkAsyncHazard=*/false);
+    TensorVal out{getShapeVec(o.getResult().getType()), md.elemType, std::move(elems)};
     if (o.getRed()) {
       int64_t M = out.shape[0];
       int64_t N = out.shape[1];
@@ -2225,22 +1899,10 @@ bool SymbolicExecutor::execOp(Operation &op,
     const Elem &pe = std::get<TensorVal>(env[o.getPred()]).elems[0];
     st_.addUB(pathCond.land(pe.np.lnot()));
     Z3Expr active = pathCond.land(pe.val.eq(ctx.bvVal(1, 1)));
-    auto &buf = st_.smem.at(md.bufId);
-    st_.addUB(active.land(buf.alive.lnot()));
-    auto idxs = resolveMemDescIndices(md);
+    auto idxs = st_.mem.resolveViewIndices(md, st_.errorMsg);
     if (!idxs)
       return false;
-    for (size_t i = 0; i < idxs->size(); ++i) {
-      const SymIdx &idx = (*idxs)[i];
-      if (idx.isStatic) {
-        buf.elems[idx.staticVal] = iteElem(ctx, active, valT.elems[i], buf.elems[idx.staticVal]);
-      } else {
-        for (size_t bi = 0; bi < buf.elems.size(); ++bi) {
-          Z3Expr hit = active.land(idx.symVal.eq(ctx.bvVal(bi, 64)));
-          buf.elems[bi] = iteElem(ctx, hit, valT.elems[i], buf.elems[bi]);
-        }
-      }
-    }
+    st_.mem.writeBuffer(md.bufId, *idxs, valT.elems, active, st_.ub, /*checkAsyncHazard=*/false);
     if (o.getToken()) {
       env[o.getToken()] = AsyncTokenVal{};
       if (recordedEnv) (*recordedEnv)[o.getToken()] = AsyncTokenVal{};
@@ -2259,35 +1921,15 @@ bool SymbolicExecutor::execOp(Operation &op,
     st_.addUB(active.land(useDE.np.lnot()));
     Z3Expr useDBool = useDE.val.eq(ctx.bvVal(1, 1));
 
-    const auto &bufA = st_.smem.at(mdA.bufId);
-    const auto &bufB = st_.smem.at(mdB.bufId);
-    auto &bufD = st_.smem.at(mdD.bufId);
-    st_.addUB(active.land(bufA.alive.lnot().lor(bufB.alive.lnot()).lor(bufD.alive.lnot())));
-
-    auto idxA = resolveMemDescIndices(mdA);
-    auto idxB = resolveMemDescIndices(mdB);
-    auto idxD = resolveMemDescIndices(mdD);
+    auto idxA = st_.mem.resolveViewIndices(mdA, st_.errorMsg);
+    auto idxB = st_.mem.resolveViewIndices(mdB, st_.errorMsg);
+    auto idxD = st_.mem.resolveViewIndices(mdD, st_.errorMsg);
     if (!idxA || !idxB || !idxD)
       return false;
 
-    auto readMD = [&](const SharedBuffer &b, const std::vector<SymIdx> &ix) {
-      std::vector<Elem> out;
-      out.reserve(ix.size());
-      for (const SymIdx &idx : ix) {
-        if (idx.isStatic) {
-          out.push_back(b.elems[idx.staticVal]);
-        } else {
-          Elem cur{defaultScalarVal(ctx, b.elemType), ctx.boolVal(false)};
-          for (int bi = static_cast<int>(b.elems.size()) - 1; bi >= 0; --bi)
-            cur = iteElem(ctx, idx.symVal.eq(ctx.bvVal(bi, 64)), b.elems[bi], cur);
-          out.push_back(cur);
-        }
-      }
-      return out;
-    };
-    auto elemsA = readMD(bufA, *idxA);
-    auto elemsB = readMD(bufB, *idxB);
-    auto elemsD = readMD(bufD, *idxD);
+    auto elemsA = st_.mem.readBuffer(mdA.bufId, *idxA, active, st_.ub, /*checkAsyncHazard=*/false);
+    auto elemsB = st_.mem.readBuffer(mdB.bufId, *idxB, active, st_.ub, /*checkAsyncHazard=*/false);
+    auto elemsD = st_.mem.readBuffer(mdD.bufId, *idxD, active, st_.ub, /*checkAsyncHazard=*/false);
 
     int64_t M = mdA.shape[0], K = mdA.shape[1], N = mdB.shape[1];
     bool isFP = isa<FloatType>(mdD.elemType);
@@ -2356,6 +1998,8 @@ bool SymbolicExecutor::execOp(Operation &op,
     if (aUniformRows && bUniformCols)
       sharedProd = computeDot(0, 0);
 
+    std::vector<Elem> newElems;
+    newElems.reserve(static_cast<size_t>(M * N));
     for (int64_t m = 0; m < M; ++m) {
       for (int64_t n = 0; n < N; ++n) {
         size_t flat = static_cast<size_t>(m * N + n);
@@ -2363,18 +2007,10 @@ bool SymbolicExecutor::execOp(Operation &op,
         const Elem &ed = elemsD[flat];
         Elem withD = isFP ? Elem{ctx.fpAdd(ctx.rne(), ed.val, prod.val), ed.np.land(prod.np)}
                           : Elem{ed.val.bvadd(prod.val), ed.np.land(prod.np)};
-        Elem newVal = iteElem(ctx, useDBool, withD, prod);
-        const SymIdx &idx = (*idxD)[flat];
-        if (idx.isStatic) {
-          bufD.elems[idx.staticVal] = iteElem(ctx, active, newVal, bufD.elems[idx.staticVal]);
-        } else {
-          for (size_t bi = 0; bi < bufD.elems.size(); ++bi) {
-            Z3Expr hit = active.land(idx.symVal.eq(ctx.bvVal(bi, 64)));
-            bufD.elems[bi] = iteElem(ctx, hit, newVal, bufD.elems[bi]);
-          }
-        }
+        newElems.push_back(iteElem(ctx, useDBool, withD, prod));
       }
     }
+    st_.mem.writeBuffer(mdD.bufId, *idxD, newElems, active, st_.ub, /*checkAsyncHazard=*/false);
     if (o.getToken()) {
       env[o.getToken()] = AsyncTokenVal{};
       if (recordedEnv) (*recordedEnv)[o.getToken()] = AsyncTokenVal{};
@@ -2419,10 +2055,9 @@ bool SymbolicExecutor::execOp(Operation &op,
   if (auto o = dyn_cast<triton::gpu::AsyncCopyGlobalToLocalOp>(op)) {
     const auto &ptrT = std::get<TensorVal>(env[o.getSrc()]);
     const auto &md = std::get<MemDescVal>(env[o.getResult()]);
-    st_.addUB(pathCond.land(st_.smem.at(md.bufId).alive.lnot()));
     const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(env[o.getMask()]) : nullptr;
     const TensorVal *otherT = o.getOther() ? &std::get<TensorVal>(env[o.getOther()]) : nullptr;
-    auto idxs = resolveMemDescIndices(md);
+    auto idxs = st_.mem.resolveViewIndices(md, st_.errorMsg);
     if (!idxs)
       return false;
     unsigned nbytes = mlirScalarByteWidth(md.elemType);
@@ -2445,27 +2080,20 @@ bool SymbolicExecutor::execOp(Operation &op,
         vals.push_back(loaded);
       }
     }
-    st_.curAsyncGroup.push_back(PendingAsyncCopy{md.bufId, std::move(*idxs), std::move(vals), pathCond});
+    st_.mem.enqueueAsyncCopy(md.bufId, std::move(*idxs), std::move(vals), pathCond, st_.ub);
     setRes(0, AsyncTokenVal{});
     return true;
   }
 
   if (isa<triton::gpu::AsyncCommitGroupOp>(op)) {
-    st_.pendingAsyncGroups.push_back(std::move(st_.curAsyncGroup));
-    st_.curAsyncGroup.clear();
+    st_.mem.commitAsyncGroup();
     if (op.getNumResults() > 0)
       setRes(0, AsyncTokenVal{});
     return true;
   }
 
   if (auto o = dyn_cast<triton::gpu::AsyncWaitOp>(op)) {
-    int32_t num = o.getNum();
-    while (static_cast<int32_t>(st_.pendingAsyncGroups.size()) > num) {
-      auto grp = std::move(st_.pendingAsyncGroups.front());
-      st_.pendingAsyncGroups.erase(st_.pendingAsyncGroups.begin());
-      for (const auto &copy : grp)
-        st_.applyAsyncCopy(copy);
-    }
+    st_.mem.waitAsyncGroups(o.getNum());
     if (op.getNumResults() > 0)
       setRes(0, AsyncTokenVal{});
     return true;

@@ -1,0 +1,186 @@
+#pragma once
+
+#include "Common.h"
+#include "Z3Wrap.h"
+#include "mlir/IR/Types.h"
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace veriton {
+
+//===----------------------------------------------------------------------===//
+// Symbolic Scalar & Index Primitives
+//===----------------------------------------------------------------------===//
+
+struct Elem {
+  Z3Expr val;
+  Z3Expr np; // true => non-poison, false => poison
+  std::optional<Z3Expr> rawBits; // exact IEEE bitvector when known (preserves NaN payloads)
+  std::optional<Z3Expr> anyZero; // bool: true => FP zero may take either sign (fastmath<nsz>)
+};
+
+// Index component in a MemDesc view: either static int64_t or symbolic Z3 BitVec(64)
+struct SymIdx {
+  bool isStatic = true;
+  int64_t staticVal = 0;
+  Z3Expr symVal;
+
+  static SymIdx fromConst(int64_t v) { return SymIdx{true, v, {}}; }
+  static SymIdx fromSym(Z3Expr e) {
+    Z3Expr s = e.simplify();
+    uint64_t u = 0;
+    if (s.isBVNumeral(u))
+      return fromConst(static_cast<int64_t>(u));
+    return SymIdx{false, 0, s};
+  }
+};
+
+std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, mlir::Type ty);
+Z3Expr defaultScalarVal(Z3Ctx &ctx, mlir::Type ty);
+Z3Expr elemToBV(Z3Ctx &ctx, const Elem &e);
+Z3Expr elemAnyZero(Z3Ctx &ctx, const Elem &e);
+Elem iteElem(Z3Ctx &ctx, const Z3Expr &c, const Elem &a, const Elem &b);
+
+//===----------------------------------------------------------------------===//
+// Triton Multi-Space Memory Model (Global, SMEM/TMEM, Async Copy Queue)
+//===----------------------------------------------------------------------===//
+
+struct MemDescVal {
+  int bufId = -1;
+  llvm::SmallVector<int64_t, 4> shape;
+  llvm::SmallVector<int64_t, 4> baseShape;
+  mlir::Type elemType;
+  std::vector<SymIdx> prefixIndices;
+  std::vector<SymIdx> subviewOffsets;
+  std::vector<int32_t> perm; // non-empty if transposed
+};
+
+struct AsyncTokenVal {};
+
+struct BufferDescVal {
+  Elem base;
+  Elem numRecords;
+  mlir::Type elemType;
+};
+
+struct SharedBuffer {
+  int bufId = -1;
+  llvm::SmallVector<int64_t, 4> shape;
+  mlir::Type elemType;
+  std::vector<Elem> elems;
+  Z3Expr alive;
+};
+
+struct PendingAsyncCopy {
+  int bufId = -1;
+  std::vector<SymIdx> flatIndices;
+  std::vector<Elem> values;
+  Z3Expr pathCond;
+};
+
+struct WrittenRange {
+  Z3Expr addr;
+  unsigned nbytes;
+  Z3Expr active;
+};
+
+// Shared initial global memory state and byte-level read/write permissions.
+// Shared between src and tgt during translation validation.
+struct GlobalMemEnv {
+  Z3Ctx &ctx;
+  Z3Expr initMem;    // Array(bv64, bv8): initial global bytes
+  Z3Expr initMemNp;  // Array(bv64, bool): initial per-byte non-poison flags
+  Z3Expr validRead;  // Array(bv64, bool): byte-level read permissions
+  Z3Expr validWrite; // Array(bv64, bool): byte-level write permissions
+
+  explicit GlobalMemEnv(Z3Ctx &c, bool allowPoisonInput = true);
+};
+
+struct MemorySnapshot {
+  Z3Expr mem;
+  Z3Expr memNp;
+  std::map<int, SharedBuffer> smem;
+  std::vector<PendingAsyncCopy> curAsyncGroup;
+  std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups;
+};
+
+struct MemoryRefinementQuery {
+  bool hasWrites = false;
+  Z3Expr mismatchCond;
+  Z3Expr probeAddr;
+  Z3Expr srcByte;
+  Z3Expr tgtByte;
+  Z3Expr tgtNp;
+};
+
+// Per-execution memory state encapsulating:
+//   1. Global flat 64-bit little-endian byte-addressed memory (with per-byte poison)
+//   2. Disjoint logical SMEM/TMEM buffers with view indexing and UAF/double-free liveness
+//   3. Asynchronous global-to-SMEM copy queue (cp.async commit/wait & in-flight hazard detection)
+class MemoryState {
+public:
+  explicit MemoryState(GlobalMemEnv &env);
+
+  Z3Ctx &ctx() const { return env_.ctx; }
+
+  // ---- Global flat byte-addressed memory ----
+  Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,
+                 const Z3Expr &active, Z3Expr &ubOut);
+  void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy,
+                  const Z3Expr &active, Z3Expr &ubOut);
+
+  bool hasGlobalWrites() const { return !writtenAddrs_.empty(); }
+  MemoryRefinementQuery buildGlobalRefinementMismatch(const MemoryState &tgt) const;
+
+  // ---- Disjoint logical SMEM / TMEM buffers & MemDesc views ----
+  int allocBuffer(llvm::ArrayRef<int64_t> shape, mlir::Type elemTy,
+                  std::vector<Elem> initElems);
+  void deallocBuffer(int bufId, const Z3Expr &active, Z3Expr &ubOut,
+                     bool checkAsyncHazard = true);
+
+  std::optional<std::vector<SymIdx>> resolveViewIndices(const MemDescVal &md,
+                                                        std::string &errOut) const;
+  std::vector<Elem> readBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
+                               const Z3Expr &active, Z3Expr &ubOut,
+                               bool checkAsyncHazard = true) const;
+  void writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
+                   const std::vector<Elem> &vals, const Z3Expr &active,
+                   Z3Expr &ubOut, bool checkAsyncHazard = true);
+
+  Z3Expr bufferAlive(int bufId) const { return smem_.at(bufId).alive; }
+
+  // ---- Asynchronous global-to-SMEM copy queue ----
+  void enqueueAsyncCopy(int bufId, std::vector<SymIdx> flatIdxs,
+                        std::vector<Elem> vals, const Z3Expr &pathCond,
+                        Z3Expr &ubOut);
+  void commitAsyncGroup();
+  void waitAsyncGroups(int32_t keepNum);
+  Z3Expr hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const;
+
+  // ---- Control-flow snapshot / restore / conditional merge ----
+  MemorySnapshot snapshot() const;
+  void restore(const MemorySnapshot &s);
+  void mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
+                   const MemorySnapshot &fSnap);
+
+private:
+  static void recordUB(Z3Ctx &c, Z3Expr &ubOut, const Z3Expr &cond);
+  void applyAsyncCopy(const PendingAsyncCopy &copy);
+
+  GlobalMemEnv &env_;
+  Z3Expr mem_;
+  Z3Expr memNp_;
+  std::map<int, SharedBuffer> smem_;
+  int nextBufId_ = 0;
+  std::vector<PendingAsyncCopy> curAsyncGroup_;
+  std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups_;
+  std::vector<WrittenRange> writtenAddrs_;
+};
+
+} // namespace veriton
