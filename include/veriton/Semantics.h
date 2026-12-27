@@ -84,6 +84,8 @@ private:
 TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const TensorVal &b);
 
 class SymbolicExecutor {
+  friend struct ExecContext;
+
 public:
   explicit SymbolicExecutor(SymState &st) : st_(st) {}
 

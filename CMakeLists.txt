@@ -48,6 +48,11 @@ add_library(veriton_smt OBJECT
   lib/SMT/SharedMemory.cpp
   lib/SMT/ControlFlow.cpp
   lib/SMT/Semantics.cpp
+  lib/SMT/ArithSemantics.cpp
+  lib/SMT/MathSemantics.cpp
+  lib/SMT/TritonSemantics.cpp
+  lib/SMT/TritonMemSemantics.cpp
+  lib/SMT/GpuSemantics.cpp
   lib/SMT/Verifier.cpp
 )
 target_include_directories(veriton_smt PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
