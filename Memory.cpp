@@ -1,6 +1,7 @@
 #include "Memory.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
@@ -8,9 +9,12 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
+#include "llvm/ADT/APInt.h"
+
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cstdlib>
 #include <numeric>
 
 using namespace mlir;
@@ -21,13 +25,13 @@ namespace veriton {
 // Symbolic Scalar Helpers
 //===----------------------------------------------------------------------===//
 
-std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, Type ty) {
+std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, Type ty, unsigned ptrBits) {
   if (isa<IndexType>(ty))
     return ctx.bvSort(64);
   if (auto it = dyn_cast<IntegerType>(ty))
     return ctx.bvSort(std::max(1u, it.getWidth()));
   if (isa<triton::PointerType>(ty))
-    return ctx.bvSort(64);
+    return ctx.bvSort(ptrBits);
   if (isa<Float16Type>(ty))
     return ctx.fpSort(5, 11);
   if (isa<BFloat16Type>(ty))
@@ -41,8 +45,8 @@ std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, Type ty) {
   return std::nullopt;
 }
 
-Z3Expr defaultScalarVal(Z3Ctx &ctx, Type ty) {
-  auto sortOpt = mlirScalarToZ3Sort(ctx, ty);
+Z3Expr defaultScalarVal(Z3Ctx &ctx, Type ty, unsigned ptrBits) {
+  auto sortOpt = mlirScalarToZ3Sort(ctx, ty, ptrBits);
   assert(sortOpt.has_value());
   if (sortOpt->isFP())
     return ctx.fpZero(*sortOpt, false);
@@ -79,16 +83,73 @@ Elem iteElem(Z3Ctx &ctx, const Z3Expr &c, const Elem &a, const Elem &b) {
 // GlobalMemEnv & MemoryState
 //===----------------------------------------------------------------------===//
 
+namespace {
+
+// Upper bound on |sext(val)| for an addptr offset operand, or nullopt if >= 2^40.
+static std::optional<uint64_t> boundAddPtrOffsetAbs(Value v, unsigned hops = 0) {
+  if (hops > 6)
+    return std::nullopt;
+  if (Operation *def = v.getDefiningOp()) {
+    if (auto cst = dyn_cast<arith::ConstantOp>(def)) {
+      Attribute attr = cst.getValue();
+      auto boundAP = [](const llvm::APInt &ap) -> std::optional<uint64_t> {
+        unsigned bw = ap.getBitWidth();
+        if (bw > 64)
+          return std::nullopt;
+        if (bw == 64 && ap.isMinSignedValue())
+          return std::nullopt;
+        uint64_t mag = ap.abs().getZExtValue();
+        return (mag < (1ULL << 40)) ? std::optional<uint64_t>(mag) : std::nullopt;
+      };
+      if (auto ia = dyn_cast<IntegerAttr>(attr))
+        return boundAP(ia.getValue());
+      if (auto dea = dyn_cast<DenseElementsAttr>(attr)) {
+        if (!isa<IntegerType, IndexType>(getElemType(v.getType())))
+          return std::nullopt;
+        if (dea.isSplat())
+          return boundAP(dea.getSplatValue<llvm::APInt>());
+        uint64_t mx = 0;
+        for (const llvm::APInt &ap : dea.getValues<llvm::APInt>()) {
+          auto b = boundAP(ap);
+          if (!b)
+            return std::nullopt;
+          mx = std::max(mx, *b);
+        }
+        return mx;
+      }
+    }
+    if (auto mr = dyn_cast<triton::MakeRangeOp>(def)) {
+      int64_t s = static_cast<int32_t>(mr.getStart());
+      int64_t e = static_cast<int32_t>(mr.getEnd()) - 1;
+      uint64_t ms = static_cast<uint64_t>(std::llabs(s));
+      uint64_t me = static_cast<uint64_t>(std::llabs(e));
+      return std::max(ms, me);
+    }
+    if (isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp,
+            triton::ReshapeOp, triton::TransOp, triton::gpu::ConvertLayoutOp>(def))
+      return boundAddPtrOffsetAbs(def->getOperand(0), hops + 1);
+  }
+  unsigned obw = mlirScalarBitWidth(getElemType(v.getType()));
+  if (obw == 0 || obw >= 40)
+    return std::nullopt;
+  return (obw == 1) ? 1ULL : (1ULL << (obw - 1));
+}
+
+} // namespace
+
 GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
-                                 bool allowPoisonInput) {
+                                 bool allowPoisonInput,
+                                 unsigned maxUnroll,
+                                 bool hasPinnedPtrArg) {
   GlobalMemConfig cfg;
   cfg.allowPoisonInput = allowPoisonInput;
   cfg.granularity = 1;
-  if (allowPoisonInput || funcs.empty())
+  cfg.ptrBits = 64;
+  if (funcs.empty())
     return cfg;
 
   bool hasGlobalMemOp = false;
-  bool unsafePtrOrigin = false;
+  bool unsafeGranPtrOrigin = false;
   unsigned gcdBytes = 0;
   auto mergeGcd = [&](unsigned b) {
     if (b == 0)
@@ -96,31 +157,71 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
     gcdBytes = (gcdBytes == 0) ? b : std::gcd(gcdBytes, b);
   };
 
+  // Tracking for compact pointer bitwidth (2b).
+  bool ptrEscapes = hasPinnedPtrArg;
+  __uint128_t maxFuncDisp = 0;
+  uint64_t maxPtrDiv = 1;
+
   for (Operation *fn : funcs) {
     if (!fn)
       continue;
+    auto fi = dyn_cast<FunctionOpInterface>(fn);
+    if (!fi) {
+      ptrEscapes = true;
+      continue;
+    }
+    for (Type rt : fi.getResultTypes())
+      if (isa<triton::PointerType>(getElemType(rt)))
+        ptrEscapes = true;
+
+    for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
+      if (!isa<triton::PointerType>(getElemType(fi.getArgumentTypes()[i])))
+        continue;
+      if (DictionaryAttr attrs = fi.getArgAttrDict(i)) {
+        if (auto da = attrs.getAs<IntegerAttr>("tt.divisibility")) {
+          int64_t dk = da.getInt();
+          if (dk > 1) {
+            uint64_t u = static_cast<uint64_t>(dk);
+            if ((u & (u - 1)) != 0 || u >= (1ULL << 30))
+              ptrEscapes = true;
+            else
+              maxPtrDiv = std::max(maxPtrDiv, u);
+          }
+        }
+      }
+    }
+
+    bool multiBlockFn = (fn->getNumRegions() > 0 && !fn->getRegion(0).hasOneBlock());
+    __uint128_t fnDisp = 0;
+
     fn->walk([&](Operation *op) {
-      if (unsafePtrOrigin)
-        return;
       if (auto o = dyn_cast<triton::LoadOp>(op)) {
         hasGlobalMemOp = true;
         Type ety = getElemType(o.getType());
         if (isa<triton::PointerType>(ety)) {
-          unsafePtrOrigin = true;
+          unsafeGranPtrOrigin = true;
+          ptrEscapes = true;
           return;
         }
         mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::StoreOp>(op)) {
         hasGlobalMemOp = true;
-        mergeGcd(mlirScalarByteWidth(getElemType(o.getValue().getType())));
+        Type ety = getElemType(o.getValue().getType());
+        if (isa<triton::PointerType>(ety))
+          ptrEscapes = true;
+        mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::AtomicStoreOp>(op)) {
         hasGlobalMemOp = true;
-        mergeGcd(mlirScalarByteWidth(getElemType(o.getValue().getType())));
+        Type ety = getElemType(o.getValue().getType());
+        if (isa<triton::PointerType>(ety))
+          ptrEscapes = true;
+        mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::AtomicRMWOp>(op)) {
         hasGlobalMemOp = true;
         Type ety = getElemType(o.getVal().getType());
         if (isa<triton::PointerType>(ety)) {
-          unsafePtrOrigin = true;
+          unsafeGranPtrOrigin = true;
+          ptrEscapes = true;
           return;
         }
         mergeGcd(mlirScalarByteWidth(ety));
@@ -128,68 +229,110 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
         hasGlobalMemOp = true;
         auto mdTy = cast<triton::gpu::MemDescType>(o.getResult().getType());
         if (isa<triton::PointerType>(mdTy.getElementType())) {
-          unsafePtrOrigin = true;
+          unsafeGranPtrOrigin = true;
+          ptrEscapes = true;
           return;
         }
         mergeGcd(mlirScalarByteWidth(mdTy.getElementType()));
+      } else if (auto o = dyn_cast<triton::amdgpu::MakeBufferDescOp>(op)) {
+        ptrEscapes = true;
       } else if (auto o = dyn_cast<triton::amdgpu::BufferLoadOp>(op)) {
         hasGlobalMemOp = true;
+        ptrEscapes = true;
         Type ety = getElemType(o.getType());
         if (isa<triton::PointerType>(ety)) {
-          unsafePtrOrigin = true;
+          unsafeGranPtrOrigin = true;
           return;
         }
         mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::amdgpu::BufferStoreOp>(op)) {
         hasGlobalMemOp = true;
+        ptrEscapes = true;
         mergeGcd(mlirScalarByteWidth(getElemType(o.getValue().getType())));
       } else if (isa<triton::IntToPtrOp>(op)) {
-        unsafePtrOrigin = true;
+        unsafeGranPtrOrigin = true;
+        ptrEscapes = true;
+      } else if (isa<triton::PtrToIntOp>(op)) {
+        ptrEscapes = true;
       } else if (isa<arith::BitcastOp, triton::BitcastOp>(op)) {
         Type srcEt = getElemType(op->getOperand(0).getType());
         Type dstEt = getElemType(op->getResult(0).getType());
-        if (isa<triton::PointerType>(dstEt) && !isa<triton::PointerType>(srcEt))
-          unsafePtrOrigin = true;
+        if (isa<triton::PointerType>(dstEt) != isa<triton::PointerType>(srcEt)) {
+          ptrEscapes = true;
+          if (isa<triton::PointerType>(dstEt))
+            unsafeGranPtrOrigin = true;
+        }
       } else if (auto o = dyn_cast<triton::AddPtrOp>(op)) {
         auto ptrTy = cast<triton::PointerType>(getElemType(o.getPtr().getType()));
-        mergeGcd(mlirScalarByteWidth(ptrTy.getPointeeType()));
+        unsigned elemBytes = mlirScalarByteWidth(ptrTy.getPointeeType());
+        mergeGcd(elemBytes);
+        if (!ptrEscapes) {
+          if (multiBlockFn) {
+            ptrEscapes = true;
+          } else {
+            uint64_t loopMult = 1;
+            for (Operation *p = op->getParentOp(); p && p != fn; p = p->getParentOp()) {
+              if (isa<scf::WhileOp>(p)) {
+                ptrEscapes = true;
+                break;
+              }
+              if (isa<scf::ForOp>(p)) {
+                uint64_t u = std::max<uint64_t>(1, maxUnroll);
+                if (loopMult > 64 / u) {
+                  ptrEscapes = true;
+                  break;
+                }
+                loopMult *= u;
+              }
+            }
+            if (!ptrEscapes) {
+              auto absOff = boundAddPtrOffsetAbs(o.getOffset());
+              if (!absOff)
+                ptrEscapes = true;
+              else
+                fnDisp += static_cast<__uint128_t>(*absOff) * elemBytes * loopMult;
+            }
+          }
+        }
       } else if (auto o = dyn_cast<triton::ExternElementwiseOp>(op)) {
-        if (isa<triton::PointerType>(getElemType(o.getType())))
-          unsafePtrOrigin = true;
+        if (isa<triton::PointerType>(getElemType(o.getType()))) {
+          unsafeGranPtrOrigin = true;
+          ptrEscapes = true;
+        }
+        for (Value src : o.getSrcs())
+          if (isa<triton::PointerType>(getElemType(src.getType())))
+            ptrEscapes = true;
       }
     });
+
+    if (fnDisp > maxFuncDisp)
+      maxFuncDisp = fnDisp;
   }
 
-  if (!hasGlobalMemOp || unsafePtrOrigin || gcdBytes <= 1)
+  auto fi0 = dyn_cast<FunctionOpInterface>(funcs[0]);
+  if (!fi0)
     return cfg;
 
-  unsigned gran = gcdBytes & (~gcdBytes + 1); // largest pow2 dividing gcdBytes
-  gran = std::min(gran, 8u);
-
-  // Verify pointer-argument alignment contract on the source function:
-  // - Single scalar pointer arg: every derived address shares the same residue
-  //   mod `gran`, so `gran`-byte chunks can never partially overlap.
-  // - Multiple scalar pointer args: every pointer arg must carry a `tt.divisibility`
-  //   attribute divisible by `gran`.
-  auto fi = dyn_cast<FunctionOpInterface>(funcs[0]);
-  if (!fi)
-    return cfg;
-
-  unsigned numPtrArgs = 0;
-  bool allHaveDiv = true;
+  unsigned numScalarPtrArgs = 0;
+  unsigned totalPtrElems = 0;
+  bool anyTensorPtrArg = false;
+  bool allScalarHaveDiv = true;
   uint64_t divGcd = 0;
-  auto argTys = fi.getArgumentTypes();
+  auto argTys = fi0.getArgumentTypes();
   for (unsigned i = 0; i < argTys.size(); ++i) {
     Type ty = argTys[i];
     if (auto st = dyn_cast<ShapedType>(ty)) {
-      if (isa<triton::PointerType>(st.getElementType()))
-        return cfg; // tensor of unconstrained pointers may partially alias
+      if (isa<triton::PointerType>(st.getElementType())) {
+        anyTensorPtrArg = true;
+        totalPtrElems += static_cast<unsigned>(numelFromShape(getShapeVec(ty)));
+      }
       continue;
     }
     if (!isa<triton::PointerType>(ty))
       continue;
-    ++numPtrArgs;
-    DictionaryAttr attrs = fi.getArgAttrDict(i);
+    ++numScalarPtrArgs;
+    ++totalPtrElems;
+    DictionaryAttr attrs = fi0.getArgAttrDict(i);
     if (attrs) {
       if (auto da = attrs.getAs<IntegerAttr>("tt.divisibility")) {
         int64_t dk = da.getInt();
@@ -200,28 +343,56 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
         }
       }
     }
-    allHaveDiv = false;
+    allScalarHaveDiv = false;
   }
 
-  if (numPtrArgs == 0)
-    return cfg;
-  if (numPtrArgs >= 2) {
-    if (!allHaveDiv || divGcd <= 1)
-      return cfg;
-    uint64_t divPow2 = divGcd & (~divGcd + 1);
-    gran = std::min<unsigned>(gran, static_cast<unsigned>(std::min<uint64_t>(divPow2, 8)));
+  // 2a: Slot granularity (requires poison-free initial memory + aligned pointers).
+  if (!allowPoisonInput && hasGlobalMemOp && !unsafeGranPtrOrigin && gcdBytes > 1 &&
+      !anyTensorPtrArg && numScalarPtrArgs > 0) {
+    unsigned gran = std::min(gcdBytes & (~gcdBytes + 1), 8u);
+    if (numScalarPtrArgs >= 2) {
+      if (!allScalarHaveDiv || divGcd <= 1) {
+        gran = 1;
+      } else {
+        uint64_t divPow2 = divGcd & (~divGcd + 1);
+        gran = std::min<unsigned>(gran, static_cast<unsigned>(std::min<uint64_t>(divPow2, 8)));
+      }
+    }
+    cfg.granularity = std::max(1u, gran);
   }
 
-  cfg.granularity = std::max(1u, gran);
+  // 2b: Compact pointer bitwidth for non-escaping pointers.
+  // Each pointer arg is placed in [2^(K-2), 2^(K-1)) so p + d never wraps past 0 or 2^K,
+  // and 2^(K-2) > 4 * P * R + P * maxPtrDiv guarantees all 64-bit aliasing patterns fit.
+  if (!ptrEscapes && totalPtrElems > 0 && totalPtrElems <= 64) {
+    __uint128_t R = maxFuncDisp + 8;
+    __uint128_t req = std::max<__uint128_t>(
+        static_cast<__uint128_t>(4) * totalPtrElems * R +
+            static_cast<__uint128_t>(totalPtrElems) * maxPtrDiv,
+        static_cast<__uint128_t>(2) * R + 1);
+    unsigned minDivBits = static_cast<unsigned>(std::countr_zero(
+                              std::max<uint64_t>(maxPtrDiv, cfg.granularity))) +
+                          6;
+    unsigned K = std::max(12u, minDivBits);
+    while (K < 48 && (static_cast<__uint128_t>(1) << (K - 2)) <= req)
+      ++K;
+    // Round up to a multiple of 4 so Z3 formats pointer models in clean #x hex.
+    K = ((K + 3u) / 4u) * 4u;
+    if (K < 48)
+      cfg.ptrBits = K;
+  }
+
   return cfg;
 }
 
 GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
     : ctx(c),
       granularity(cfg.granularity ? cfg.granularity : 1u),
-      granShift(static_cast<unsigned>(std::countr_zero(granularity))) {
+      granShift(static_cast<unsigned>(std::countr_zero(granularity))),
+      ptrBits(cfg.ptrBits ? cfg.ptrBits : 64u) {
   assert((granularity & (granularity - 1)) == 0 && granularity <= 8);
-  unsigned slotBits = 64 - granShift;
+  assert(ptrBits > granShift && ptrBits <= 64);
+  unsigned slotBits = ptrBits - granShift;
   auto slotSort = ctx.bvSort(slotBits);
   auto valSort = ctx.bvSort(8 * granularity);
   auto bSort = ctx.boolSort();
@@ -248,10 +419,11 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
                             const Z3Expr &active, Z3Expr &ubOut) {
   unsigned G = env_.granularity;
   unsigned s = env_.granShift;
-  unsigned slotBits = 64 - s;
+  unsigned pbw = env_.ptrBits;
+  unsigned slotBits = pbw - s;
   assert(nbytes % G == 0 && "load byte width must be a multiple of memory granularity");
   unsigned nSlots = nbytes / G;
-  Z3Expr baseSlot = (s == 0) ? addr : addr.extract(63, s);
+  Z3Expr baseSlot = (s == 0) ? addr : addr.extract(pbw - 1, s);
 
   std::vector<Z3Expr> valids;
   std::vector<Z3Expr> chunks;
@@ -272,7 +444,7 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
     rawBV = rawBV.concat(chunks[k]);
   Z3Expr allNp = ctx().mkAnd(nps);
 
-  auto sortOpt = mlirScalarToZ3Sort(ctx(), elemTy);
+  auto sortOpt = mlirScalarToZ3Sort(ctx(), elemTy, pbw);
   if (sortOpt->isFP())
     return Elem{ctx().fpFromBV(rawBV, *sortOpt), allNp, rawBV, std::nullopt};
   unsigned bits = sortOpt->bvSize();
@@ -286,10 +458,11 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
   unsigned nbytes = mlirScalarByteWidth(elemTy);
   unsigned G = env_.granularity;
   unsigned s = env_.granShift;
-  unsigned slotBits = 64 - s;
+  unsigned pbw = env_.ptrBits;
+  unsigned slotBits = pbw - s;
   assert(nbytes % G == 0 && "store byte width must be a multiple of memory granularity");
   unsigned nSlots = nbytes / G;
-  Z3Expr baseSlot = (s == 0) ? addr : addr.extract(63, s);
+  Z3Expr baseSlot = (s == 0) ? addr : addr.extract(pbw - 1, s);
 
   std::vector<Z3Expr> valids;
   valids.reserve(nSlots);
@@ -321,7 +494,7 @@ MemoryRefinementQuery MemoryState::buildGlobalRefinementMismatch(const MemorySta
     return q;
 
   unsigned s = env_.granShift;
-  unsigned slotBits = 64 - s;
+  unsigned slotBits = env_.ptrBits - s;
 
   q.hasWrites = true;
   Z3Expr probeSlot = ctx().constVar("mem_probe_addr", ctx().bvSort(slotBits));
@@ -359,7 +532,8 @@ int MemoryState::allocBuffer(llvm::ArrayRef<int64_t> shape, Type elemTy,
   if (!initElems.empty()) {
     sb.elems = std::move(initElems);
   } else {
-    sb.elems.assign(numelFromShape(shape), Elem{defaultScalarVal(ctx(), elemTy), ctx().boolVal(false)});
+    sb.elems.assign(numelFromShape(shape),
+                    Elem{defaultScalarVal(ctx(), elemTy, env_.ptrBits), ctx().boolVal(false)});
   }
   smem_[bid] = std::move(sb);
   return bid;
@@ -450,7 +624,7 @@ std::vector<Elem> MemoryState::readBuffer(int bufId, const std::vector<SymIdx> &
     if (idx.isStatic) {
       out.push_back(buf.elems[idx.staticVal]);
     } else {
-      Elem cur{defaultScalarVal(ctx(), buf.elemType), ctx().boolVal(false)};
+      Elem cur{defaultScalarVal(ctx(), buf.elemType, env_.ptrBits), ctx().boolVal(false)};
       for (int bi = static_cast<int>(buf.elems.size()) - 1; bi >= 0; --bi)
         cur = iteElem(ctx(), idx.symVal.eq(ctx().bvVal(bi, 64)), buf.elems[bi], cur);
       out.push_back(cur);

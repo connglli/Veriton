@@ -42,8 +42,9 @@ struct SymIdx {
   }
 };
 
-std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, mlir::Type ty);
-Z3Expr defaultScalarVal(Z3Ctx &ctx, mlir::Type ty);
+std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, mlir::Type ty,
+                                         unsigned ptrBits = 64);
+Z3Expr defaultScalarVal(Z3Ctx &ctx, mlir::Type ty, unsigned ptrBits = 64);
 Z3Expr elemToBV(Z3Ctx &ctx, const Elem &e);
 Z3Expr elemAnyZero(Z3Ctx &ctx, const Elem &e);
 Elem iteElem(Z3Ctx &ctx, const Z3Expr &c, const Elem &a, const Elem &b);
@@ -94,12 +95,16 @@ struct WrittenRange {
 struct GlobalMemConfig {
   bool allowPoisonInput = true;
   unsigned granularity = 1; // power of 2 in {1, 2, 4, 8} bytes per global memory slot
+  unsigned ptrBits = 64;    // compact address bitwidth in [12, 64] for non-escaping pointers
 };
 
 // Statically analyze functions to pick the largest sound power-of-two global
-// memory slot granularity (1, 2, 4, or 8 bytes) with zero aliasing loss.
+// memory slot granularity (1, 2, 4, or 8 bytes) and smallest sound pointer
+// bitwidth when pointers do not escape.
 GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<mlir::Operation *> funcs,
-                                 bool allowPoisonInput);
+                                 bool allowPoisonInput,
+                                 unsigned maxUnroll = 8,
+                                 bool hasPinnedPtrArg = false);
 
 // Shared initial global memory state and slot-level read/write permissions.
 // Shared between src and tgt during translation validation.
@@ -107,10 +112,11 @@ struct GlobalMemEnv {
   Z3Ctx &ctx;
   unsigned granularity = 1; // bytes per memory slot (1, 2, 4, or 8)
   unsigned granShift = 0;   // log2(granularity)
-  Z3Expr initMem;           // Array(bv(64 - granShift), bv(8 * granularity))
-  Z3Expr initMemNp;         // Array(bv(64 - granShift), bool)
-  Z3Expr validRead;         // Array(bv(64 - granShift), bool)
-  Z3Expr validWrite;        // Array(bv(64 - granShift), bool)
+  unsigned ptrBits = 64;    // bitwidth of !tt.ptr<...> values in this context
+  Z3Expr initMem;           // Array(bv(ptrBits - granShift), bv(8 * granularity))
+  Z3Expr initMemNp;         // Array(bv(ptrBits - granShift), bool)
+  Z3Expr validRead;         // Array(bv(ptrBits - granShift), bool)
+  Z3Expr validWrite;        // Array(bv(ptrBits - granShift), bool)
 
   explicit GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg = {});
 };
@@ -141,6 +147,7 @@ public:
   explicit MemoryState(GlobalMemEnv &env);
 
   Z3Ctx &ctx() const { return env_.ctx; }
+  unsigned ptrBits() const { return env_.ptrBits; }
 
   // ---- Global flat byte-addressed memory ----
   Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,

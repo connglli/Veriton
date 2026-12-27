@@ -54,7 +54,7 @@ static Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK) {
 
 static std::optional<SymVal> makeSymbolicArg(
     Z3Ctx &ctx, unsigned idx, Type ty, DictionaryAttr argAttrs,
-    bool allowPoisonInput, std::vector<Z3Expr> &preconds,
+    bool allowPoisonInput, unsigned ptrBits, std::vector<Z3Expr> &preconds,
     std::string &errOut) {
   if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(ty)) {
     errOut = "Unsupported function argument type";
@@ -70,10 +70,25 @@ static std::optional<SymVal> makeSymbolicArg(
     }
     ety = st.getElementType();
   }
-  auto sortOpt = mlirScalarToZ3Sort(ctx, ety);
+  auto sortOpt = mlirScalarToZ3Sort(ctx, ety, ptrBits);
   if (!sortOpt) {
     errOut = "Unsupported function argument type";
     return std::nullopt;
+  }
+  bool isCompactPtr = isa<triton::PointerType>(ety) && ptrBits < 64;
+  unsigned bakedDivBits = 0;
+  if (isCompactPtr && argAttrs && numel == 1) {
+    if (auto divAttr = argAttrs.getAs<IntegerAttr>("tt.divisibility")) {
+      int64_t divK = divAttr.getInt();
+      if (divK > 1) {
+        uint64_t u = static_cast<uint64_t>(divK);
+        if ((u & (u - 1)) == 0) {
+          unsigned tz = static_cast<unsigned>(std::countr_zero(u));
+          if (tz < ptrBits - 2)
+            bakedDivBits = tz;
+        }
+      }
+    }
   }
   TensorVal tv{shape, ety, {}};
   tv.elems.reserve(numel);
@@ -86,6 +101,13 @@ static std::optional<SymVal> makeSymbolicArg(
       Z3Expr rawBV = ctx.constVar(nm + "_bits", ctx.bvSort(bw));
       Z3Expr v = ctx.fpFromBV(rawBV, *sortOpt);
       tv.elems.push_back(Elem{v, np, rawBV, std::nullopt});
+    } else if (isCompactPtr) {
+      // Pin top 2 bits to 0b01 so p in [2^(K-2), 2^(K-1)) never wraps under addptr.
+      Z3Expr freeBits = ctx.constVar(nm, ctx.bvSort(ptrBits - 2 - bakedDivBits));
+      Z3Expr v = ctx.bvVal(1, 2).concat(freeBits);
+      if (bakedDivBits > 0)
+        v = v.concat(ctx.bvVal(0, bakedDivBits));
+      tv.elems.push_back(Elem{v, np});
     } else {
       Z3Expr v = ctx.constVar(nm, *sortOpt);
       tv.elems.push_back(Elem{v, np});
@@ -93,7 +115,7 @@ static std::optional<SymVal> makeSymbolicArg(
   }
 
   // Honor tt.divisibility / tt.contiguity / tt.constancy arg attributes
-  if (argAttrs && numel == 1 && sortOpt->isBV()) {
+  if (argAttrs && numel == 1 && sortOpt->isBV() && bakedDivBits == 0) {
     if (auto divAttr = argAttrs.getAs<IntegerAttr>("tt.divisibility")) {
       int64_t divK = divAttr.getInt();
       if (divK > 1)
@@ -180,7 +202,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     return {VerifyStatus::Error, "Return count mismatch", {}, elapsed()};
 
   Z3Ctx ctx;
-  GlobalMemConfig memCfg = analyzeGlobalMem({srcFunc, tgtFunc}, opts.allowPoisonInput);
+  GlobalMemConfig memCfg = analyzeGlobalMem({srcFunc, tgtFunc}, opts.allowPoisonInput, opts.maxUnroll);
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
   for (int i = 0; i < 3; ++i) {
@@ -193,7 +215,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   std::string errMsg;
   for (unsigned i = 0; i < srcArgTys.size(); ++i) {
     auto v = makeSymbolicArg(ctx, i, srcArgTys[i], srcFI.getArgAttrDict(i),
-                             opts.allowPoisonInput, preconds, errMsg);
+                             opts.allowPoisonInput, shared.mem.ptrBits, preconds, errMsg);
     if (!v)
       return {VerifyStatus::Error, errMsg, {}, elapsed()};
     symArgs.push_back(std::move(*v));
@@ -370,7 +392,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     std::string errMsg;
     for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
       auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], fi.getArgAttrDict(i),
-                               opts.allowPoisonInput, preconds, errMsg);
+                               opts.allowPoisonInput, shared.mem.ptrBits, preconds, errMsg);
       if (!v)
         return {VerifyStatus::Error, errMsg, "", {}, checked, elapsed()};
       symArgs.push_back(std::move(*v));
@@ -593,8 +615,14 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     return res;
   }
 
+  auto argTys = fi.getArgumentTypes();
+  bool hasPinnedPtrArg = false;
+  for (unsigned i = 0; i < argTys.size(); ++i)
+    if (opts.pinnedArgs.count(i) && isa<triton::PointerType>(getElemType(argTys[i])))
+      hasPinnedPtrArg = true;
+
   Z3Ctx ctx;
-  GlobalMemConfig memCfg = analyzeGlobalMem({funcOp}, opts.allowPoisonInput);
+  GlobalMemConfig memCfg = analyzeGlobalMem({funcOp}, opts.allowPoisonInput, opts.maxUnroll, hasPinnedPtrArg);
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
   for (int i = 0; i < 3; ++i) {
@@ -605,10 +633,9 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
 
   std::vector<SymVal> symArgs;
   std::string errMsg;
-  auto argTys = fi.getArgumentTypes();
   for (unsigned i = 0; i < argTys.size(); ++i) {
     auto v = makeSymbolicArg(ctx, i, argTys[i], fi.getArgAttrDict(i),
-                             opts.allowPoisonInput, preconds, errMsg);
+                             opts.allowPoisonInput, shared.mem.ptrBits, preconds, errMsg);
     if (!v) {
       res.outcome = ExecOutcome::Error;
       res.reason = errMsg;

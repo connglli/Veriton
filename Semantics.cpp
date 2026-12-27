@@ -420,11 +420,12 @@ bool SymbolicExecutor::execOp(Operation &op,
     Type rty = p.getType();
     Type ety = getElemType(rty);
     auto shape = getShapeVec(rty);
-    if (!mlirScalarToZ3Sort(ctx, ety)) {
+    unsigned pbw = st_.mem.ptrBits();
+    if (!mlirScalarToZ3Sort(ctx, ety, pbw)) {
       st_.errorMsg = "Unsupported ub.poison type";
       return false;
     }
-    TensorVal tv{shape, ety, std::vector<Elem>(numelFromShape(shape), Elem{defaultScalarVal(ctx, ety), ctx.boolVal(false)})};
+    TensorVal tv{shape, ety, std::vector<Elem>(numelFromShape(shape), Elem{defaultScalarVal(ctx, ety, pbw), ctx.boolVal(false)})};
     setRes(0, std::move(tv));
     return true;
   }
@@ -813,7 +814,7 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     Type rty = op.getResult(0).getType();
     Type dstEt = getElemType(rty);
-    auto dstSortOpt = mlirScalarToZ3Sort(ctx, dstEt);
+    auto dstSortOpt = mlirScalarToZ3Sort(ctx, dstEt, st_.mem.ptrBits());
     if (!dstSortOpt) {
       st_.errorMsg = "Unsupported bitcast destination type";
       return false;
@@ -1122,14 +1123,16 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &offT = std::get<TensorVal>(env[o.getOffset()]);
     auto ptrTy = cast<triton::PointerType>(ptrT.elemType);
     unsigned elemBytes = mlirScalarByteWidth(ptrTy.getPointeeType());
+    unsigned pbw = st_.mem.ptrBits();
     TensorVal out{ptrT.shape, ptrT.elemType, {}};
     out.elems.reserve(ptrT.numel());
     for (size_t i = 0; i < ptrT.numel(); ++i) {
       const Elem &ep = ptrT.elems[i];
       const Elem &eo = offT.elems[i];
       unsigned obw = eo.val.bvSize();
-      Z3Expr o64 = (obw < 64) ? eo.val.sext(64 - obw) : (obw > 64 ? eo.val.extract(63, 0) : eo.val);
-      Z3Expr addr = ep.val.bvadd(o64.bvmul(ctx.bvVal(elemBytes, 64)));
+      Z3Expr oPtr = (obw < pbw) ? eo.val.sext(pbw - obw)
+                                : (obw > pbw ? eo.val.extract(pbw - 1, 0) : eo.val);
+      Z3Expr addr = ep.val.bvadd(oPtr.bvmul(ctx.bvVal(elemBytes, pbw)));
       out.elems.push_back(Elem{addr, ep.np.land(eo.np)});
     }
     setRes(0, std::move(out));
@@ -1281,7 +1284,7 @@ bool SymbolicExecutor::execOp(Operation &op,
       const Elem &ei = idx.elems[df];
       unsigned ibw = ei.val.bvSize();
       Z3Expr inRng = ei.val.bvsge(ctx.bvVal(0, ibw)).land(ei.val.bvslt(ctx.bvVal(axisLen, ibw)));
-      Elem cur{defaultScalarVal(ctx, src.elemType), ctx.boolVal(false)};
+      Elem cur{defaultScalarVal(ctx, src.elemType, st_.mem.ptrBits()), ctx.boolVal(false)};
       for (int64_t k = axisLen - 1; k >= 0; --k) {
         dc[axis] = k;
         cur = iteElem(ctx, ei.val.eq(ctx.bvVal(k, ibw)), src.elems[flatFromCoords(dc, src.shape)], cur);
@@ -1487,7 +1490,7 @@ bool SymbolicExecutor::execOp(Operation &op,
       st_.addUB(active.land(ep.np.lnot()));
       Elem loaded = st_.loadBytes(ep.val, nbytes, ety, active);
       if (maskT) {
-        Elem fb = otherT ? otherT->elems[i] : Elem{defaultScalarVal(ctx, ety), ctx.boolVal(false)};
+        Elem fb = otherT ? otherT->elems[i] : Elem{defaultScalarVal(ctx, ety, st_.mem.ptrBits()), ctx.boolVal(false)};
         out.elems.push_back(iteElem(ctx, m, loaded, fb));
       } else {
         out.elems.push_back(loaded);
