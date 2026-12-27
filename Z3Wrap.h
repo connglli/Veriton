@@ -784,27 +784,10 @@ private:
 
 class Z3Solver {
 public:
-  explicit Z3Solver(Z3Ctx &ctx, unsigned timeoutMs = 15000) : ctx_(ctx.raw()) {
-    s_ = Z3_mk_solver(ctx_);
-    Z3_solver_inc_ref(ctx_, s_);
-    Z3_params p = Z3_mk_params(ctx_);
-    Z3_params_inc_ref(ctx_, p);
-    Z3_params_set_uint(ctx_, p, Z3_mk_string_symbol(ctx_, "timeout"), timeoutMs);
-    Z3_solver_set_params(ctx_, s_, p);
-    Z3_params_dec_ref(ctx_, p);
-  }
-  ~Z3Solver() {
-    if (s_)
-      Z3_solver_dec_ref(ctx_, s_);
-  }
+  explicit Z3Solver(Z3Ctx &ctx, unsigned timeoutMs = 15000);
+  ~Z3Solver();
 
-  void setTimeout(unsigned timeoutMs) {
-    Z3_params p = Z3_mk_params(ctx_);
-    Z3_params_inc_ref(ctx_, p);
-    Z3_params_set_uint(ctx_, p, Z3_mk_string_symbol(ctx_, "timeout"), timeoutMs);
-    Z3_solver_set_params(ctx_, s_, p);
-    Z3_params_dec_ref(ctx_, p);
-  }
+  void setTimeout(unsigned timeoutMs);
   void push() { Z3_solver_push(ctx_, s_); }
   void pop() { Z3_solver_pop(ctx_, s_, 1); }
   void add(const Z3Expr &e) { Z3_solver_assert(ctx_, s_, e.raw()); }
