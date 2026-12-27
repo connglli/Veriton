@@ -1,0 +1,16 @@
+// Verify triton-exec CLI error handling (exit 2 on errors), lazy numpy for
+// --list-profiles, 1D --grid padding, --compare-eval buf: rejection, large
+// >=128KB mmap-backed GPU buffer (64-bit ctypes host pointers + >64KB
+// non-aliasing evalbuf), unwritten-byte & OOB mismatch detection, and eval
+// error exit propagation.
+// REQUIRES: triton-gpu
+// RUN: bash -c 'python3 -c "import runpy, sys; sys.modules[\"numpy\"] = None; sys.argv = [\"triton-exec\", \"--list-profiles\"]; runpy.run_path(\"%S/../../tools/triton_exec.py\", run_name=\"__main__\")" | grep -q "sm90"'
+// RUN: bash -c '%triton-exec --compile-only --profile=invalid_arch %S/profiles_compile.mlir >/dev/null 2>&1; test $? -eq 2'
+// RUN: bash -c '%triton-exec --arg=bad %S/profiles_compile.mlir >/dev/null 2>&1; test $? -eq 2'
+// RUN: bash -c '%triton-exec --arg=1=i32:7 %S/profiles_compile.mlir >/dev/null 2>&1; test $? -eq 2'
+// RUN: bash -c '%triton-exec --grid=abc %S/profiles_compile.mlir >/dev/null 2>&1; test $? -eq 2'
+// RUN: bash -c '%triton-exec --compare-eval=%veriton-eval --arg=0=buf:i32:8 --arg=1=buf:i32:8 --arg=2=i32:7 %S/gpu_vs_eval_crosscheck.mlir >/dev/null 2>&1; test $? -eq 2'
+// RUN: %triton-exec --grid=1 --compare-eval=%veriton-eval --arg=0=evalbuf:i32:40000 --arg=1=evalbuf:i32:40000 --arg=2=i32:7 %S/gpu_vs_eval_crosscheck.mlir | grep -q "ORACLE_MATCH"
+// RUN: bash -c 'stub=%t.noop.sh; printf "#!/bin/sh\nexit 0\n" > "$stub"; chmod +x "$stub"; out=$(%triton-exec --compare-eval="$stub" --arg=0=evalbuf:i32:8 --arg=1=evalbuf:i32:8 --arg=2=i32:7 %S/gpu_diff_mismatch_aux.mlir 2>&1); rc=$?; test "$rc" -eq 1 && echo "$out" | grep -q "MISMATCH unwritten buf\[1\]+0"'
+// RUN: bash -c 'stub=%t.oob.sh; printf "#!/bin/sh\n\"%veriton-eval\" \"\$@\"\nrc=\$?\necho \"mem[0x999999] = 0x42\"\nexit \$rc\n" > "$stub"; chmod +x "$stub"; out=$(%triton-exec --compare-eval="$stub" --arg=0=evalbuf:i32:8 --arg=1=evalbuf:i32:8 --arg=2=i32:7 %S/gpu_vs_eval_crosscheck.mlir 2>&1); rc=$?; test "$rc" -eq 1 && echo "$out" | grep -q "MISMATCH eval wrote OOB addr 0x999999"'
+// RUN: bash -c 'stub=%t.err.sh; printf "#!/bin/sh\nexit 3\n" > "$stub"; chmod +x "$stub"; out=$(%triton-exec --compare-eval="$stub" --arg=0=evalbuf:i32:8 --arg=1=evalbuf:i32:8 --arg=2=i32:7 %S/gpu_diff_mismatch_aux.mlir 2>&1); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_COMPARE_ERROR"'

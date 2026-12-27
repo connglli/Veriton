@@ -18,4 +18,25 @@ if [[ -z "${LIT_BIN}" ]]; then
   exit 1
 fi
 
-exec "${LIT_BIN}" -v -j "${VERITON_TEST_JOBS:-1}" "${ROOT}/tests" "$@"
+HAS_PATH=0
+AFTER_DD=0
+for arg in "$@"; do
+  if [[ "${AFTER_DD}" -eq 1 ]]; then
+    HAS_PATH=1
+    break
+  fi
+  if [[ "${arg}" == "--" ]]; then
+    AFTER_DD=1
+    continue
+  fi
+  if [[ "${arg}" != -* && -e "${arg}" ]]; then
+    HAS_PATH=1
+    break
+  fi
+done
+
+if [[ "${HAS_PATH}" -eq 1 ]]; then
+  exec "${LIT_BIN}" -v -j "${VERITON_TEST_JOBS:-1}" "$@"
+else
+  exec "${LIT_BIN}" -v -j "${VERITON_TEST_JOBS:-1}" "${ROOT}/tests" "$@"
+fi

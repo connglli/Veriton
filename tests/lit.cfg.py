@@ -46,7 +46,7 @@ if filecheck:
 # Probe optional Triton Python & CUDA GPU availability for oracle tests.
 try:
     _triton_ok = subprocess.run(
-        [sys.executable, "-c", "import triton"],
+        [sys.executable, "-c", "import triton; assert hasattr(triton, 'compile')"],
         cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
     ).returncode == 0
 except Exception:

@@ -11,11 +11,10 @@ import argparse
 import ctypes
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
-
-import numpy as np
 
 # Built-in target profiles: name -> (backend, arch, warp_size)
 PROFILES = {
@@ -29,11 +28,43 @@ PROFILES = {
     "gfx942": ("hip", "gfx942", 64),
 }
 
-DTYPE_MAP = {
-    "i1": np.bool_, "i8": np.int8, "i16": np.int16, "i32": np.int32, "i64": np.int64,
-    "u8": np.uint8, "u16": np.uint16, "u32": np.uint32, "u64": np.uint64,
-    "f16": np.float16, "f32": np.float32, "f64": np.float64,
-}
+_NP_MOD = None
+
+
+def _np():
+    global _NP_MOD
+    if _NP_MOD is None:
+        import numpy as np
+        _NP_MOD = np
+    return _NP_MOD
+
+
+def _dtype_info(name: str):
+    """Return (numpy_dtype, kind_tag) where kind_tag is 'bool'|'int'|'float'|'raw'."""
+    np = _np()
+    table = {
+        "i1": (np.bool_, "bool"),
+        "i8": (np.int8, "int"),
+        "i16": (np.int16, "int"),
+        "i32": (np.int32, "int"),
+        "i64": (np.int64, "int"),
+        "u8": (np.uint8, "int"),
+        "u16": (np.uint16, "int"),
+        "u32": (np.uint32, "int"),
+        "u64": (np.uint64, "int"),
+        "f16": (np.float16, "float"),
+        "f32": (np.float32, "float"),
+        "f64": (np.float64, "float"),
+        "bf16": (np.uint16, "raw"),
+        "f8E4M3FN": (np.uint8, "raw"),
+        "fp8e4nv": (np.uint8, "raw"),
+        "f8E5M2": (np.uint8, "raw"),
+        "fp8e5": (np.uint8, "raw"),
+    }
+    if name not in table:
+        raise ValueError(f"Unsupported dtype {name!r}; supported: {', '.join(table)}")
+    dt, tag = table[name]
+    return np.dtype(dt), tag
 
 
 def _import_triton():
@@ -47,6 +78,8 @@ def _import_triton():
     sys.path[:] = cleaned
     import triton
     from triton.backends.compiler import GPUTarget
+    if not hasattr(triton, "compile"):
+        raise ImportError("Imported `triton` module does not provide `triton.compile`")
     return triton, GPUTarget
 
 
@@ -60,6 +93,14 @@ def detect_cuda_arch():
     """Return (major*10 + minor, device_name) for CUDA device 0, or None if unavailable."""
     try:
         cu = ctypes.CDLL("libcuda.so.1")
+        cu.cuInit.argtypes = [ctypes.c_uint]
+        cu.cuInit.restype = ctypes.c_int
+        cu.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        cu.cuDeviceGet.restype = ctypes.c_int
+        cu.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        cu.cuDeviceGetAttribute.restype = ctypes.c_int
+        cu.cuDeviceGetName.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        cu.cuDeviceGetName.restype = ctypes.c_int
         if cu.cuInit(0) != 0:
             return None
         dev = ctypes.c_int()
@@ -98,29 +139,59 @@ class CudaBuf:
     @classmethod
     def init_cuda(cls):
         if cls._cu is None:
-            cls._cu = ctypes.CDLL("libcuda.so.1")
-            assert cls._cu.cuInit(0) == 0, "cuInit failed"
+            cu = ctypes.CDLL("libcuda.so.1")
+            cu.cuInit.argtypes = [ctypes.c_uint]
+            cu.cuInit.restype = ctypes.c_int
+            cu.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            cu.cuDeviceGet.restype = ctypes.c_int
+            cu.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
+            cu.cuDevicePrimaryCtxRetain.restype = ctypes.c_int
+            cu.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
+            cu.cuCtxSetCurrent.restype = ctypes.c_int
+            cu.cuCtxSynchronize.argtypes = []
+            cu.cuCtxSynchronize.restype = ctypes.c_int
+            cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
+            cu.cuMemAlloc_v2.restype = ctypes.c_int
+            cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
+            cu.cuMemFree_v2.restype = ctypes.c_int
+            cu.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
+            cu.cuMemcpyHtoD_v2.restype = ctypes.c_int
+            cu.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
+            cu.cuMemcpyDtoH_v2.restype = ctypes.c_int
+            if cu.cuInit(0) != 0:
+                raise RuntimeError("cuInit failed")
             dev = ctypes.c_int()
-            assert cls._cu.cuDeviceGet(ctypes.byref(dev), 0) == 0, "cuDeviceGet failed"
+            if cu.cuDeviceGet(ctypes.byref(dev), 0) != 0:
+                raise RuntimeError("cuDeviceGet failed")
             ctx = ctypes.c_void_p()
-            assert cls._cu.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) == 0
-            assert cls._cu.cuCtxSetCurrent(ctx) == 0
+            if cu.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), dev) != 0:
+                raise RuntimeError("cuDevicePrimaryCtxRetain failed")
+            if cu.cuCtxSetCurrent(ctx) != 0:
+                raise RuntimeError("cuCtxSetCurrent failed")
+            cls._cu = cu
             cls._ctx = ctx
 
     @classmethod
     def sync(cls):
         if cls._cu is not None:
-            assert cls._cu.cuCtxSynchronize() == 0, "cuCtxSynchronize failed"
+            if cls._cu.cuCtxSynchronize() != 0:
+                raise RuntimeError("cuCtxSynchronize failed")
 
-    def __init__(self, arr: np.ndarray):
+    def __init__(self, arr):
+        np = _np()
         self.init_cuda()
         self._arr = np.ascontiguousarray(arr)
         self.dtype = self._arr.dtype
         self._ptr = ctypes.c_uint64()
-        sz = max(1, self._arr.nbytes)
-        assert self._cu.cuMemAlloc_v2(ctypes.byref(self._ptr), sz) == 0
+        sz = max(1, int(self._arr.nbytes))
+        if self._cu.cuMemAlloc_v2(ctypes.byref(self._ptr), sz) != 0:
+            raise RuntimeError(f"cuMemAlloc_v2 failed for {sz} bytes")
         if self._arr.nbytes:
-            assert self._cu.cuMemcpyHtoD_v2(self._ptr, self._arr.ctypes.data, self._arr.nbytes) == 0
+            rc = self._cu.cuMemcpyHtoD_v2(
+                self._ptr, ctypes.c_void_p(self._arr.ctypes.data), int(self._arr.nbytes)
+            )
+            if rc != 0:
+                raise RuntimeError(f"cuMemcpyHtoD_v2 failed (rc={rc})")
 
     @property
     def shape(self): return self._arr.shape
@@ -135,42 +206,132 @@ class CudaBuf:
         st = tuple(s // max(1, self._arr.itemsize) for s in self._arr.strides)
         return st if dim is None else st[dim]
 
-    def numpy(self) -> np.ndarray:
+    def numpy(self):
+        np = _np()
         out = np.empty_like(self._arr)
         if self._arr.nbytes:
-            assert self._cu.cuMemcpyDtoH_v2(out.ctypes.data, self._ptr, self._arr.nbytes) == 0
+            rc = self._cu.cuMemcpyDtoH_v2(
+                ctypes.c_void_p(out.ctypes.data), self._ptr, int(self._arr.nbytes)
+            )
+            if rc != 0:
+                raise RuntimeError(f"cuMemcpyDtoH_v2 failed (rc={rc})")
         return out
 
     def __del__(self):
-        if getattr(self, "_ptr", None) and self._ptr.value:
+        if getattr(self, "_ptr", None) and self._ptr.value and self._cu is not None:
             self._cu.cuMemFree_v2(self._ptr)
             self._ptr.value = 0
 
 
-def parse_arg_spec(idx: int, spec: str):
-    """Parse `<idx>=<kind>:<dtype>[:<val>]` into (host_value_or_ndarray, is_buf, eval_arg_str, eval_base)."""
-    parts = spec.split(":", 2)
-    if parts[0] in ("buf", "evalbuf"):
-        kind, dt_name, rest = parts[0], parts[1], parts[2]
-        dt = np.dtype(DTYPE_MAP[dt_name])
-        base_addr = 0x10000 + idx * 0x10000
-        if kind == "evalbuf":
-            n = int(rest, 0)
-            raw = bytes(eval_init_byte(base_addr + k) for k in range(n * dt.itemsize))
-            arr = np.frombuffer(raw, dtype=dt).copy()
-        elif "," in rest:
-            vals = [float(x) if dt.kind == "f" else int(x, 0) for x in rest.split(",")]
-            arr = np.array(vals, dtype=dt)
+def _parse_scalar_val(raw: str, dt, tag: str):
+    s = raw.strip()
+    if tag == "bool":
+        lo = s.lower()
+        if lo in ("true", "1"):
+            return 1
+        if lo in ("false", "0"):
+            return 0
+        return int(s, 0) & 1
+    if tag == "float":
+        if s.lower().startswith(("0x", "#x")):
+            bits = int(s[2:], 16)
+            if dt.itemsize == 2:
+                return float(_np().frombuffer(struct.pack("<H", bits & 0xFFFF), dtype=_np().float16)[0])
+            if dt.itemsize == 4:
+                return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+            if dt.itemsize == 8:
+                return struct.unpack("<d", struct.pack("<Q", bits & 0xFFFFFFFFFFFFFFFF))[0]
+        return float(s)
+    if s.startswith("#x"):
+        v = int(s[2:], 16)
+    else:
+        v = int(s, 0)
+    if tag == "int":
+        bits = dt.itemsize * 8
+        if dt.kind == "i" and (1 << (bits - 1)) <= v < (1 << bits):
+            v -= (1 << bits)
+    return v
+
+
+def parse_all_args(raw_args: list):
+    """Parse --arg entries into {idx: (val_or_ndarray, kind, eval_arg_str, eval_base)}."""
+    np = _np()
+    parsed_raw = {}
+    for raw in raw_args:
+        if "=" not in raw:
+            raise ValueError(f"Malformed --arg {raw!r}; expected <idx>=<spec>")
+        idx_s, spec = raw.split("=", 1)
+        idx = int(idx_s, 0)
+        if idx < 0:
+            raise ValueError(f"Negative --arg index: {idx}")
+        if idx in parsed_raw:
+            raise ValueError(f"Duplicate --arg index: {idx}")
+        parsed_raw[idx] = spec
+
+    if parsed_raw:
+        expected = list(range(max(parsed_raw.keys()) + 1))
+        if sorted(parsed_raw.keys()) != expected:
+            missing = [k for k in expected if k not in parsed_raw]
+            raise ValueError(f"Non-contiguous --arg indices; missing: {missing}")
+
+    arg_specs = {}
+    next_base = 0x10000
+    for idx in sorted(parsed_raw.keys()):
+        spec = parsed_raw[idx]
+        parts = spec.split(":", 2)
+        if parts[0] in ("buf", "evalbuf"):
+            if len(parts) != 3:
+                raise ValueError(f"Malformed buffer --arg {spec!r}; expected {parts[0]}:<dtype>:<n|v0,v1>")
+            kind, dt_name, rest = parts
+            dt, tag = _dtype_info(dt_name)
+            base_addr = next_base
+            if kind == "evalbuf":
+                n = int(rest, 0)
+                if n < 0:
+                    raise ValueError(f"Negative buffer length in {spec!r}")
+                raw_bytes = bytearray(eval_init_byte(base_addr + k) for k in range(n * dt.itemsize))
+                if tag == "bool":
+                    for k in range(len(raw_bytes)):
+                        raw_bytes[k] &= 1
+                arr = np.frombuffer(bytes(raw_bytes), dtype=dt).copy()
+            elif "," in rest:
+                vals = [_parse_scalar_val(x, dt, tag) for x in rest.split(",")]
+                arr = np.array(vals, dtype=dt)
+            else:
+                if tag == "float" and ("." in rest or "e" in rest.lower()):
+                    arr = np.array([_parse_scalar_val(rest, dt, tag)], dtype=dt)
+                else:
+                    n = int(rest, 0)
+                    if n < 0:
+                        raise ValueError(f"Negative buffer length in {spec!r}")
+                    arr = np.zeros(n, dtype=dt)
+            span = max(0x10000, ((int(arr.nbytes) + 0xFFFF) // 0x10000) * 0x10000)
+            next_base = base_addr + span
+            arg_specs[idx] = (arr, kind, f"0x{base_addr:x}", base_addr)
         else:
-            arr = np.zeros(int(rest, 0), dtype=dt)
-        return arr, True, f"0x{base_addr:x}", base_addr
-    dt_name, raw_val = parts[0], parts[1]
-    dt = np.dtype(DTYPE_MAP[dt_name])
-    val = float(raw_val) if dt.kind == "f" else int(raw_val, 0)
-    return (float(val) if dt.kind == "f" else int(val)), False, raw_val, None
+            if len(parts) != 2:
+                raise ValueError(f"Malformed scalar --arg {spec!r}; expected <dtype>:<val>")
+            dt_name, raw_val = parts
+            dt, tag = _dtype_info(dt_name)
+            val = _parse_scalar_val(raw_val, dt, tag)
+            arg_specs[idx] = (val, "scalar", raw_val, None)
+    return arg_specs
+
+
+def parse_grid(grid_str: str) -> tuple:
+    parts = [int(x.strip(), 0) for x in grid_str.split(",") if x.strip() != ""]
+    if not parts or len(parts) > 3:
+        raise ValueError(f"Invalid --grid {grid_str!r}; expected 1 to 3 positive integers")
+    if any(p <= 0 for p in parts):
+        raise ValueError(f"Invalid --grid {grid_str!r}; dimensions must be > 0")
+    while len(parts) < 3:
+        parts.append(1)
+    return tuple(parts)
 
 
 def compile_ir(path: str, profile: str, stage: str, num_warps: int, num_stages: int):
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Input IR file not found: {path}")
     triton, GPUTarget = _import_triton()
     target = resolve_target(profile, GPUTarget)
     ext = os.path.splitext(path)[1]
@@ -198,8 +359,8 @@ def execute_ir(path: str, arg_specs: dict, grid: tuple, profile: str, stage: str
     runtime_args = []
     bufs = {}
     for idx in ordered_idxs:
-        val, is_buf, _, base = arg_specs[idx]
-        if is_buf:
+        val, kind, _, base = arg_specs[idx]
+        if kind in ("buf", "evalbuf"):
             cb = CudaBuf(val)
             bufs[idx] = (cb, base)
             runtime_args.append(cb)
@@ -210,7 +371,8 @@ def execute_ir(path: str, arg_specs: dict, grid: tuple, profile: str, stage: str
     return {idx: (cb.numpy(), base) for idx, (cb, base) in bufs.items()}
 
 
-def compare_with_eval(eval_bin: str, path: str, arg_specs: dict, gpu_bufs: dict) -> bool:
+def compare_with_eval(eval_bin: str, path: str, arg_specs: dict, gpu_bufs: dict) -> int:
+    """Return 0 on bit-exact match, 1 on mismatch, 2 on eval error."""
     cmd = [eval_bin, "--eval", "--dump-mem"]
     for idx in sorted(arg_specs.keys()):
         cmd.append(f"--arg={idx}={arg_specs[idx][2]}")
@@ -218,44 +380,50 @@ def compare_with_eval(eval_bin: str, path: str, arg_specs: dict, gpu_bufs: dict)
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         print(f"EVAL_COMPARE_ERROR (rc={p.returncode}):\n{p.stdout}{p.stderr}", file=sys.stderr)
-        return False
+        return 2
     eval_mem = {}
     for line in p.stdout.splitlines():
         m = re.match(r"^\s*mem\[0x([0-9a-fA-F]+)\]\s*=\s*(\S+)$", line)
         if m:
             addr = int(m.group(1), 16)
             eval_mem[addr] = None if m.group(2) == "poison" else int(m.group(2), 16)
+
+    covered_ranges = []
     mismatches = 0
     for idx, (arr, base) in gpu_bufs.items():
         gpu_bytes = arr.tobytes()
+        is_bool = (arr.dtype == _np().bool_)
+        covered_ranges.append((base, base + len(gpu_bytes)))
         for off, gb in enumerate(gpu_bytes):
             addr = base + off
             if addr in eval_mem:
                 eb = eval_mem[addr]
                 if eb is None or eb != gb:
-                    print(f"MISMATCH buf[{idx}]+{off} (0x{addr:x}): gpu=0x{gb:02x} eval={eb}")
+                    eb_s = "poison" if eb is None else f"0x{eb:02x}"
+                    print(f"MISMATCH buf[{idx}]+{off} (0x{addr:x}): gpu=0x{gb:02x} eval={eb_s}")
                     mismatches += 1
-                    if mismatches >= 8:
-                        return False
-    return mismatches == 0
+            else:
+                init_b = eval_init_byte(addr) & (1 if is_bool else 0xFF)
+                if gb != init_b:
+                    print(
+                        f"MISMATCH unwritten buf[{idx}]+{off} (0x{addr:x}): "
+                        f"gpu=0x{gb:02x} expected_init=0x{init_b:02x}"
+                    )
+                    mismatches += 1
+            if mismatches >= 8:
+                return 1
+
+    for addr, eb in sorted(eval_mem.items()):
+        if not any(lo <= addr < hi for lo, hi in covered_ranges):
+            eb_s = "poison" if eb is None else f"0x{eb:02x}"
+            print(f"MISMATCH eval wrote OOB addr 0x{addr:x}: eval={eb_s}")
+            mismatches += 1
+            if mismatches >= 8:
+                return 1
+    return 0 if mismatches == 0 else 1
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Minimal Triton MLIR execution & profile oracle")
-    ap.add_argument("inputs", nargs="*", help="Input .ttir/.ttgir/.llir/.mlir file(s)")
-    ap.add_argument("--profile", default="auto", help="Target profile (auto, sm75, sm80, sm90, sm100, gfx942, ...)")
-    ap.add_argument("--stage", default="ttir", choices=["ttir", "ttgir", "llir"], help="IR stage for .mlir inputs")
-    ap.add_argument("--grid", default="1,1,1", help="Launch grid X,Y,Z")
-    ap.add_argument("--num-warps", type=int, default=4)
-    ap.add_argument("--num-stages", type=int, default=2)
-    ap.add_argument("--arg", action="append", default=[], help="Typed arg: <idx>=<dtype>:<val> | <idx>=buf:<dtype>:<n|v0,v1> | <idx>=evalbuf:<dtype>:<n>")
-    ap.add_argument("--compile-only", action="store_true", help="Compile for --profile without executing on GPU")
-    ap.add_argument("--diff", action="store_true", help="Differentially run two IR files on GPU and compare outputs")
-    ap.add_argument("--compare-eval", default="", help="Path to veriton-eval binary for 3-way GPU vs eval byte check")
-    ap.add_argument("--check-gpu", action="store_true", help="Exit 0 if Triton + CUDA GPU is available")
-    ap.add_argument("--list-profiles", action="store_true", help="Print built-in target profiles and exit")
-    ns = ap.parse_args()
-
+def _run(ns, ap) -> int:
     if ns.list_profiles:
         for k, (be, arch, w) in PROFILES.items():
             print(f"{k}: backend={be} arch={arch} warp_size={w}")
@@ -276,20 +444,33 @@ def main():
         ap.error("missing input IR file(s)")
 
     if ns.compile_only:
+        if ns.diff or ns.compare_eval:
+            raise ValueError("cannot combine --compile-only with --diff or --compare-eval")
+        if len(ns.inputs) != 1:
+            raise ValueError("--compile-only expects exactly 1 input IR file")
         c = compile_ir(ns.inputs[0], ns.profile, ns.stage, ns.num_warps, ns.num_stages)
         print(f"COMPILED profile={ns.profile} stages={','.join(c.asm.keys())}")
         return 0
 
-    grid = tuple(int(x) for x in ns.grid.split(","))
-    arg_specs = {}
-    for raw in ns.arg:
-        idx_s, spec = raw.split("=", 1)
-        idx = int(idx_s)
-        arg_specs[idx] = parse_arg_spec(idx, spec)
+    if ns.diff and ns.compare_eval:
+        raise ValueError("cannot combine --diff with --compare-eval")
+    if ns.diff and len(ns.inputs) != 2:
+        raise ValueError("--diff requires exactly 2 input IR files")
+    if not ns.diff and len(ns.inputs) != 1:
+        raise ValueError("expected exactly 1 input IR file (use --diff for 2 files)")
+
+    grid = parse_grid(ns.grid)
+    arg_specs = parse_all_args(ns.arg)
+
+    if ns.compare_eval:
+        for idx, (_, kind, _, _) in arg_specs.items():
+            if kind == "buf":
+                raise ValueError(
+                    f"--compare-eval requires evalbuf: (not buf:) for --arg={idx} "
+                    "so initial GPU memory matches veriton-eval"
+                )
 
     if ns.diff:
-        if len(ns.inputs) != 2:
-            ap.error("--diff requires exactly 2 input IR files")
         b0 = execute_ir(ns.inputs[0], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages)
         b1 = execute_ir(ns.inputs[1], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages)
         diff = False
@@ -307,11 +488,33 @@ def main():
         print(f"buf[{idx}] = {bufs[idx][0].tolist()}")
 
     if ns.compare_eval:
-        if compare_with_eval(ns.compare_eval, ns.inputs[0], arg_specs, bufs):
+        rc = compare_with_eval(ns.compare_eval, ns.inputs[0], arg_specs, bufs)
+        if rc == 0:
             print("ORACLE_MATCH: GPU output matches veriton-eval bit-for-bit")
-            return 0
-        return 1
+        return rc
     return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Minimal Triton MLIR execution & profile oracle")
+    ap.add_argument("inputs", nargs="*", help="Input .ttir/.ttgir/.llir/.mlir file(s)")
+    ap.add_argument("--profile", default="auto", help="Target profile (auto, sm75, sm80, sm90, sm100, gfx942, ...)")
+    ap.add_argument("--stage", default="ttir", choices=["ttir", "ttgir", "llir"], help="IR stage for .mlir inputs")
+    ap.add_argument("--grid", default="1,1,1", help="Launch grid X[,Y[,Z]]")
+    ap.add_argument("--num-warps", type=int, default=4)
+    ap.add_argument("--num-stages", type=int, default=2)
+    ap.add_argument("--arg", action="append", default=[], help="Typed arg: <idx>=<dtype>:<val> | <idx>=buf:<dtype>:<n|v0,v1> | <idx>=evalbuf:<dtype>:<n>")
+    ap.add_argument("--compile-only", action="store_true", help="Compile for --profile without executing on GPU")
+    ap.add_argument("--diff", action="store_true", help="Differentially run two IR files on GPU and compare outputs")
+    ap.add_argument("--compare-eval", default="", help="Path to veriton-eval binary for 3-way GPU vs eval byte check")
+    ap.add_argument("--check-gpu", action="store_true", help="Exit 0 if Triton + CUDA GPU is available")
+    ap.add_argument("--list-profiles", action="store_true", help="Print built-in target profiles and exit")
+    ns = ap.parse_args()
+    try:
+        return _run(ns, ap)
+    except Exception as exc:
+        print(f"TRITON_EXEC_ERROR: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
