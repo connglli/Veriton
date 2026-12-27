@@ -111,6 +111,12 @@ struct WrittenRange {
   Z3Expr active;
 };
 
+struct VolatileEvent {
+  Z3Expr active;
+  Z3Expr addr;
+  unsigned nbytes;
+};
+
 struct GlobalMemConfig {
   bool allowPoisonInput = true;
   unsigned granularity = 1; // power of 2 in {1, 2, 4, 8} bytes per global memory slot
@@ -133,14 +139,17 @@ struct GlobalMemEnv {
   unsigned granularity = 1; // bytes per memory slot (1, 2, 4, or 8)
   unsigned granShift = 0;   // log2(granularity)
   unsigned ptrBits = 64;    // bitwidth of !tt.ptr<...> values in this context
+  bool allowPoisonInput = true;
   bool initMemNpAllTrue = false;
   bool trackFPRawBits = true;
   Z3Expr initMem;           // Array(bv(ptrBits - granShift), bv(8 * granularity))
   Z3Expr initMemNp;         // Array(bv(ptrBits - granShift), bool)
   Z3Expr validRead;         // Array(bv(ptrBits - granShift), bool)
   Z3Expr validWrite;        // Array(bv(ptrBits - granShift), bool)
+  std::map<std::pair<size_t, std::string>, Elem> volatileReads;
 
   explicit GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg = {});
+  Elem getVolatileRead(size_t seqIdx, mlir::Type elemTy);
 };
 
 struct MemorySnapshot {
@@ -175,16 +184,20 @@ public:
   // ---- Global flat byte-addressed memory ----
   Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,
                  const Z3Expr &active, Z3Expr &ubOut);
+  Elem loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,
+                         const Z3Expr &active, Z3Expr &ubOut);
   void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy,
                   const Z3Expr &active, Z3Expr &ubOut);
 
   bool hasGlobalWrites() const { return !writtenAddrs_.empty(); }
+  bool hasVolatileEvents() const { return !volatileEvents_.empty(); }
   bool identicalGlobalTo(const MemoryState &other) const {
     return mem_.raw() == other.mem_.raw() &&
            memNpAllTrue_ == other.memNpAllTrue_ &&
            (memNpAllTrue_ || memNp_.raw() == other.memNp_.raw());
   }
   MemoryRefinementQuery buildGlobalRefinementMismatch(const MemoryState &tgt) const;
+  Z3Expr buildVolatileMismatch(const MemoryState &tgt) const;
 
   // ---- Disjoint logical SMEM / TMEM buffers & MemDesc views ----
   int allocBuffer(llvm::ArrayRef<int64_t> shape, mlir::Type elemTy,
@@ -232,6 +245,7 @@ private:
   std::vector<PendingAsyncCopy> curAsyncGroup_;
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups_;
   std::vector<WrittenRange> writtenAddrs_;
+  std::vector<VolatileEvent> volatileEvents_;
 };
 
 } // namespace veriton

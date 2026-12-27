@@ -55,6 +55,92 @@ static Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK) {
   return val.bvurem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw));
 }
 
+static llvm::SmallVector<int64_t, 4> parseHintDimVec(Attribute attr) {
+  llvm::SmallVector<int64_t, 4> out;
+  if (auto ia = dyn_cast_or_null<IntegerAttr>(attr)) {
+    out.push_back(ia.getInt());
+  } else if (auto da = dyn_cast_or_null<DenseElementsAttr>(attr)) {
+    for (const llvm::APInt &v : da.getValues<llvm::APInt>())
+      out.push_back(v.getSExtValue());
+  } else if (auto ia32 = dyn_cast_or_null<DenseI32ArrayAttr>(attr)) {
+    for (int32_t v : ia32.asArrayRef())
+      out.push_back(v);
+  }
+  return out;
+}
+
+static void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv,
+                                      DictionaryAttr attrs, bool isTargetUB,
+                                      bool skipScalarDiv,
+                                      std::vector<Z3Expr> &outConds) {
+  if (!attrs || tv.elems.empty())
+    return;
+  auto contVec = parseHintDimVec(attrs.get("tt.contiguity"));
+  auto divVec = parseHintDimVec(attrs.get("tt.divisibility"));
+  auto consVec = parseHintDimVec(attrs.get("tt.constancy"));
+  if (contVec.empty() && divVec.empty() && consVec.empty())
+    return;
+
+  llvm::SmallVector<int64_t, 4> shape = tv.shape;
+  if (shape.empty())
+    shape.push_back(1);
+  size_t rank = shape.size();
+  llvm::SmallVector<size_t, 4> strides(rank, 1);
+  for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
+    strides[d] = strides[d + 1] * static_cast<size_t>(shape[d + 1]);
+
+  bool isIntOrPtr = isa<IntegerType, IndexType, triton::PointerType>(tv.elemType);
+  unsigned bw = isIntOrPtr ? tv.elems[0].val.bvSize() : 0;
+  unsigned ptrStride = 1;
+  if (auto pt = dyn_cast<triton::PointerType>(tv.elemType))
+    ptrStride = mlirScalarByteWidth(pt.getPointeeType());
+
+  for (size_t d = 0; d < rank; ++d) {
+    int64_t cont = (d < contVec.size()) ? contVec[d] : 1;
+    int64_t div = (d < divVec.size()) ? divVec[d] : 1;
+    int64_t cons = (d < consVec.size()) ? consVec[d] : 1;
+    int64_t dimSz = shape[d];
+    for (size_t f = 0; f < tv.numel(); ++f) {
+      int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(dimSz));
+      if (isIntOrPtr && cont > 1 && (cd % cont) != 0) {
+        int64_t baseCd = cd - (cd % cont);
+        size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
+        uint64_t delta = static_cast<uint64_t>(cd - baseCd) * ptrStride;
+        Z3Expr expected = tv.elems[baseF].val.bvadd(ctx.bvVal(delta, bw));
+        if (!isTargetUB) {
+          outConds.push_back(tv.elems[f].np.eq(tv.elems[baseF].np));
+          outConds.push_back(tv.elems[f].val.eq(expected));
+        } else {
+          outConds.push_back(
+              tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(expected)));
+        }
+      }
+      if (isIntOrPtr && div > 1 && (cd % cont) == 0 && !(skipScalarDiv && tv.numel() == 1)) {
+        Z3Expr ok = isDivisibleBy(ctx, tv.elems[f].val, static_cast<uint64_t>(div));
+        if (!isTargetUB)
+          outConds.push_back(ok);
+        else
+          outConds.push_back(tv.elems[f].np.land(ok.lnot()));
+      }
+      if (cons > 1 && (cd % cons) != 0) {
+        int64_t baseCd = cd - (cd % cons);
+        size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
+        Z3Expr valEq = isa<FloatType>(tv.elemType)
+                           ? fpEqual(tv.elems[f].val, tv.elems[baseF].val)
+                           : tv.elems[f].val.eq(tv.elems[baseF].val);
+        if (!isTargetUB) {
+          outConds.push_back(tv.elems[f].np.eq(tv.elems[baseF].np));
+          outConds.push_back(valEq);
+          if (tv.elems[f].rawBits && tv.elems[baseF].rawBits)
+            outConds.push_back(tv.elems[f].rawBits->eq(*tv.elems[baseF].rawBits));
+        } else {
+          outConds.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(valEq.lnot()));
+        }
+      }
+    }
+  }
+}
+
 static std::optional<SymVal> makeSymbolicArg(
     Z3Ctx &ctx, unsigned idx, Type ty, DictionaryAttr argAttrs,
     bool allowPoisonInput, unsigned ptrBits, bool trackFPRawBits,
@@ -123,13 +209,8 @@ static std::optional<SymVal> makeSymbolicArg(
   }
 
   // Honor tt.divisibility / tt.contiguity / tt.constancy arg attributes
-  if (argAttrs && numel == 1 && sortOpt->isBV() && bakedDivBits == 0) {
-    if (auto divAttr = argAttrs.getAs<IntegerAttr>("tt.divisibility")) {
-      int64_t divK = divAttr.getInt();
-      if (divK > 1)
-        preconds.push_back(isDivisibleBy(ctx, tv.elems[0].val, static_cast<uint64_t>(divK)));
-    }
-  }
+  collectArgHintConstraints(ctx, tv, argAttrs, /*isTargetUB=*/false,
+                            /*skipScalarDiv=*/bakedDivBits > 0, preconds);
   return SymVal{std::move(tv)};
 }
 
@@ -235,21 +316,17 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
 
   SymState srcSt(shared, opts.maxUnroll, "src");
   SymState tgtSt(shared, opts.maxUnroll, "tgt");
-  // Strengthening tt.divisibility on @tgt adds a stricter precondition (UB when violated).
+  // Strengthening tt.divisibility/tt.contiguity/tt.constancy on @tgt adds a stricter
+  // precondition (UB when violated).
   for (unsigned i = 0; i < tgtArgTys.size(); ++i) {
     DictionaryAttr tgtAttrs = tgtFI.getArgAttrDict(i);
     if (!tgtAttrs || !std::holds_alternative<TensorVal>(symArgs[i]))
       continue;
-    const auto &tv = std::get<TensorVal>(symArgs[i]);
-    if (tv.numel() == 1 && !isa<FloatType>(tv.elemType)) {
-      if (auto divAttr = tgtAttrs.getAs<IntegerAttr>("tt.divisibility")) {
-        int64_t divK = divAttr.getInt();
-        if (divK > 1) {
-          tgtSt.addUB(tv.elems[0].np.land(
-              isDivisibleBy(ctx, tv.elems[0].val, static_cast<uint64_t>(divK)).lnot()));
-        }
-      }
-    }
+    std::vector<Z3Expr> hintUBs;
+    collectArgHintConstraints(ctx, std::get<TensorVal>(symArgs[i]), tgtAttrs,
+                              /*isTargetUB=*/true, /*skipScalarDiv=*/false, hintUBs);
+    for (const auto &u : hintUBs)
+      tgtSt.addUB(u);
   }
   std::vector<SymVal> srcRets, tgtRets;
   if (!SymbolicExecutor(srcSt).execFunction(srcFunc, symArgs, srcRets))
@@ -298,7 +375,10 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     needMemCheck = mq.hasWrites && !mq.mismatchCond.isFalse();
   }
 
-  if (!needUBCheck && !needRetCheck && !needMemCheck)
+  Z3Expr volMismatch = srcSt.mem.buildVolatileMismatch(tgtSt.mem);
+  bool needVolCheck = !volMismatch.isFalse();
+
+  if (!needUBCheck && !needRetCheck && !needMemCheck && !needVolCheck)
     return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};
 
   Z3Solver solver(ctx, opts.timeoutMs);
@@ -383,6 +463,20 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     solver.pop();
     if (rMem == Z3_L_UNDEF)
       return {VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown(), {}, elapsed()};
+  }
+
+  // Check 4: Volatile memory access trace
+  if (needVolCheck) {
+    solver.push();
+    solver.add(volMismatch);
+    Z3_lbool rVol = solver.check();
+    if (rVol == Z3_L_TRUE) {
+      auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
+      return {VerifyStatus::Incorrect, "Volatile memory access mismatch", std::move(cex), elapsed()};
+    }
+    solver.pop();
+    if (rVol == Z3_L_UNDEF)
+      return {VerifyStatus::Unknown, "Solver unknown on volatile accesses: " + solver.reasonUnknown(), {}, elapsed()};
   }
 
   return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};

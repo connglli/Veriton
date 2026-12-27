@@ -1655,7 +1655,9 @@ bool SymbolicExecutor::execOp(Operation &op,
       }
       Z3Expr active = pathCond.land(m);
       st_.addUB(active.land(ep.np.lnot()));
-      Elem loaded = st_.loadBytes(ep.val, nbytes, ety, active);
+      Elem loaded = o.getIsVolatile()
+                        ? st_.loadVolatileBytes(ep.val, nbytes, ety, active)
+                        : st_.loadBytes(ep.val, nbytes, ety, active);
       if (maskT) {
         Elem fb = otherT ? otherT->elems[i] : Elem{defaultScalarVal(ctx, ety, st_.mem.ptrBits()), ctx.boolVal(false)};
         out.elems.push_back(iteElem(ctx, m, loaded, fb));
@@ -1874,7 +1876,57 @@ bool SymbolicExecutor::execOp(Operation &op,
       Z3Expr newNp = (o.getAtomicRmwOp() == triton::RMWOp::XCHG) ? ev.np : old.np.land(ev.np);
       std::optional<Z3Expr> newRB = (o.getAtomicRmwOp() == triton::RMWOp::XCHG) ? ev.rawBits : std::nullopt;
       st_.storeBytes(ep.val, Elem{nv, newNp, newRB, std::nullopt}, ety, active);
-      out.elems.push_back(maskT ? iteElem(ctx, m, old, Elem{defaultScalarVal(ctx, ety), ctx.boolVal(false)}) : old);
+      out.elems.push_back(maskT ? iteElem(ctx, m, old, Elem{defaultScalarVal(ctx, ety, st_.mem.ptrBits()), ctx.boolVal(false)}) : old);
+    }
+    setRes(0, std::move(out));
+    return true;
+  }
+
+  if (auto o = dyn_cast<triton::AtomicLoadOp>(op)) {
+    const auto &ptrT = std::get<TensorVal>(env[o.getPtr()]);
+    const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(env[o.getMask()]) : nullptr;
+    Type rty = o.getType();
+    Type ety = getElemType(rty);
+    unsigned nbytes = mlirScalarByteWidth(ety);
+    TensorVal out{getShapeVec(rty), ety, {}};
+    out.elems.reserve(ptrT.numel());
+    for (size_t i = 0; i < ptrT.numel(); ++i) {
+      const Elem &ep = ptrT.elems[i];
+      Z3Expr m = ctx.boolVal(true);
+      if (maskT) {
+        st_.addUB(pathCond.land(maskT->elems[i].np.lnot()));
+        m = maskT->elems[i].val.eq(ctx.bvVal(1, 1));
+      }
+      Z3Expr active = pathCond.land(m);
+      st_.addUB(active.land(ep.np.lnot()));
+      Elem loaded = st_.loadBytes(ep.val, nbytes, ety, active);
+      if (maskT)
+        out.elems.push_back(iteElem(ctx, m, loaded, Elem{defaultScalarVal(ctx, ety, st_.mem.ptrBits()), ctx.boolVal(false)}));
+      else
+        out.elems.push_back(loaded);
+    }
+    setRes(0, std::move(out));
+    return true;
+  }
+
+  if (auto o = dyn_cast<triton::AtomicCASOp>(op)) {
+    const auto &ptrT = std::get<TensorVal>(env[o.getPtr()]);
+    const auto &cmpT = std::get<TensorVal>(env[o.getCmp()]);
+    const auto &valT = std::get<TensorVal>(env[o.getVal()]);
+    Type ety = valT.elemType;
+    unsigned nbytes = mlirScalarByteWidth(ety);
+    TensorVal out{valT.shape, ety, {}};
+    out.elems.reserve(ptrT.numel());
+    for (size_t i = 0; i < ptrT.numel(); ++i) {
+      const Elem &ep = ptrT.elems[i];
+      const Elem &ec = cmpT.elems[i];
+      const Elem &ev = valT.elems[i];
+      st_.addUB(pathCond.land(ep.np.lnot().lor(ec.np.lnot())));
+      Elem old = st_.loadBytes(ep.val, nbytes, ety, pathCond);
+      st_.addUB(pathCond.land(old.np.lnot()));
+      Z3Expr doSwap = elemToBV(ctx, old).eq(elemToBV(ctx, ec));
+      st_.storeBytes(ep.val, ev, ety, pathCond.land(doSwap));
+      out.elems.push_back(old);
     }
     setRes(0, std::move(out));
     return true;

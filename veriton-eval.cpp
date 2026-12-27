@@ -299,6 +299,13 @@ static CTensor parseArgTensor(const std::string &raw, Type ty) {
   return out;
 }
 
+struct CVolEvent {
+  uint64_t addr = 0;
+  unsigned nbytes = 0;
+  bool operator==(const CVolEvent &o) const { return addr == o.addr && nbytes == o.nbytes; }
+  bool operator!=(const CVolEvent &o) const { return !(*this == o); }
+};
+
 struct EvalState {
   unsigned maxUnroll = 16;
   bool ub = false;
@@ -309,6 +316,7 @@ struct EvalState {
   std::unordered_map<uint64_t, std::pair<bool, uint8_t>> mem; // addr -> (poison, byte)
   std::set<uint64_t> readAddrs;
   std::set<uint64_t> writeAddrs;
+  std::vector<CVolEvent> volEvents;
   std::map<int, CSharedBuf> smem;
   int nextBuf = 0;
   std::vector<CPendingAsync> curAsync;
@@ -342,6 +350,15 @@ struct EvalState {
     }
     if (anyPoison) return CElem{true, 0};
     return CElem{false, maskU(raw, bitWidthOf(ety))};
+  }
+
+  CElem loadVolatileBytes(uint64_t addr, unsigned nb, Type ety) {
+    for (unsigned k = 0; k < nb; ++k)
+      readAddrs.insert(addr + k);
+    size_t seqIdx = volEvents.size();
+    volEvents.push_back(CVolEvent{addr, nb});
+    uint64_t h = (seqIdx + 1) * 0x9e3779b97f4a7c15ULL ^ (addr * 0xbf58476d1ce4e5b9ULL);
+    return CElem{false, maskU(h, bitWidthOf(ety))};
   }
 
   void storeBytes(uint64_t addr, const CElem &e, Type ety) {
@@ -1375,7 +1392,9 @@ private:
         }
         if (m) {
           if (pt.elems[i].poison) { st_.setUB("load poison ptr"); return true; }
-          out.elems.push_back(st_.loadBytes(pt.elems[i].bits, nb, ety));
+          out.elems.push_back(o.getIsVolatile()
+                                  ? st_.loadVolatileBytes(pt.elems[i].bits, nb, ety)
+                                  : st_.loadBytes(pt.elems[i].bits, nb, ety));
         } else {
           out.elems.push_back(ot ? ot->elems[i] : CElem{true, 0});
         }
@@ -1456,6 +1475,53 @@ private:
         } else {
           out.elems.push_back({true, 0});
         }
+      }
+      setR(0, std::move(out));
+      return true;
+    }
+
+    if (auto o = dyn_cast<triton::AtomicLoadOp>(op)) {
+      const auto &pt = std::get<CTensor>(env[o.getPtr()]);
+      const CTensor *mt = o.getMask() ? &std::get<CTensor>(env[o.getMask()]) : nullptr;
+      Type rty = o.getType(), ety = getElemTy(rty);
+      unsigned nb = byteWidthOf(ety);
+      CTensor out{getShape(rty), ety, {}};
+      for (size_t i = 0; i < pt.elems.size(); ++i) {
+        bool m = true;
+        if (mt) {
+          if (mt->elems[i].poison) { st_.setUB("atomic_load poison mask"); return true; }
+          m = (mt->elems[i].bits & 1) != 0;
+        }
+        if (m) {
+          if (pt.elems[i].poison) { st_.setUB("atomic_load poison ptr"); return true; }
+          out.elems.push_back(st_.loadBytes(pt.elems[i].bits, nb, ety));
+        } else {
+          out.elems.push_back({true, 0});
+        }
+      }
+      setR(0, std::move(out));
+      return true;
+    }
+
+    if (auto o = dyn_cast<triton::AtomicCASOp>(op)) {
+      const auto &pt = std::get<CTensor>(env[o.getPtr()]);
+      const auto &ct = std::get<CTensor>(env[o.getCmp()]);
+      const auto &vt = std::get<CTensor>(env[o.getVal()]);
+      unsigned nb = byteWidthOf(vt.elemTy), bw = bitWidthOf(vt.elemTy);
+      CTensor out{vt.shape, vt.elemTy, {}};
+      for (size_t i = 0; i < pt.elems.size(); ++i) {
+        if (pt.elems[i].poison || ct.elems[i].poison) {
+          st_.setUB("atomic_cas poison ptr/cmp");
+          return true;
+        }
+        CElem old = st_.loadBytes(pt.elems[i].bits, nb, vt.elemTy);
+        if (old.poison) {
+          st_.setUB("atomic_cas poison mem");
+          return true;
+        }
+        if (maskU(old.bits, bw) == maskU(ct.elems[i].bits, bw))
+          st_.storeBytes(pt.elems[i].bits, vt.elems[i], vt.elemTy);
+        out.elems.push_back(old);
       }
       setR(0, std::move(out));
       return true;
@@ -1997,6 +2063,11 @@ static int comparePair(Operation *sf, Operation *tf,
                    << llvm::format_hex_no_prefix(a, 1) << " never written by src\n";
       return 1;
     }
+  }
+  if (sSt.volEvents != tSt.volEvents) {
+    llvm::outs() << "CONFIRMED_VOLATILE: src events=" << sSt.volEvents.size()
+                 << " != tgt events=" << tSt.volEvents.size() << "\n";
+    return 1;
   }
   return 0;
 }

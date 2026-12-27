@@ -58,6 +58,9 @@ public:
   Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy, const Z3Expr &active) {
     return mem.loadBytes(addr, nbytes, elemTy, active, ub);
   }
+  Elem loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy, const Z3Expr &active) {
+    return mem.loadVolatileBytes(addr, nbytes, elemTy, active, ub);
+  }
   void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy, const Z3Expr &active) {
     mem.storeBytes(addr, e, elemTy, active, ub);
   }

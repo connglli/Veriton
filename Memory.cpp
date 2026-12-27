@@ -238,6 +238,26 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
         if (isa<FloatType>(ety))
           needsFPRawBits = true;
         mergeGcd(mlirScalarByteWidth(ety));
+      } else if (auto o = dyn_cast<triton::AtomicLoadOp>(op)) {
+        hasGlobalMemOp = true;
+        Type ety = getElemType(o.getType());
+        if (isa<triton::PointerType>(ety)) {
+          unsafeGranPtrOrigin = true;
+          ptrEscapes = true;
+          return;
+        }
+        mergeGcd(mlirScalarByteWidth(ety));
+      } else if (auto o = dyn_cast<triton::AtomicCASOp>(op)) {
+        hasGlobalMemOp = true;
+        Type ety = getElemType(o.getVal().getType());
+        if (isa<triton::PointerType>(ety)) {
+          unsafeGranPtrOrigin = true;
+          ptrEscapes = true;
+          return;
+        }
+        if (isa<FloatType>(ety))
+          needsFPRawBits = true;
+        mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::gpu::AsyncCopyGlobalToLocalOp>(op)) {
         hasGlobalMemOp = true;
         auto mdTy = cast<triton::gpu::MemDescType>(o.getResult().getType());
@@ -409,6 +429,7 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
       granularity(cfg.granularity ? cfg.granularity : 1u),
       granShift(static_cast<unsigned>(std::countr_zero(granularity))),
       ptrBits(cfg.ptrBits ? cfg.ptrBits : 64u),
+      allowPoisonInput(cfg.allowPoisonInput),
       initMemNpAllTrue(!cfg.allowPoisonInput),
       trackFPRawBits(cfg.trackFPRawBits) {
   assert((granularity & (granularity - 1)) == 0 && granularity <= 8);
@@ -423,6 +444,28 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
                   : ctx.constArray(slotSort, ctx.boolVal(true));
   validRead = ctx.constVar("valid_read", ctx.arraySort(slotSort, bSort));
   validWrite = ctx.constVar("valid_write", ctx.arraySort(slotSort, bSort));
+}
+
+Elem GlobalMemEnv::getVolatileRead(size_t seqIdx, Type elemTy) {
+  auto sortOpt = mlirScalarToZ3Sort(ctx, elemTy, ptrBits);
+  assert(sortOpt.has_value());
+  std::string keyTy = std::to_string(reinterpret_cast<uintptr_t>(sortOpt->raw()));
+  auto key = std::make_pair(seqIdx, keyTy);
+  auto it = volatileReads.find(key);
+  if (it != volatileReads.end())
+    return it->second;
+  std::string nm = "vol_read_" + std::to_string(seqIdx);
+  Z3Expr np = allowPoisonInput ? ctx.constVar(nm + "_np", ctx.boolSort()) : ctx.boolVal(true);
+  Elem res;
+  if (sortOpt->isFP() && trackFPRawBits) {
+    unsigned bw = mlirScalarBitWidth(elemTy);
+    Z3Expr rawBV = ctx.constVar(nm + "_bits", ctx.bvSort(bw));
+    res = Elem{ctx.fpFromBV(rawBV, *sortOpt), np, rawBV, std::nullopt};
+  } else {
+    res = Elem{ctx.constVar(nm, *sortOpt), np};
+  }
+  volatileReads.emplace(std::move(key), res);
+  return res;
 }
 
 MemoryState::MemoryState(GlobalMemEnv &env)
@@ -477,6 +520,29 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
   if (bits < nbytes * 8)
     rawBV = rawBV.extract(bits - 1, 0);
   return Elem{rawBV, allNp};
+}
+
+Elem MemoryState::loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
+                                    const Z3Expr &active, Z3Expr &ubOut) {
+  if (active.isFalse())
+    return Elem{defaultScalarVal(ctx(), elemTy, env_.ptrBits), ctx().boolVal(false)};
+  unsigned G = env_.granularity;
+  unsigned s = env_.granShift;
+  unsigned pbw = env_.ptrBits;
+  unsigned slotBits = pbw - s;
+  assert(nbytes % G == 0 && "volatile load byte width must be a multiple of memory granularity");
+  unsigned nSlots = nbytes / G;
+  Z3Expr baseSlot = (s == 0) ? addr : addr.extract(pbw - 1, s);
+  std::vector<Z3Expr> valids;
+  valids.reserve(nSlots);
+  for (unsigned k = 0; k < nSlots; ++k) {
+    Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
+    valids.push_back(env_.validRead.select(slot));
+  }
+  recordUB(ctx(), ubOut, active.land(ctx().mkAnd(valids).lnot()));
+  size_t seqIdx = volatileEvents_.size();
+  volatileEvents_.push_back(VolatileEvent{active, addr, nbytes});
+  return env_.getVolatileRead(seqIdx, elemTy);
 }
 
 void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
@@ -550,6 +616,30 @@ MemoryRefinementQuery MemoryState::buildGlobalRefinementMismatch(const MemorySta
   q.tgtNp = tgt.memNpAllTrue_ ? ctx().boolVal(true) : tgt.memNp_.select(probeSlot);
   q.mismatchCond = ctx().mkOr(writtenConds).land(srcNp).land(q.tgtNp.lnot().lor(q.srcByte.ne(q.tgtByte)));
   return q;
+}
+
+Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
+  if (volatileEvents_.empty() && tgt.volatileEvents_.empty())
+    return ctx().boolVal(false);
+  size_t maxN = std::max(volatileEvents_.size(), tgt.volatileEvents_.size());
+  std::vector<Z3Expr> viols;
+  viols.reserve(maxN);
+  for (size_t i = 0; i < maxN; ++i) {
+    if (i >= volatileEvents_.size()) {
+      viols.push_back(tgt.volatileEvents_[i].active);
+    } else if (i >= tgt.volatileEvents_.size()) {
+      viols.push_back(volatileEvents_[i].active);
+    } else {
+      const auto &s = volatileEvents_[i];
+      const auto &t = tgt.volatileEvents_[i];
+      Z3Expr actDiff = s.active.ne(t.active);
+      Z3Expr detDiff = (s.nbytes != t.nbytes)
+                           ? s.active
+                           : s.active.land(s.addr.ne(t.addr));
+      viols.push_back(actDiff.lor(detDiff));
+    }
+  }
+  return ctx().mkOr(viols);
 }
 
 // ---- Control-flow snapshot / restore / conditional merge ----
