@@ -56,7 +56,14 @@ inline bool fmfViol(mlir::arith::FastMathFlags fmf, const llvm::APFloat &f) {
   return false;
 }
 
-std::vector<int64_t> resolveMD(const CMemDesc &md);
+inline bool hasApproxFMF(mlir::arith::FastMathFlags fmf) {
+  return mlir::arith::bitEnumContainsAny(
+      fmf, mlir::arith::FastMathFlags::reassoc |
+               mlir::arith::FastMathFlags::arcp |
+               mlir::arith::FastMathFlags::afn);
+}
+
+std::optional<std::vector<int64_t>> resolveMD(const CMemDesc &md);
 
 struct EvalContext {
   ConcreteExec &exec;
@@ -116,6 +123,8 @@ struct EvalContext {
 
   template <typename Fn>
   bool runFPBin(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+    if (hasApproxFMF(fmf))
+      st.approxHit = true;
     const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
     const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
@@ -141,6 +150,8 @@ struct EvalContext {
 
   template <typename Fn>
   bool runFPMinMax(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+    if (hasApproxFMF(fmf))
+      st.approxHit = true;
     const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
     const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);

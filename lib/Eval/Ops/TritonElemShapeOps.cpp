@@ -210,6 +210,8 @@ template <> struct OpEval<triton::BroadcastOp> {
 template <> struct OpEval<triton::ReshapeOp> {
   static bool eval(triton::ReshapeOp o, EvalContext &ec) {
     const auto &a = std::get<CTensor>(ec.env[o.getSrc()]);
+    if (auto ar = o->getAttrOfType<BoolAttr>("allow_reorder"); ar && ar.getValue())
+      ec.st.approxHit = true;
     ec.setR(*o, 0, CTensor{getShapeVec(o.getType()), a.elemTy, a.elems});
     return true;
   }

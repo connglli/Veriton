@@ -267,10 +267,11 @@ template <> struct OpEval<triton::DescriptorGatherOp> {
       padElem = CElem{false, fromAPF(llvm::APFloat::getNaN(fpSem(ety)))};
     CTensor out{bsh, ety, {}};
     out.elems.reserve(static_cast<size_t>(bsh[0] * bsh[1]));
+    unsigned xbw = mlirScalarBitWidth(xOffT.elemTy);
     for (int64_t r = 0; r < bsh[0]; ++r) {
       CElem xe = xOffT.elems[static_cast<size_t>(r)];
       if (xe.poison) { ec.st.setUB("descriptor_gather poison x_offset"); return true; }
-      int64_t off0 = toS(xe.bits, 32);
+      int64_t off0 = toS(xe.bits, xbw);
       bool rowOk = (off0 >= 0 && off0 < shape0);
       for (int64_t c = 0; c < bsh[1]; ++c) {
         int64_t off1 = y64 + c;
@@ -300,10 +301,11 @@ template <> struct OpEval<triton::DescriptorScatterOp> {
     int64_t shape1 = static_cast<int64_t>(maskU(td.shape[1].bits, 32));
     int64_t y64 = toS(yOffE.bits, 32);
     bool strideBad = td.base.poison || td.strides[0].poison || td.strides[1].poison;
+    unsigned xbw = mlirScalarBitWidth(xOffT.elemTy);
     for (int64_t r = 0; r < bsh[0]; ++r) {
       CElem xe = xOffT.elems[static_cast<size_t>(r)];
       if (xe.poison) { ec.st.setUB("descriptor_scatter poison x_offset"); return true; }
-      int64_t off0 = toS(xe.bits, 32);
+      int64_t off0 = toS(xe.bits, xbw);
       bool rowOk = (off0 >= 0 && off0 < shape0);
       for (int64_t c = 0; c < bsh[1]; ++c) {
         int64_t off1 = y64 + c;

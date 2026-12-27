@@ -223,9 +223,13 @@ bool EvalState::hasPendingWrite(int bid) const {
   return false;
 }
 
-std::vector<int64_t> resolveMD(const CMemDesc &md) {
+std::optional<std::vector<int64_t>> resolveMD(const CMemDesc &md) {
   size_t n = numelFromShape(md.shape);
   size_t br = md.baseShape.size();
+  if (md.prefix.size() + md.shape.size() != br)
+    return std::nullopt;
+  if (!md.perm.empty() && md.perm.size() != md.shape.size())
+    return std::nullopt;
   llvm::SmallVector<int64_t, 4> strides(br, 1);
   for (int d = static_cast<int>(br) - 2; d >= 0; --d)
     strides[d] = strides[d + 1] * md.baseShape[d + 1];
@@ -245,10 +249,14 @@ std::vector<int64_t> resolveMD(const CMemDesc &md) {
       int64_t off = (d < md.offsets.size()) ? md.offsets[d] : 0;
       full.push_back(vc[d] + off);
     }
+    bool oob = false;
     int64_t idx = 0;
-    for (size_t d = 0; d < br; ++d)
+    for (size_t d = 0; d < br; ++d) {
+      if (full[d] < 0 || full[d] >= md.baseShape[d])
+        oob = true;
       idx += full[d] * strides[d];
-    out.push_back(idx);
+    }
+    out.push_back(oob ? -1 : idx);
   }
   return out;
 }

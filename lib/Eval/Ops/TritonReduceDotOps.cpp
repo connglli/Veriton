@@ -11,6 +11,8 @@ template <> struct OpEval<triton::DotOp> {
     const auto &a = std::get<CTensor>(ec.env[o.getA()]);
     const auto &b = std::get<CTensor>(ec.env[o.getB()]);
     const auto &c = std::get<CTensor>(ec.env[o.getC()]);
+    if (o.getInputPrecision() != triton::InputPrecision::IEEE)
+      ec.st.approxHit = true;
     int64_t batch = 1, M = 0, K = 0, N = 0;
     if (a.shape.size() == 2) { M = a.shape[0]; K = a.shape[1]; N = b.shape[1]; }
     else if (a.shape.size() == 3) { batch = a.shape[0]; M = a.shape[1]; K = a.shape[2]; N = b.shape[2]; }

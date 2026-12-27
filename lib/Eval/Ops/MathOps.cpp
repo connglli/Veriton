@@ -12,6 +12,8 @@ namespace {
 
 static bool evalFPRound(Operation &op, EvalContext &ec, arith::FastMathFlags fmf,
                         llvm::APFloat::roundingMode rm) {
+  if (hasApproxFMF(fmf))
+    ec.st.approxHit = true;
   const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
   CTensor out{a.shape, a.elemTy, {}};
@@ -30,6 +32,8 @@ static bool evalFPRound(Operation &op, EvalContext &ec, arith::FastMathFlags fmf
 
 static bool evalUnaryDoubleMath(Operation &op, EvalContext &ec, double (*fn)(double),
                                 arith::FastMathFlags fmf = arith::FastMathFlags::none) {
+  if (hasApproxFMF(fmf))
+    ec.st.approxHit = true;
   const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
@@ -71,6 +75,8 @@ template <> struct OpEval<math::AbsFOp> {
   static bool eval(math::AbsFOp o, EvalContext &ec) {
     const auto &a = std::get<CTensor>(ec.env[o.getOperand()]);
     auto fmf = o.getFastmath();
+    if (hasApproxFMF(fmf))
+      ec.st.approxHit = true;
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     CTensor out{a.shape, a.elemTy, {}};
     for (const auto &e : a.elems) {
@@ -91,6 +97,8 @@ template <> struct OpEval<math::FmaOp> {
     const auto &b = std::get<CTensor>(ec.env[o.getB()]);
     const auto &c = std::get<CTensor>(ec.env[o.getC()]);
     auto fmf = o.getFastmath();
+    if (hasApproxFMF(fmf))
+      ec.st.approxHit = true;
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     auto rm = llvm::APFloat::rmNearestTiesToEven;
     if (auto rmode = o.getRoundingmode()) {
@@ -125,6 +133,8 @@ template <> struct OpEval<math::SqrtOp> {
     const auto &a = std::get<CTensor>(ec.env[o.getOperand()]);
     Type dstEt = getElemType(o.getType());
     auto fmf = o.getFastmath();
+    if (hasApproxFMF(fmf))
+      ec.st.approxHit = true;
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     CTensor out{a.shape, dstEt, {}};
     for (const auto &e : a.elems) {
@@ -170,6 +180,8 @@ template <> struct OpEval<math::CopySignOp> {
     const auto &a = std::get<CTensor>(ec.env[o.getLhs()]);
     const auto &b = std::get<CTensor>(ec.env[o.getRhs()]);
     auto fmf = o.getFastmath();
+    if (hasApproxFMF(fmf))
+      ec.st.approxHit = true;
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     CTensor out{a.shape, a.elemTy, {}};
     for (size_t i = 0; i < a.elems.size(); ++i) {

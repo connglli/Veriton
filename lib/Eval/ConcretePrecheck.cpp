@@ -149,12 +149,22 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
     if (!ConcreteExec(sSt).execFunc(srcFunc, args, sRets) ||
         !ConcreteExec(tSt).execFunc(tgtFunc, args, tRets))
       return {};
+    if (sSt.approxHit || tSt.approxHit)
+      return {};
     if (sSt.boundHit || tSt.boundHit || sSt.ub)
       continue;
 
     if (tSt.ub)
       return {true, "Source is more defined than target (target triggered UB)",
               buildCexMap(args, sRets, tRets)};
+    for (uint64_t a : tSt.readAddrs)
+      if (!sSt.readAddrs.count(a))
+        return {true, "Source is more defined than target (target triggered UB)",
+                buildCexMap(args, sRets, tRets)};
+    for (uint64_t a : tSt.writeAddrs)
+      if (!sSt.writeAddrs.count(a))
+        return {true, "Source is more defined than target (target triggered UB)",
+                buildCexMap(args, sRets, tRets)};
 
     bool anyPoisonViol = false;
     bool anyValViol = false;
@@ -179,14 +189,6 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
       return {true, "Value mismatch", buildCexMap(args, sRets, tRets)};
 
     if (checkMemory) {
-      for (uint64_t a : tSt.readAddrs)
-        if (!sSt.readAddrs.count(a))
-          return {true, "Source is more defined than target (target triggered UB)",
-                  buildCexMap(args, sRets, tRets)};
-      for (uint64_t a : tSt.writeAddrs)
-        if (!sSt.writeAddrs.count(a))
-          return {true, "Source is more defined than target (target triggered UB)",
-                  buildCexMap(args, sRets, tRets)};
       std::set<uint64_t> allW = sSt.writeAddrs;
       allW.insert(tSt.writeAddrs.begin(), tSt.writeAddrs.end());
       for (uint64_t a : allW) {

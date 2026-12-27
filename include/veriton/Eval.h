@@ -90,6 +90,7 @@ struct EvalState {
   bool ub = false;
   std::string ubReason;
   bool boundHit = false;
+  bool approxHit = false;
   std::string err;
 
   std::unordered_map<uint64_t, std::pair<bool, uint8_t>> mem; // addr -> (poison, byte)

@@ -38,6 +38,8 @@ static bool evalIntWidthCast(Operation &op, EvalContext &ec, bool isU,
 }
 
 static bool evalFPWidthCast(Operation &op, EvalContext &ec, arith::FastMathFlags fmf) {
+  if (hasApproxFMF(fmf))
+    ec.st.approxHit = true;
   const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
@@ -142,6 +144,8 @@ template <> struct OpEval<arith::NegFOp> {
   static bool eval(arith::NegFOp o, EvalContext &ec) {
     const auto &a = std::get<CTensor>(ec.env[o.getOperand()]);
     auto fmf = o.getFastmath();
+    if (hasApproxFMF(fmf))
+      ec.st.approxHit = true;
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     CTensor out{a.shape, a.elemTy, {}};
     for (const auto &e : a.elems) {
@@ -162,6 +166,8 @@ template <> struct OpEval<arith::CmpFOp> {
     const auto &a = std::get<CTensor>(ec.env[o.getLhs()]);
     const auto &b = std::get<CTensor>(ec.env[o.getRhs()]);
     auto fmf = o.getFastmath();
+    if (hasApproxFMF(fmf))
+      ec.st.approxHit = true;
     CTensor out{a.shape, getElemType(o.getType()), {}};
     for (size_t i = 0; i < a.elems.size(); ++i) {
       if (a.elems[i].poison || b.elems[i].poison) { out.elems.push_back({true, 0}); continue; }

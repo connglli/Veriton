@@ -146,6 +146,11 @@ static int comparePair(Operation *sf, Operation *tf,
         std::holds_alternative<veriton::CTensor>(tRets[i])) {
       const auto &sr = std::get<veriton::CTensor>(sRets[i]);
       const auto &tr = std::get<veriton::CTensor>(tRets[i]);
+      if (sr.elems.size() != tr.elems.size()) {
+        llvm::outs() << "CONFIRMED_VAL: ret[" << i << "] size mismatch: src="
+                     << sr.elems.size() << " != tgt=" << tr.elems.size() << "\n";
+        return 1;
+      }
       for (size_t k = 0; k < sr.elems.size(); ++k) {
         if (!veriton::elemRefines(sr.elems[k], tr.elems[k], sr.elemTy)) {
           llvm::outs() << "CONFIRMED_VAL: ret[" << i << "][" << k << "]: src="
@@ -154,6 +159,21 @@ static int comparePair(Operation *sf, Operation *tf,
           return 1;
         }
       }
+    }
+  }
+
+  for (uint64_t a : tSt.readAddrs) {
+    if (!sSt.readAddrs.count(a)) {
+      llvm::outs() << "CONFIRMED_OOB_READ_UB: tgt read addr 0x"
+                   << llvm::format_hex_no_prefix(a, 1) << " never read by src\n";
+      return 1;
+    }
+  }
+  for (uint64_t a : tSt.writeAddrs) {
+    if (!sSt.writeAddrs.count(a)) {
+      llvm::outs() << "CONFIRMED_OOB_WRITE_UB: tgt wrote addr 0x"
+                   << llvm::format_hex_no_prefix(a, 1) << " never written by src\n";
+      return 1;
     }
   }
 
@@ -170,21 +190,6 @@ static int comparePair(Operation *sf, Operation *tf,
       llvm::outs() << "CONFIRMED_MEM: addr=0x" << llvm::format_hex_no_prefix(a, 1)
                    << " src=0x" << llvm::format_hex_no_prefix(sb, 2)
                    << " != tgt=" << (tp ? std::string("poison") : ("0x" + llvm::utohexstr(tb))) << "\n";
-      return 1;
-    }
-  }
-
-  for (uint64_t a : tSt.readAddrs) {
-    if (!sSt.readAddrs.count(a)) {
-      llvm::outs() << "CONFIRMED_OOB_READ_UB: tgt read addr 0x"
-                   << llvm::format_hex_no_prefix(a, 1) << " never read by src\n";
-      return 1;
-    }
-  }
-  for (uint64_t a : tSt.writeAddrs) {
-    if (!sSt.writeAddrs.count(a)) {
-      llvm::outs() << "CONFIRMED_OOB_WRITE_UB: tgt wrote addr 0x"
-                   << llvm::format_hex_no_prefix(a, 1) << " never written by src\n";
       return 1;
     }
   }
