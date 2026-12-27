@@ -135,6 +135,26 @@ template <> struct OpSMT<triton::gpu::MemDescTransOp> {
   }
 };
 
+template <> struct OpSMT<triton::gpu::MemDescReshapeOp> {
+  static bool toSMT(triton::gpu::MemDescReshapeOp o, ExecContext &ec) {
+    const auto &md = std::get<MemDescVal>(ec.env[o.getSrc()]);
+    if (!md.perm.empty() || !md.subviewOffsets.empty()) {
+      ec.st.errorMsg = "Unsupported ttg.memdesc_reshape on transposed/subsliced view";
+      return false;
+    }
+    MemDescVal out = md;
+    auto newShape = getShapeVec(o.getType());
+    llvm::SmallVector<int64_t, 4> newBase;
+    for (size_t i = 0; i < md.prefixIndices.size() && i < md.baseShape.size(); ++i)
+      newBase.push_back(md.baseShape[i]);
+    newBase.append(newShape.begin(), newShape.end());
+    out.shape = std::move(newShape);
+    out.baseShape = std::move(newBase);
+    ec.setRes(*o, 0, std::move(out));
+    return true;
+  }
+};
+
 template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
   static bool toSMT(triton::gpu::AsyncCopyGlobalToLocalOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
@@ -421,6 +441,7 @@ void registerGpuSMTOps(SMTOpRegistry &reg) {
   reg.add<triton::gpu::MemDescIndexOp>();
   reg.add<triton::gpu::MemDescSubsliceOp>();
   reg.add<triton::gpu::MemDescTransOp>();
+  reg.add<triton::gpu::MemDescReshapeOp>();
   reg.add<triton::gpu::AsyncCopyGlobalToLocalOp>();
   reg.add<triton::gpu::AsyncCommitGroupOp>();
   reg.add<triton::gpu::AsyncWaitOp>();

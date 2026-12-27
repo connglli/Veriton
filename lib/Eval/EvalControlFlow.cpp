@@ -3,6 +3,8 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 using namespace mlir;
@@ -13,13 +15,20 @@ bool ConcreteExec::execFunc(Operation *fn, const std::vector<CVal> &args,
                             std::vector<CVal> &rets,
                             llvm::DenseMap<Value, CVal> *rec) {
   Region &body = fn->getRegion(0);
-  Block *cur = &body.front();
+  Block &entry = body.front();
   llvm::DenseMap<Value, CVal> env;
-  for (size_t i = 0; i < cur->getNumArguments() && i < args.size(); ++i) {
-    env[cur->getArgument(i)] = args[i];
+  for (size_t i = 0; i < entry.getNumArguments() && i < args.size(); ++i) {
+    env[entry.getArgument(i)] = args[i];
     if (rec)
-      (*rec)[cur->getArgument(i)] = args[i];
+      (*rec)[entry.getArgument(i)] = args[i];
   }
+  return execRegion(body, std::move(env), rets, rec);
+}
+
+bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env,
+                              std::vector<CVal> &rets,
+                              llvm::DenseMap<Value, CVal> *rec) {
+  Block *cur = &reg.front();
   unsigned steps = 0;
   while (cur) {
     if (++steps > st_.maxUnroll * 4 + 32) {
@@ -233,10 +242,73 @@ template <> struct OpEval<scf::WhileOp> {
   static bool eval(scf::WhileOp o, EvalContext &ec) { return ec.execStructuredCF(*o); }
 };
 
+template <> struct OpEval<scf::ExecuteRegionOp> {
+  static bool eval(scf::ExecuteRegionOp o, EvalContext &ec) {
+    Region &reg = o.getRegion();
+    if (reg.empty())
+      return true;
+    std::vector<CVal> rets;
+    if (!ec.execRegion(reg, ec.env, rets))
+      return false;
+    if (ec.st.ub || ec.st.boundHit)
+      return true;
+    for (unsigned i = 0; i < o.getNumResults() && i < rets.size(); ++i)
+      ec.setR(*o, i, rets[i]);
+    return true;
+  }
+};
+
+static bool evalCallOp(Operation &op, StringRef calleeName, ValueRange operands,
+                       EvalContext &ec) {
+  ModuleOp mod = op.getParentOfType<ModuleOp>();
+  if (!mod) { ec.st.err = "Call op outside module"; return false; }
+  auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName);
+  if (!callee || callee.isExternal() || callee->getNumRegions() == 0 ||
+      callee->getRegion(0).empty()) {
+    ec.st.err = "Unsupported call to external function @" + calleeName.str();
+    return false;
+  }
+  if (ec.st.callDepth >= 8) {
+    ec.st.boundHit = true;
+    return true;
+  }
+  Region &body = callee->getRegion(0);
+  Block &entry = body.front();
+  llvm::DenseMap<Value, CVal> callEnv;
+  for (size_t i = 0; i < entry.getNumArguments() && i < operands.size(); ++i)
+    callEnv[entry.getArgument(i)] = ec.env[operands[i]];
+  ++ec.st.callDepth;
+  std::vector<CVal> rets;
+  bool ok = ec.execRegion(body, std::move(callEnv), rets);
+  --ec.st.callDepth;
+  if (!ok)
+    return false;
+  if (ec.st.ub || ec.st.boundHit)
+    return true;
+  for (unsigned i = 0; i < op.getNumResults() && i < rets.size(); ++i)
+    ec.setR(op, i, rets[i]);
+  return true;
+}
+
+template <> struct OpEval<triton::CallOp> {
+  static bool eval(triton::CallOp o, EvalContext &ec) {
+    return evalCallOp(*o, o.getCallee(), o.getOperands(), ec);
+  }
+};
+
+template <> struct OpEval<func::CallOp> {
+  static bool eval(func::CallOp o, EvalContext &ec) {
+    return evalCallOp(*o, o.getCallee(), o.getOperands(), ec);
+  }
+};
+
 void registerControlFlowEvalOps(EvalOpRegistry &reg) {
   reg.add<scf::IfOp>();
   reg.add<scf::ForOp>();
   reg.add<scf::WhileOp>();
+  reg.add<scf::ExecuteRegionOp>();
+  reg.add<triton::CallOp>();
+  reg.add<func::CallOp>();
   reg.addTerminator<cf::BranchOp>();
   reg.addTerminator<cf::CondBranchOp>();
   reg.addTerminator<func::ReturnOp>();

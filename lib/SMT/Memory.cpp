@@ -1,8 +1,10 @@
 #include "veriton/Memory.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
@@ -10,6 +12,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include <algorithm>
 #include <bit>
@@ -181,7 +184,30 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
   __uint128_t maxFuncDisp = 0;
   uint64_t maxPtrDiv = 1;
 
-  for (Operation *fn : funcs) {
+  // Expand transitively across intra-module tt.call / func.call callees so
+  // memory ops, pointer escapes, and FP bitcasts in helpers are analyzed.
+  llvm::SmallVector<Operation *, 8> allFuncs(funcs.begin(), funcs.end());
+  llvm::SmallPtrSet<Operation *, 8> seenFuncs(funcs.begin(), funcs.end());
+  for (size_t idx = 0; idx < allFuncs.size(); ++idx) {
+    Operation *fn = allFuncs[idx];
+    if (!fn) continue;
+    ModuleOp mod = fn->getParentOfType<ModuleOp>();
+    if (!mod) continue;
+    fn->walk([&](Operation *op) {
+      StringRef callee;
+      if (auto c = dyn_cast<triton::CallOp>(op)) callee = c.getCallee();
+      else if (auto c = dyn_cast<func::CallOp>(op)) callee = c.getCallee();
+      else return;
+      if (auto cf = mod.lookupSymbol<FunctionOpInterface>(callee)) {
+        if (!cf.isExternal() && seenFuncs.insert(cf.getOperation()).second)
+          allFuncs.push_back(cf.getOperation());
+      } else {
+        ptrEscapes = true;
+      }
+    });
+  }
+
+  for (Operation *fn : allFuncs) {
     if (!fn)
       continue;
     auto fi = dyn_cast<FunctionOpInterface>(fn);

@@ -86,6 +86,7 @@ struct CVolEvent {
 
 struct EvalState {
   unsigned maxUnroll = 8;
+  unsigned callDepth = 0;
   bool ub = false;
   std::string ubReason;
   bool boundHit = false;
@@ -141,6 +142,10 @@ public:
   bool execFunc(mlir::Operation *fn, const std::vector<CVal> &args,
                 std::vector<CVal> &rets,
                 llvm::DenseMap<mlir::Value, CVal> *rec = nullptr);
+
+  bool execRegion(mlir::Region &reg, llvm::DenseMap<mlir::Value, CVal> initEnv,
+                  std::vector<CVal> &rets,
+                  llvm::DenseMap<mlir::Value, CVal> *rec = nullptr);
 
 private:
   bool execBlock(mlir::Block &blk, llvm::DenseMap<mlir::Value, CVal> &env,

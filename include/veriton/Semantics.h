@@ -75,6 +75,7 @@ public:
   std::vector<std::string> approxs;
   std::string errorMsg;
   unsigned maxUnroll = 8;
+  unsigned callDepth = 0;
 
 private:
   SharedEnv &shared_;

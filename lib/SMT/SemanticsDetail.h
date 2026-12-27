@@ -273,6 +273,14 @@ struct ExecContext {
     return exec.execStructuredControlFlow(op, env, pathCond, recordedEnv);
   }
 
+  bool execRegionCFG(mlir::Region &region, mlir::Block *entry,
+                     llvm::DenseMap<mlir::Value, SymVal> initEnv,
+                     const Z3Expr &pc, std::vector<SymVal> &outRets) const {
+    if (region.hasOneBlock())
+      return exec.execBlockOps(*entry, initEnv, pc, outRets, nullptr);
+    return exec.execCFG(region, entry, std::move(initEnv), pc, outRets, nullptr);
+  }
+
   void checkFMF1(mlir::Operation &op, mlir::arith::FastMathFlags fmf,
                  const Z3Expr &ea, const Z3Expr &res, Z3Expr &np) const {
     if (mlir::arith::bitEnumContainsAny(

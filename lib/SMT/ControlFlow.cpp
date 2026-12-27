@@ -735,10 +735,88 @@ template <> struct OpSMT<scf::WhileOp> {
   static bool toSMT(scf::WhileOp o, ExecContext &ec) { return ec.execStructuredCF(*o); }
 };
 
+static bool bindRegionResults(Operation &op, ExecContext &ec,
+                              const std::vector<SymVal> &rets) {
+  Z3Ctx &ctx = ec.ctx();
+  for (unsigned i = 0; i < op.getNumResults(); ++i) {
+    if (i < rets.size()) {
+      ec.setRes(op, i, rets[i]);
+    } else {
+      Type rty = op.getResult(i).getType();
+      Type ety = getElemType(rty);
+      auto sh = getShapeVec(rty);
+      ec.setRes(op, i,
+                TensorVal{sh, ety,
+                          std::vector<Elem>(numelFromShape(sh),
+                                            Elem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()),
+                                                 ctx.boolVal(false)})});
+    }
+  }
+  return true;
+}
+
+template <> struct OpSMT<scf::ExecuteRegionOp> {
+  static bool toSMT(scf::ExecuteRegionOp o, ExecContext &ec) {
+    Region &reg = o.getRegion();
+    if (reg.empty())
+      return true;
+    std::vector<SymVal> rets;
+    if (!ec.execRegionCFG(reg, &reg.front(), ec.env, ec.pathCond, rets))
+      return false;
+    return bindRegionResults(*o, ec, rets);
+  }
+};
+
+static bool callOpToSMT(Operation &op, StringRef calleeName, ValueRange operands,
+                        ExecContext &ec) {
+  ModuleOp mod = op.getParentOfType<ModuleOp>();
+  if (!mod) {
+    ec.st.errorMsg = "Call op outside module";
+    return false;
+  }
+  auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName);
+  if (!callee || callee.isExternal() || callee->getNumRegions() == 0 ||
+      callee->getRegion(0).empty()) {
+    ec.st.errorMsg = "Unsupported call to external function @" + calleeName.str();
+    return false;
+  }
+  if (ec.st.callDepth >= 8) {
+    ec.st.hitUnrollBound = ec.st.hitUnrollBound.lor(ec.pathCond);
+    return bindRegionResults(op, ec, {});
+  }
+  Region &body = callee->getRegion(0);
+  Block &entry = body.front();
+  llvm::DenseMap<Value, SymVal> callEnv;
+  for (size_t i = 0; i < entry.getNumArguments() && i < operands.size(); ++i)
+    callEnv[entry.getArgument(i)] = ec.env[operands[i]];
+  ++ec.st.callDepth;
+  std::vector<SymVal> rets;
+  bool ok = ec.execRegionCFG(body, &entry, std::move(callEnv), ec.pathCond, rets);
+  --ec.st.callDepth;
+  if (!ok)
+    return false;
+  return bindRegionResults(op, ec, rets);
+}
+
+template <> struct OpSMT<triton::CallOp> {
+  static bool toSMT(triton::CallOp o, ExecContext &ec) {
+    return callOpToSMT(*o, o.getCallee(), o.getOperands(), ec);
+  }
+};
+
+template <> struct OpSMT<func::CallOp> {
+  static bool toSMT(func::CallOp o, ExecContext &ec) {
+    return callOpToSMT(*o, o.getCallee(), o.getOperands(), ec);
+  }
+};
+
 void registerControlFlowSMTOps(SMTOpRegistry &reg) {
   reg.add<scf::IfOp>();
   reg.add<scf::ForOp>();
   reg.add<scf::WhileOp>();
+  reg.add<scf::ExecuteRegionOp>();
+  reg.add<triton::CallOp>();
+  reg.add<func::CallOp>();
   reg.addTerminator<cf::BranchOp>();
   reg.addTerminator<cf::CondBranchOp>();
   reg.addTerminator<func::ReturnOp>();

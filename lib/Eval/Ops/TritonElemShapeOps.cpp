@@ -9,6 +9,25 @@ using namespace mlir;
 
 namespace veriton {
 
+template <> struct OpEval<triton::AnnotateOp> {
+  static bool eval(triton::AnnotateOp o, EvalContext &ec) {
+    ec.setR(*o, 0, ec.env[o.getSrc()]);
+    return true;
+  }
+};
+
+template <> struct OpEval<triton::ClMulOp> {
+  static bool eval(triton::ClMulOp o, EvalContext &ec) {
+    return ec.runIntBin(*o, [](uint64_t x, uint64_t y, unsigned bw) {
+      uint64_t acc = 0;
+      for (unsigned k = 0; k < bw; ++k)
+        if ((y >> k) & 1ULL)
+          acc ^= (x << k);
+      return CElem{false, maskU(acc, bw)};
+    });
+  }
+};
+
 template <> struct OpEval<triton::MulhiUIOp> {
   static bool eval(triton::MulhiUIOp o, EvalContext &ec) {
     return ec.runIntBin(*o, [](uint64_t x, uint64_t y, unsigned bw) {
@@ -352,6 +371,8 @@ static bool evalCatOp(Operation &op, EvalContext &ec) {
 }
 
 void registerTritonElemShapeEvalOps(EvalOpRegistry &reg) {
+  reg.add<triton::AnnotateOp>();
+  reg.add<triton::ClMulOp>();
   reg.add<triton::MulhiUIOp>();
   reg.add<triton::PreciseDivFOp>();
   reg.add<triton::PreciseSqrtOp>();

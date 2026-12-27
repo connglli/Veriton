@@ -7,6 +7,30 @@ using namespace mlir;
 
 namespace veriton {
 
+template <> struct OpSMT<triton::AnnotateOp> {
+  static bool toSMT(triton::AnnotateOp o, ExecContext &ec) {
+    ec.setRes(*o, 0, ec.env[o.getSrc()]);
+    return true;
+  }
+};
+
+template <> struct OpSMT<triton::ClMulOp> {
+  static bool toSMT(triton::ClMulOp o, ExecContext &ec) {
+    Z3Ctx &ctx = ec.ctx();
+    return ec.runIntBinOp(*o, [&](const Z3Expr &x, const Z3Expr &y, bool, bool, Z3Expr &, Z3Expr &) {
+      unsigned bw = x.bvSize();
+      Z3Expr zero = ctx.bvVal(0, bw);
+      Z3Expr acc = zero;
+      for (unsigned k = 0; k < bw; ++k) {
+        Z3Expr bit = y.extract(k, k).eq(ctx.bvVal(1, 1));
+        Z3Expr shifted = (k == 0) ? x : x.bvshl(ctx.bvVal(k, bw));
+        acc = acc.bvxor(ctx.ite(bit, shifted, zero));
+      }
+      return acc;
+    });
+  }
+};
+
 template <> struct OpSMT<triton::MulhiUIOp> {
   static bool toSMT(triton::MulhiUIOp o, ExecContext &ec) {
     return ec.runIntBinOp(*o, [](const Z3Expr &x, const Z3Expr &y, bool, bool, Z3Expr &, Z3Expr &) {
@@ -248,6 +272,8 @@ template <> struct OpSMT<LLVM::AssumeOp> {
 };
 
 void registerTritonElemSMTOps(SMTOpRegistry &reg) {
+  reg.add<triton::AnnotateOp>();
+  reg.add<triton::ClMulOp>();
   reg.add<triton::MulhiUIOp>();
   reg.add<triton::PreciseDivFOp>();
   reg.add<triton::PreciseSqrtOp>();

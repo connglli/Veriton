@@ -84,6 +84,11 @@ struct EvalContext {
     return exec.execStructuredControlFlow(op, env, rec);
   }
 
+  bool execRegion(mlir::Region &reg, llvm::DenseMap<mlir::Value, CVal> initEnv,
+                  std::vector<CVal> &rets) const {
+    return exec.execRegion(reg, std::move(initEnv), rets, nullptr);
+  }
+
   template <typename Fn>
   bool runIntBin(mlir::Operation &op, Fn &&fn, bool divPoisonUB = false) const {
     const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
