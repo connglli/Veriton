@@ -178,7 +178,7 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     Z3_lbool rDef = solver.check();
     if (rDef == Z3_L_TRUE) {
       res.definedReachable = true;
-      res.definedExample = extractSingleExecModel(solver.model(), symArgs, rets);
+      res.definedExample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
     }
     solver.pop();
     if (rDef == Z3_L_UNDEF) {
@@ -195,7 +195,7 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     Z3_lbool rUB = solver.check();
     if (rUB == Z3_L_TRUE) {
       res.ubReachable = true;
-      res.ubCounterexample = extractSingleExecModel(solver.model(), symArgs, rets);
+      res.ubCounterexample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
     }
     solver.pop();
     if (rUB == Z3_L_UNDEF) {
@@ -231,7 +231,7 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
       Z3_lbool rP = solver.check();
       if (rP == Z3_L_TRUE) {
         res.poisonReturnReachable = true;
-        res.poisonCounterexample = extractSingleExecModel(solver.model(), symArgs, rets);
+        res.poisonCounterexample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
       }
       solver.pop();
       if (rP == Z3_L_UNDEF) {

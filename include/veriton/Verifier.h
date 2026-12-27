@@ -26,6 +26,7 @@ struct VerifyResult {
   double elapsedSec = 0.0;
   SMTStats stats;
   std::vector<std::pair<std::string, std::string>> smtQueries;
+  bool hasSmtStats = true;
 };
 
 struct VerifyOptions {
@@ -74,6 +75,7 @@ struct ExecOptions {
   unsigned maxUnroll = 8;
   unsigned timeoutMs = 15000;
   bool allowPoisonInput = false;
+  bool cexFull = false;
   std::map<unsigned, std::string> pinnedArgs; // arg index -> concrete hex/int/fp literal
 };
 

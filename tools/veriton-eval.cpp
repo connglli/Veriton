@@ -450,6 +450,18 @@ int main(int argc, char **argv) {
     llvm::errs() << "EVAL_ERROR: missing input .mlir file\n";
     return 2;
   }
+  if (InputFiles.size() > 2) {
+    llvm::errs() << "EVAL_ERROR: expected at most 2 input .mlir files\n";
+    return 2;
+  }
+  if (InputFiles.size() == 2 && !PassesArg.empty()) {
+    llvm::errs() << "EVAL_ERROR: cannot combine 2 input files with --passes\n";
+    return 2;
+  }
+  if (UnrollArg == 0) {
+    llvm::errs() << "EVAL_ERROR: --unroll must be >= 1\n";
+    return 2;
+  }
 
   MLIRContext ctx(reg);
   ctx.loadAllAvailableDialects();
@@ -461,11 +473,26 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+  auto validateArgIndices = [&](const std::vector<std::pair<std::string, Operation *>> &funcs) -> bool {
+    unsigned maxArgs = 0;
+    for (const auto &[nm, fn] : funcs)
+      maxArgs = std::max(maxArgs, cast<FunctionOpInterface>(fn).getNumArguments());
+    for (const auto &[idx, _] : argMap) {
+      if (idx >= maxArgs) {
+        llvm::errs() << "EVAL_ERROR: --arg index " << idx
+                     << " out of range (max function arity is " << maxArgs << ")\n";
+        return false;
+      }
+    }
+    return true;
+  };
+
   if (EvalSingle) {
     auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
     if (!mod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
     auto funcs = veriton::listDefinedFuncs(*mod, FuncArg);
     if (funcs.empty()) { llvm::errs() << "EVAL_ERROR: No matching defined functions found\n"; return 2; }
+    if (!validateArgIndices(funcs)) return 2;
     int worstRc = 0;
     for (const auto &[nm, fn] : funcs) {
       int rc = evalSingleFunc(fn, nm, argMap);
@@ -482,7 +509,13 @@ int main(int argc, char **argv) {
   }
 
   auto compareModules = [&](ModuleOp sMod, ModuleOp tMod) -> int {
-    for (const auto &[nm, sf] : veriton::listDefinedFuncs(sMod, FuncArg)) {
+    auto funcs = veriton::listDefinedFuncs(sMod, FuncArg);
+    if (funcs.empty()) {
+      llvm::errs() << "EVAL_ERROR: No matching defined functions found\n";
+      return 2;
+    }
+    if (!validateArgIndices(funcs)) return 2;
+    for (const auto &[nm, sf] : funcs) {
       Operation *tf = veriton::findFuncByName(tMod, nm);
       if (!tf) { llvm::errs() << "EVAL_ERROR: missing @" << nm << "\n"; return 2; }
       int rc = comparePair(sf, tf, argMap);
@@ -521,6 +554,7 @@ int main(int argc, char **argv) {
   Operation *sf = veriton::findFuncByName(*mod, "src");
   Operation *tf = veriton::findFuncByName(*mod, "tgt");
   if (!sf || !tf) { llvm::errs() << "EVAL_ERROR: missing @src/@tgt\n"; return 2; }
+  if (!validateArgIndices({{"src", sf}})) return 2;
   int rc = comparePair(sf, tf, argMap);
   if (rc == 0) llvm::outs() << "DISAGREE_EQUAL\n";
   return rc;

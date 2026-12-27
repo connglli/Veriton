@@ -8,6 +8,7 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
@@ -52,6 +53,10 @@ static llvm::cl::opt<bool> CheckPoison(
     "check-poison", llvm::cl::desc("Exit with code 1 if any non-UB execution returns poison"),
     llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
 
+static llvm::cl::opt<bool> CexFull(
+    "cex-full", llvm::cl::desc("Print full tensor witnesses without truncating at 8 elements"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
+
 static void printModel(const std::string &header, const std::map<std::string, std::string> &m) {
   if (m.empty()) return;
   llvm::outs() << header << ":\n";
@@ -72,6 +77,11 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(
       argc, argv, "Veriton-Exec: Z3 Symbolic Single-Function Executor for Triton MLIR\n");
 
+  if (UnrollArg == 0) {
+    llvm::errs() << "VERITON_ERROR: --unroll must be >= 1\n";
+    return 2;
+  }
+
   MLIRContext ctx(registry);
   ctx.loadAllAvailableDialects();
 
@@ -86,6 +96,7 @@ int main(int argc, char **argv) {
   opts.maxUnroll = UnrollArg;
   opts.timeoutMs = TimeoutArg;
   opts.allowPoisonInput = AllowPoisonInput;
+  opts.cexFull = CexFull;
   if (!veriton::parseArgAssignments(ArgVals, opts.pinnedArgs, err)) {
     llvm::errs() << "VERITON_ERROR: " << err << "\n";
     return 2;
@@ -95,6 +106,16 @@ int main(int argc, char **argv) {
   if (funcs.empty()) {
     llvm::errs() << "VERITON_ERROR: No matching defined functions found\n";
     return 2;
+  }
+  unsigned maxArgs = 0;
+  for (const auto &[name, fn] : funcs)
+    maxArgs = std::max(maxArgs, cast<FunctionOpInterface>(fn).getNumArguments());
+  for (const auto &[idx, _] : opts.pinnedArgs) {
+    if (idx >= maxArgs) {
+      llvm::errs() << "VERITON_ERROR: --arg index " << idx
+                   << " out of range (max function arity is " << maxArgs << ")\n";
+      return 2;
+    }
   }
 
   bool anyFail = false;

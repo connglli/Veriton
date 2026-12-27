@@ -127,13 +127,15 @@ struct ConcreteRefutation {
   bool found = false;
   std::string reason;
   std::map<std::string, std::string> counterexample;
+  double elapsedSec = 0.0;
 };
 
 ConcreteRefutation tryConcretePrecheck(mlir::Operation *srcFunc,
                                        mlir::Operation *tgtFunc,
                                        unsigned srcUnroll,
                                        unsigned tgtUnroll,
-                                       bool checkMemory = true);
+                                       bool checkMemory = true,
+                                       bool cexFull = false);
 
 class ConcreteExec {
   friend struct EvalContext;

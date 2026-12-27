@@ -3,6 +3,7 @@
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
+#include <chrono>
 #include <iomanip>
 #include <sstream>
 
@@ -28,11 +29,11 @@ static std::string fmtHexAtom(const CElem &e, Type ty) {
   return oss.str();
 }
 
-static std::string fmtTensorHex(const CTensor &tv) {
+static std::string fmtTensorHex(const CTensor &tv, bool cexFull) {
   if (tv.elems.size() == 1)
     return fmtHexAtom(tv.elems[0], tv.elemTy);
   std::string s = "[";
-  size_t lim = std::min<size_t>(tv.elems.size(), 8);
+  size_t lim = cexFull ? tv.elems.size() : std::min<size_t>(tv.elems.size(), 8);
   for (size_t k = 0; k < lim; ++k) {
     if (k) s += ", ";
     s += fmtHexAtom(tv.elems[k], tv.elemTy);
@@ -94,11 +95,13 @@ static std::map<std::string, std::string> buildCexMap(
     MLIRContext *ctx,
     const std::vector<CVal> &args,
     const std::vector<CVal> &sRets,
-    const std::vector<CVal> &tRets) {
+    const std::vector<CVal> &tRets,
+    bool cexFull,
+    bool includeMismatchLane) {
   std::map<std::string, std::string> cex;
   for (size_t i = 0; i < args.size(); ++i) {
     if (std::holds_alternative<CTensor>(args[i]))
-      cex["%arg" + std::to_string(i)] = fmtTensorHex(std::get<CTensor>(args[i]));
+      cex["%arg" + std::to_string(i)] = fmtTensorHex(std::get<CTensor>(args[i]), cexFull);
     else if (std::holds_alternative<CTensorDesc>(args[i]))
       cex["%arg" + std::to_string(i)] = fmtDescHex(std::get<CTensorDesc>(args[i]), ctx);
     else if (std::holds_alternative<CBufferDesc>(args[i]))
@@ -107,8 +110,28 @@ static std::map<std::string, std::string> buildCexMap(
   for (size_t i = 0; i < sRets.size() && i < tRets.size(); ++i) {
     if (std::holds_alternative<CTensor>(sRets[i]) &&
         std::holds_alternative<CTensor>(tRets[i])) {
-      cex["src_ret_" + std::to_string(i)] = fmtTensorHex(std::get<CTensor>(sRets[i]));
-      cex["tgt_ret_" + std::to_string(i)] = fmtTensorHex(std::get<CTensor>(tRets[i]));
+      const auto &sr = std::get<CTensor>(sRets[i]);
+      const auto &tr = std::get<CTensor>(tRets[i]);
+      cex["src_ret_" + std::to_string(i)] = fmtTensorHex(sr, cexFull);
+      cex["tgt_ret_" + std::to_string(i)] = fmtTensorHex(tr, cexFull);
+      if (includeMismatchLane && sr.elems.size() > 1 && sr.elems.size() == tr.elems.size() &&
+          !cex.count("mismatch_lane")) {
+        for (size_t k = 0; k < sr.elems.size(); ++k) {
+          if (!elemRefines(sr.elems[k], tr.elems[k], sr.elemTy)) {
+            llvm::SmallVector<int64_t, 4> coords;
+            coordsFromFlat(k, sr.shape, coords);
+            std::string cs = "ret_" + std::to_string(i) + "[";
+            for (size_t d = 0; d < coords.size(); ++d) {
+              if (d) cs += ", ";
+              cs += std::to_string(coords[d]);
+            }
+            cs += "] (src=" + fmtHexAtom(sr.elems[k], sr.elemTy) +
+                  ", tgt=" + fmtHexAtom(tr.elems[k], tr.elemTy) + ")";
+            cex["mismatch_lane"] = std::move(cs);
+            break;
+          }
+        }
+      }
     } else if (std::holds_alternative<CTensorDesc>(sRets[i]) &&
                std::holds_alternative<CTensorDesc>(tRets[i])) {
       cex["src_ret_" + std::to_string(i)] = fmtDescHex(std::get<CTensorDesc>(sRets[i]), ctx);
@@ -126,7 +149,11 @@ static std::map<std::string, std::string> buildCexMap(
 
 ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
                                        unsigned srcUnroll, unsigned tgtUnroll,
-                                       bool checkMemory) {
+                                       bool checkMemory, bool cexFull) {
+  auto t0 = std::chrono::steady_clock::now();
+  auto elapsed = [&]() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
   auto srcFI = dyn_cast<FunctionOpInterface>(srcFunc);
   auto tgtFI = dyn_cast<FunctionOpInterface>(tgtFunc);
   if (!srcFI || !tgtFI)
@@ -204,15 +231,15 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
     MLIRContext *mctx = srcFunc->getContext();
     if (tSt.ub)
       return {true, "Source is more defined than target (target triggered UB)",
-              buildCexMap(mctx, args, sRets, tRets)};
+              buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
     for (uint64_t a : tSt.readAddrs)
       if (!sSt.readAddrs.count(a))
         return {true, "Source is more defined than target (target triggered UB)",
-                buildCexMap(mctx, args, sRets, tRets)};
+                buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
     for (uint64_t a : tSt.writeAddrs)
       if (!sSt.writeAddrs.count(a))
         return {true, "Source is more defined than target (target triggered UB)",
-                buildCexMap(mctx, args, sRets, tRets)};
+                buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
 
     bool anyPoisonViol = false;
     bool anyValViol = false;
@@ -231,7 +258,8 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
         const auto &sr = std::get<CTensor>(sRets[i]);
         const auto &tr = std::get<CTensor>(tRets[i]);
         if (sr.elems.size() != tr.elems.size())
-          return {true, "Return element count mismatch", buildCexMap(mctx, args, sRets, tRets)};
+          return {true, "Return element count mismatch",
+                  buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
         for (size_t k = 0; k < sr.elems.size(); ++k)
           cmpElem(sr.elems[k], tr.elems[k], sr.elemTy);
       } else if (std::holds_alternative<CTensorDesc>(sRets[i])) {
@@ -240,7 +268,7 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
         if (sd.blockShape != td.blockShape || sd.shape.size() != td.shape.size() ||
             sd.strides.size() != td.strides.size() || sd.elemTy != td.elemTy)
           return {true, "Tensor descriptor return metadata mismatch",
-                  buildCexMap(mctx, args, sRets, tRets)};
+                  buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
         cmpElem(sd.base, td.base, i64Ty);
         for (size_t d = 0; d < sd.shape.size(); ++d)
           cmpElem(sd.shape[d], td.shape[d], i32Ty);
@@ -258,9 +286,11 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
       }
     }
     if (anyPoisonViol)
-      return {true, "Target is more poisonous than source", buildCexMap(mctx, args, sRets, tRets)};
+      return {true, "Target is more poisonous than source",
+              buildCexMap(mctx, args, sRets, tRets, cexFull, true), elapsed()};
     if (anyValViol)
-      return {true, "Value mismatch", buildCexMap(mctx, args, sRets, tRets)};
+      return {true, "Value mismatch",
+              buildCexMap(mctx, args, sRets, tRets, cexFull, true), elapsed()};
 
     if (checkMemory) {
       std::set<uint64_t> allW = sSt.writeAddrs;
@@ -273,16 +303,17 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
         bool tp = (ti != tSt.mem.end()) ? ti->second.first : false;
         uint8_t tb = (ti != tSt.mem.end()) ? ti->second.second : EvalState::initByte(a);
         if (!sp && (tp || sb != tb)) {
-          auto cex = buildCexMap(mctx, args, sRets, tRets);
+          auto cex = buildCexMap(mctx, args, sRets, tRets, cexFull, false);
           std::ostringstream oss;
           oss << "#x" << std::hex << a;
           cex["mem_probe_addr"] = oss.str();
-          return {true, "Mismatch in global memory", std::move(cex)};
+          return {true, "Mismatch in global memory", std::move(cex), elapsed()};
         }
       }
     }
     if (sSt.volEvents != tSt.volEvents)
-      return {true, "Volatile memory access mismatch", buildCexMap(mctx, args, sRets, tRets)};
+      return {true, "Volatile memory access mismatch",
+              buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
   }
   return {};
 }

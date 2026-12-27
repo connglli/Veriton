@@ -1,4 +1,6 @@
-# --func selects only the requested function across all three tools.
+# --func selects only the requested function across all three tools, and exits 2 if not found.
 # RUN: %veriton-tv --passes=canonicalize --func=test %S/../tv/pass_canonicalize_ok.mlir | grep -q "Function: test"
 # RUN: %veriton-exec --func=safe --check-ub %S/../exec/safe.mlir | grep -q "Function: @safe"
 # RUN: %veriton-eval --passes=canonicalize --func=test --arg=0=1 %S/../tv/pass_canonicalize_ok.mlir | grep -q "DISAGREE_EQUAL"
+# RUN: bash -c '%veriton-tv --passes=canonicalize --func=no_such_fn %S/../tv/pass_canonicalize_ok.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-eval --passes=canonicalize --func=no_such_fn %S/../tv/pass_canonicalize_ok.mlir >/dev/null 2>&1; test $? -eq 2'

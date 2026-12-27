@@ -18,7 +18,9 @@ build_dir = os.environ.get(
 veriton_tv = os.path.join(build_dir, "veriton-tv")
 veriton_exec = os.path.join(build_dir, "veriton-exec")
 veriton_eval = os.path.join(build_dir, "veriton-eval")
-triton_exec_py = os.path.join(repo_root, "tools", "triton_exec.py")
+triton_exec_bin = os.path.join(build_dir, "triton-exec")
+if not os.path.exists(triton_exec_bin):
+    triton_exec_bin = os.path.join(repo_root, "tools", "triton_exec.py")
 
 filecheck = os.environ.get("FILECHECK", getattr(config, "filecheck_exe", ""))
 if not filecheck:
@@ -36,7 +38,7 @@ config.test_exec_root = os.path.join(build_dir, "test-output")
 config.substitutions.append(("%veriton-tv", veriton_tv))
 config.substitutions.append(("%veriton-exec", veriton_exec))
 config.substitutions.append(("%veriton-eval", veriton_eval))
-config.substitutions.append(("%triton-exec", f"{sys.executable} {triton_exec_py}"))
+config.substitutions.append(("%triton-exec", f"{sys.executable} {triton_exec_bin}"))
 if filecheck:
     config.substitutions.append(("%FileCheck", filecheck))
     config.available_features.add("filecheck")
@@ -53,7 +55,7 @@ if _triton_ok:
     config.available_features.add("triton-python")
     try:
         _gpu_ok = subprocess.run(
-            [sys.executable, triton_exec_py, "--check-gpu"],
+            [sys.executable, triton_exec_bin, "--check-gpu"],
             cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
         ).returncode == 0
     except Exception:

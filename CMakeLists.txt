@@ -106,12 +106,22 @@ add_veriton_tool(veriton-tv   tools/veriton-tv.cpp   ON)
 add_veriton_tool(veriton-exec tools/veriton-exec.cpp ON)
 add_veriton_tool(veriton-eval tools/veriton-eval.cpp OFF)
 
+add_custom_command(
+  OUTPUT "${CMAKE_BINARY_DIR}/triton-exec"
+  COMMAND ${CMAKE_COMMAND} -E copy "${CMAKE_CURRENT_SOURCE_DIR}/tools/triton_exec.py"
+                                   "${CMAKE_BINARY_DIR}/triton-exec"
+  COMMAND chmod +x "${CMAKE_BINARY_DIR}/triton-exec"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/triton_exec.py"
+  COMMENT "Installing triton-exec wrapper into build directory"
+)
+add_custom_target(triton-exec-bin ALL DEPENDS "${CMAKE_BINARY_DIR}/triton-exec")
+
 find_program(LIT_EXECUTABLE NAMES lit llvm-lit)
 if(LIT_EXECUTABLE)
   add_custom_target(check-veriton
     COMMAND ${CMAKE_COMMAND} -E env VERITON_BUILD_DIR=${CMAKE_BINARY_DIR}
             ${LIT_EXECUTABLE} -v ${CMAKE_CURRENT_SOURCE_DIR}/tests
-    DEPENDS veriton-tv veriton-exec veriton-eval
+    DEPENDS veriton-tv veriton-exec veriton-eval triton-exec-bin
     COMMENT "Running Veriton lit regression suite"
   )
 endif()

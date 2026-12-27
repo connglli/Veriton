@@ -1,6 +1,14 @@
-# Invalid pass pipeline and missing input files must cleanly return exit code 2.
+# Invalid pass pipeline, bad CLI flags, and missing files must cleanly return exit code 2.
 # RUN: bash -c '%veriton-tv --passes=nonexistent-pass %S/../tv/pass_canonicalize_ok.mlir >/dev/null 2>&1; test $? -eq 2'
 # RUN: bash -c '%veriton-eval --passes=nonexistent-pass %S/../tv/pass_canonicalize_ok.mlir >/dev/null 2>&1; test $? -eq 2'
 # RUN: bash -c '%veriton-tv %S/does_not_exist.mlir >/dev/null 2>&1; test $? -eq 2'
 # RUN: bash -c '%veriton-exec %S/does_not_exist.mlir >/dev/null 2>&1; test $? -eq 2'
 # RUN: bash -c '%veriton-eval %S/does_not_exist.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-tv --unroll=0 %S/../tv/arith_ok.srctgt.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-exec --unroll=0 %S/../tv/arith_ok.srctgt.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-eval --unroll=0 %S/../tv/arith_ok.srctgt.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-tv --passes=canonicalize %S/../tv/arith_ok.srctgt.mlir %S/../tv/arith_ok.srctgt.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-eval --passes=canonicalize %S/../tv/arith_ok.srctgt.mlir %S/../tv/arith_ok.srctgt.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-tv %S/../tv/arith_ok.srctgt.mlir %S/../tv/arith_ok.srctgt.mlir %S/../tv/arith_ok.srctgt.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-exec --arg=99=1 %S/../tv/arith_ok.srctgt.mlir >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-eval --eval --arg=99=1 %S/../tv/arith_ok.srctgt.mlir >/dev/null 2>&1; test $? -eq 2'

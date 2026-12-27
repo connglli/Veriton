@@ -1,6 +1,6 @@
 // ConcretePrecheck must bail out conservatively on fastmath<reassoc> instead
-// of reporting a false-positive Value mismatch.
-// RUN: %veriton-tv --concrete-precheck %s | grep -q "UNKNOWN:"
+// of reporting a false-positive Value mismatch, and veriton-tv returns exit 2 on UNKNOWN.
+// RUN: bash -c 'out=$(%veriton-tv --concrete-precheck %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "UNKNOWN:"'
 module {
   tt.func @src(%a: f32, %b: f32, %c: f32) -> f32 {
     %ab = arith.addf %a, %b fastmath<reassoc> : f32

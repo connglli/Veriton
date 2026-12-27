@@ -121,7 +121,7 @@ static void printVerifyResult(const std::string &label, const veriton::VerifyRes
     llvm::outs() << "VERITON_ERROR: " << res.reason << "\n";
     break;
   }
-  if (SmtStatsArg) {
+  if (SmtStatsArg && res.hasSmtStats) {
     llvm::outs() << "SMT stats: checks=" << res.stats.solverChecks
                  << " uf_fastpath=" << res.stats.ufFastPathHits
                  << " syntactic_fastpath=" << (res.stats.syntacticFastPath ? "yes" : "no")
@@ -154,12 +154,21 @@ static void printJsonResults(
       llvm::outs() << "\"" << veriton::jsonEscape(k) << "\": \"" << veriton::jsonEscape(v) << "\"";
     }
     llvm::outs() << "}";
-    if (SmtStatsArg) {
+    if (SmtStatsArg && r.hasSmtStats) {
       llvm::outs() << ",\n      \"smt_stats\": {\"checks\": " << r.stats.solverChecks
                    << ", \"uf_fastpath\": " << r.stats.ufFastPathHits
                    << ", \"syntactic_fastpath\": " << (r.stats.syntacticFastPath ? "true" : "false")
                    << ", \"mem_granularity\": " << r.stats.memGranularity
                    << ", \"ptr_bits\": " << r.stats.ptrBits << "}";
+    }
+    if (DumpSmtArg && !r.smtQueries.empty()) {
+      llvm::outs() << ",\n      \"smt_queries\": [";
+      for (size_t q = 0; q < r.smtQueries.size(); ++q) {
+        if (q) llvm::outs() << ", ";
+        llvm::outs() << "{\"name\": \"" << veriton::jsonEscape(r.smtQueries[q].first)
+                     << "\", \"smt2\": \"" << veriton::jsonEscape(r.smtQueries[q].second) << "\"}";
+      }
+      llvm::outs() << "]";
     }
     llvm::outs() << "\n    }" << (i + 1 < results.size() ? "," : "") << "\n";
   }
@@ -168,6 +177,22 @@ static void printJsonResults(
                << ", \"incorrect\": " << nInc
                << ", \"unknown\": " << nUnk
                << ", \"error\": " << nErr << "}\n}\n";
+}
+
+static int emitEarlyError(const std::string &msg, int rc = 2) {
+  if (JsonOutput) {
+    veriton::VerifyResult vr;
+    vr.status = (rc == 1) ? veriton::VerifyStatus::Incorrect : veriton::VerifyStatus::Error;
+    vr.reason = msg;
+    vr.hasSmtStats = false;
+    printJsonResults({{"cli", std::move(vr)}}, 0, rc == 1 ? 1 : 0, 0, rc == 1 ? 0 : 1);
+  } else if (rc == 1) {
+    llvm::outs() << "Transformation doesn't verify!\n";
+    llvm::outs() << "ERROR: " << msg << "\n";
+  } else {
+    llvm::errs() << "VERITON_ERROR: " << msg << "\n";
+  }
+  return rc;
 }
 
 int main(int argc, char **argv) {
@@ -187,10 +212,14 @@ int main(int argc, char **argv) {
       llvm::outs() << op << "\n";
     return 0;
   }
-  if (InputFiles.empty()) {
-    llvm::errs() << "VERITON_ERROR: missing input .mlir file\n";
-    return 2;
-  }
+  if (InputFiles.empty())
+    return emitEarlyError("missing input .mlir file", 2);
+  if (InputFiles.size() > 2)
+    return emitEarlyError("expected at most 2 input .mlir files", 2);
+  if (InputFiles.size() == 2 && !PassesArg.empty())
+    return emitEarlyError("cannot combine 2 input files with --passes", 2);
+  if (UnrollArg == 0)
+    return emitEarlyError("--unroll must be >= 1", 2);
 
   MLIRContext ctx(registry);
   ctx.loadAllAvailableDialects();
@@ -211,10 +240,8 @@ int main(int argc, char **argv) {
   // Mode A: Direct AxisInfo soundness check
   if (CheckAxisInfo) {
     auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!mod) {
-      llvm::errs() << "VERITON_ERROR: " << err << "\n";
-      return 2;
-    }
+    if (!mod)
+      return emitEarlyError(err, 2);
     auto res = veriton::verifyAxisInfoSoundness(*mod, opts);
     if (JsonOutput) {
       veriton::VerifyResult vr;
@@ -222,6 +249,7 @@ int main(int argc, char **argv) {
       vr.reason = res.reason;
       vr.elapsedSec = res.elapsedSec;
       vr.counterexample = res.counterexample;
+      vr.hasSmtStats = false;
       if (!res.offendingOp.empty())
         vr.counterexample["offending_op"] = res.offendingOp;
       unsigned nC = (res.status == veriton::VerifyStatus::Correct) ? 1 : 0;
@@ -248,6 +276,10 @@ int main(int argc, char **argv) {
         llvm::outs() << "  " << k << " = " << v << "\n";
       return 1;
     }
+    if (res.status == veriton::VerifyStatus::Unknown) {
+      llvm::outs() << "UNKNOWN: " << res.reason << "\n";
+      return 2;
+    }
     llvm::outs() << "VERITON_ERROR: " << res.reason << "\n";
     return 2;
   }
@@ -271,55 +303,63 @@ int main(int argc, char **argv) {
     if (ConcretePrecheck && !opts.allowPoisonInput) {
       unsigned su = opts.srcUnroll ? opts.srcUnroll : opts.maxUnroll;
       unsigned tu = opts.tgtUnroll ? opts.tgtUnroll : opts.maxUnroll;
-      auto ref = veriton::tryConcretePrecheck(sf, tf, su, tu, opts.checkMemory);
-      if (ref.found)
-        return {veriton::VerifyStatus::Incorrect, std::move(ref.reason),
-                std::move(ref.counterexample), 0.0};
+      auto ref = veriton::tryConcretePrecheck(sf, tf, su, tu, opts.checkMemory, opts.cexFull);
+      if (ref.found) {
+        veriton::VerifyResult vr;
+        vr.status = veriton::VerifyStatus::Incorrect;
+        vr.reason = std::move(ref.reason);
+        vr.counterexample = std::move(ref.counterexample);
+        vr.elapsedSec = ref.elapsedSec;
+        vr.hasSmtStats = false;
+        return vr;
+      }
     }
     return veriton::verifyFunctions(sf, tf, opts);
   };
 
-  auto verifyPairModules = [&](ModuleOp srcMod, ModuleOp tgtMod) {
-    for (const auto &[nm, sf] : veriton::listDefinedFuncs(srcMod, FuncArg)) {
+  auto verifyPairModules = [&](ModuleOp srcMod, ModuleOp tgtMod) -> bool {
+    auto funcs = veriton::listDefinedFuncs(srcMod, FuncArg);
+    if (funcs.empty()) {
+      return false;
+    }
+    for (const auto &[nm, sf] : funcs) {
       Operation *tf = veriton::findFuncByName(tgtMod, nm);
       if (!tf) {
-        tally(nm, {veriton::VerifyStatus::Error, "Function missing in tgt", {}, 0.0});
+        veriton::VerifyResult vr;
+        vr.status = veriton::VerifyStatus::Error;
+        vr.reason = "Function missing in tgt";
+        vr.hasSmtStats = false;
+        tally(nm, std::move(vr));
         continue;
       }
       tally(nm, verifyPair(sf, tf));
     }
+    return true;
   };
 
   if (InputFiles.size() == 2) {
     auto srcMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!srcMod) { llvm::errs() << "VERITON_ERROR: " << err << "\n"; return 2; }
+    if (!srcMod) return emitEarlyError(err, 2);
     auto tgtMod = veriton::parseMLIRFile(ctx, InputFiles[1], err);
-    if (!tgtMod) { llvm::errs() << "VERITON_ERROR: " << err << "\n"; return 2; }
-    verifyPairModules(*srcMod, *tgtMod);
+    if (!tgtMod) return emitEarlyError(err, 2);
+    if (!verifyPairModules(*srcMod, *tgtMod))
+      return emitEarlyError("No matching defined functions found", 2);
   } else if (!PassesArg.empty()) {
     auto srcMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!srcMod) { llvm::errs() << "VERITON_ERROR: " << err << "\n"; return 2; }
+    if (!srcMod) return emitEarlyError(err, 2);
     OwningOpRef<ModuleOp> tgtMod = cast<ModuleOp>(srcMod->clone());
     bool verifierFailed = false;
-    if (!veriton::runPassPipeline(ctx, *tgtMod, PassesArg, err, verifierFailed)) {
-      if (verifierFailed) {
-        llvm::outs() << "Transformation doesn't verify!\n";
-        llvm::outs() << "ERROR: " << err << "\n";
-        return 1;
-      }
-      llvm::errs() << "VERITON_ERROR: " << err << "\n";
-      return 2;
-    }
-    verifyPairModules(*srcMod, *tgtMod);
+    if (!veriton::runPassPipeline(ctx, *tgtMod, PassesArg, err, verifierFailed))
+      return emitEarlyError(err, verifierFailed ? 1 : 2);
+    if (!verifyPairModules(*srcMod, *tgtMod))
+      return emitEarlyError("No matching defined functions found", 2);
   } else {
     auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!mod) { llvm::errs() << "VERITON_ERROR: " << err << "\n"; return 2; }
+    if (!mod) return emitEarlyError(err, 2);
     Operation *sf = veriton::findFuncByName(*mod, "src");
     Operation *tf = veriton::findFuncByName(*mod, "tgt");
-    if (!sf || !tf) {
-      llvm::errs() << "VERITON_ERROR: Expected @src and @tgt in " << InputFiles[0] << "\n";
-      return 2;
-    }
+    if (!sf || !tf)
+      return emitEarlyError("Expected @src and @tgt in " + InputFiles[0], 2);
     tally("src => tgt", verifyPair(sf, tf));
   }
 
@@ -333,5 +373,7 @@ int main(int argc, char **argv) {
                  << "  " << nErr << " Veriton errors\n";
   }
 
-  return (nInc > 0 || nErr > 0) ? 1 : 0;
+  if (nInc > 0) return 1;
+  if (nErr > 0 || nUnk > 0) return 2;
+  return 0;
 }
