@@ -1,0 +1,4 @@
+// Veriton-free differential GPU execution oracle check.
+// REQUIRES: triton-gpu
+// RUN: %triton-exec --diff %S/gpu_vs_eval_crosscheck.mlir %S/gpu_vs_eval_crosscheck.mlir --arg=0=evalbuf:i32:8 --arg=1=evalbuf:i32:8 --arg=2=i32:7 | grep -q "GPU_MATCH"
+// RUN: not %triton-exec --diff %S/gpu_vs_eval_crosscheck.mlir %S/gpu_diff_mismatch_aux.mlir --arg=0=evalbuf:i32:8 --arg=1=evalbuf:i32:8 --arg=2=i32:7 | grep -q "GPU_DIFF"

@@ -61,6 +61,9 @@ static llvm::cl::opt<bool> ListOps(
 static llvm::cl::opt<bool> CexFull(
     "cex-full", llvm::cl::desc("Print full tensor returns without truncating at 8 elements"),
     llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<bool> DumpMem(
+    "dump-mem", llvm::cl::desc("Print written global memory bytes in --eval mode"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
 
 static uint64_t maskU(uint64_t v, unsigned bw) {
   return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
@@ -240,6 +243,17 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
     }
   }
   llvm::outs() << "Return poison: " << (anyPoison ? "yes" : "no") << "\n";
+  if (DumpMem) {
+    for (uint64_t a : st.writeAddrs) {
+      auto it = st.mem.find(a);
+      llvm::outs() << "  mem[0x" << llvm::format_hex_no_prefix(a, 1) << "] = ";
+      if (it != st.mem.end() && it->second.first)
+        llvm::outs() << "poison\n";
+      else
+        llvm::outs() << "0x" << llvm::format_hex_no_prefix(
+            it != st.mem.end() ? it->second.second : veriton::EvalState::initByte(a), 2) << "\n";
+    }
+  }
   return 0;
 }
 

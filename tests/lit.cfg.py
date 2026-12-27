@@ -1,6 +1,7 @@
 """LLVM lit configuration for Veriton (portable, zero hardcoded machine paths)."""
 import os
 import shutil
+import subprocess
 import sys
 
 tests_dir = os.path.dirname(os.path.abspath(__file__))
@@ -17,6 +18,7 @@ build_dir = os.environ.get(
 veriton_tv = os.path.join(build_dir, "veriton-tv")
 veriton_exec = os.path.join(build_dir, "veriton-exec")
 veriton_eval = os.path.join(build_dir, "veriton-eval")
+triton_exec_py = os.path.join(repo_root, "tools", "triton_exec.py")
 
 filecheck = os.environ.get("FILECHECK", getattr(config, "filecheck_exe", ""))
 if not filecheck:
@@ -34,6 +36,27 @@ config.test_exec_root = os.path.join(build_dir, "test-output")
 config.substitutions.append(("%veriton-tv", veriton_tv))
 config.substitutions.append(("%veriton-exec", veriton_exec))
 config.substitutions.append(("%veriton-eval", veriton_eval))
+config.substitutions.append(("%triton-exec", f"{sys.executable} {triton_exec_py}"))
 if filecheck:
     config.substitutions.append(("%FileCheck", filecheck))
     config.available_features.add("filecheck")
+
+# Probe optional Triton Python & CUDA GPU availability for oracle tests.
+try:
+    _triton_ok = subprocess.run(
+        [sys.executable, "-c", "import triton"],
+        cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+    ).returncode == 0
+except Exception:
+    _triton_ok = False
+if _triton_ok:
+    config.available_features.add("triton-python")
+    try:
+        _gpu_ok = subprocess.run(
+            [sys.executable, triton_exec_py, "--check-gpu"],
+            cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        ).returncode == 0
+    except Exception:
+        _gpu_ok = False
+    if _gpu_ok:
+        config.available_features.add("triton-gpu")

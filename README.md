@@ -63,6 +63,11 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 ./build/veriton-eval --passes="triton-licm" --arg=0=#x00000001 kernel.mlir
 ./build/veriton-eval --check-axis-info --arg=0=#x7fffffff kernel.mlir
 ./build/veriton-eval --eval --cex-full --arg=0=2.5 kernel.mlir
+
+# 4. Optional Veriton-free Triton GPU & multi-profile oracle (tools/triton_exec.py)
+./tools/triton_exec.py --compile-only --profile=sm90 kernel.ttir
+./tools/triton_exec.py --diff pre.ttgir post.ttgir --arg=0=buf:i32:8 --arg=1=i32:7
+./tools/triton_exec.py --compare-eval=./build/veriton-eval --arg=0=evalbuf:i32:8 kernel.ttir
 ```
 
 ### Exit Codes
