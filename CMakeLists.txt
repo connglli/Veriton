@@ -42,11 +42,14 @@ target_compile_options(veriton_common PRIVATE -O2 -fno-exceptions -fno-rtti -D__
 
 # Shared Z3 symbolic memory model, control flow, per-op ::toSMT semantics, solver, and verifier
 add_library(veriton_smt OBJECT
+  lib/SMT/KnownBits.cpp
   lib/SMT/Z3Wrap.cpp
   lib/SMT/Solver.cpp
+  lib/SMT/MemoryAnalysis.cpp
   lib/SMT/Memory.cpp
   lib/SMT/SharedMemory.cpp
   lib/SMT/ControlFlow.cpp
+  lib/SMT/CFGExecutor.cpp
   lib/SMT/Semantics.cpp
   lib/SMT/Ops/ArithIntOps.cpp
   lib/SMT/Ops/ArithFpOps.cpp
@@ -59,6 +62,8 @@ add_library(veriton_smt OBJECT
   lib/SMT/Ops/TritonDescOps.cpp
   lib/SMT/Ops/GpuOps.cpp
   lib/SMT/Verifier.cpp
+  lib/SMT/AxisInfoVerifier.cpp
+  lib/SMT/SingleExec.cpp
 )
 target_include_directories(veriton_smt PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
 target_compile_definitions(veriton_smt PRIVATE ${TRITON_TOOL_DEFINES})

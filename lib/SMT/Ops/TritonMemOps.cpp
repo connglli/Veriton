@@ -43,45 +43,34 @@ template <> struct OpSMT<triton::LoadOp> {
   }
 };
 
+static bool maskedStoreToSMT(Value ptrV, Value valV, Value maskV, ExecContext &ec) {
+  Z3Ctx &ctx = ec.ctx();
+  const auto &ptrT = std::get<TensorVal>(ec.env[ptrV]);
+  const auto &valT = std::get<TensorVal>(ec.env[valV]);
+  const TensorVal *maskT = maskV ? &std::get<TensorVal>(ec.env[maskV]) : nullptr;
+  for (size_t i = 0; i < ptrT.numel(); ++i) {
+    const Elem &ep = ptrT.elems[i];
+    Z3Expr m = ctx.boolVal(true);
+    if (maskT) {
+      ec.st.addUB(ec.pathCond.land(maskT->elems[i].np.lnot()));
+      m = maskT->elems[i].val.eq(ctx.bvVal(1, 1));
+    }
+    Z3Expr active = ec.pathCond.land(m);
+    ec.st.addUB(active.land(ep.np.lnot()));
+    ec.st.storeBytes(ep.val, valT.elems[i], valT.elemType, active);
+  }
+  return true;
+}
+
 template <> struct OpSMT<triton::StoreOp> {
   static bool toSMT(triton::StoreOp o, ExecContext &ec) {
-    Z3Ctx &ctx = ec.ctx();
-    const auto &ptrT = std::get<TensorVal>(ec.env[o.getPtr()]);
-    const auto &valT = std::get<TensorVal>(ec.env[o.getValue()]);
-    const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
-    for (size_t i = 0; i < ptrT.numel(); ++i) {
-      const Elem &ep = ptrT.elems[i];
-      Z3Expr m = ctx.boolVal(true);
-      if (maskT) {
-        ec.st.addUB(ec.pathCond.land(maskT->elems[i].np.lnot()));
-        m = maskT->elems[i].val.eq(ctx.bvVal(1, 1));
-      }
-      Z3Expr active = ec.pathCond.land(m);
-      ec.st.addUB(active.land(ep.np.lnot()));
-      ec.st.storeBytes(ep.val, valT.elems[i], valT.elemType, active);
-    }
-    return true;
+    return maskedStoreToSMT(o.getPtr(), o.getValue(), o.getMask(), ec);
   }
 };
 
 template <> struct OpSMT<triton::AtomicStoreOp> {
   static bool toSMT(triton::AtomicStoreOp o, ExecContext &ec) {
-    Z3Ctx &ctx = ec.ctx();
-    const auto &ptrT = std::get<TensorVal>(ec.env[o.getPtr()]);
-    const auto &valT = std::get<TensorVal>(ec.env[o.getValue()]);
-    const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
-    for (size_t i = 0; i < ptrT.numel(); ++i) {
-      const Elem &ep = ptrT.elems[i];
-      Z3Expr m = ctx.boolVal(true);
-      if (maskT) {
-        ec.st.addUB(ec.pathCond.land(maskT->elems[i].np.lnot()));
-        m = maskT->elems[i].val.eq(ctx.bvVal(1, 1));
-      }
-      Z3Expr active = ec.pathCond.land(m);
-      ec.st.addUB(active.land(ep.np.lnot()));
-      ec.st.storeBytes(ep.val, valT.elems[i], valT.elemType, active);
-    }
-    return true;
+    return maskedStoreToSMT(o.getPtr(), o.getValue(), o.getMask(), ec);
   }
 };
 

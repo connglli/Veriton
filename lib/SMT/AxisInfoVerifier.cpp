@@ -1,0 +1,201 @@
+#include "VerifierDetail.h"
+
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "triton/Analysis/AxisInfo.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <chrono>
+
+using namespace mlir;
+
+namespace veriton {
+
+using namespace verifier_detail;
+
+AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &opts) {
+  auto t0 = std::chrono::steady_clock::now();
+  auto elapsed = [&]() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
+
+  llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> origArgAttrs;
+  for (Operation &topOp : mod.getBody()->getOperations()) {
+    auto fi = dyn_cast<FunctionOpInterface>(topOp);
+    if (!fi || fi.isExternal())
+      continue;
+    std::vector<DictionaryAttr> attrs;
+    attrs.reserve(fi.getNumArguments());
+    for (unsigned i = 0; i < fi.getNumArguments(); ++i)
+      attrs.push_back(fi.getArgAttrDict(i));
+    origArgAttrs[&topOp] = std::move(attrs);
+  }
+
+  struct RestoreArgAttrs {
+    llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> &saved;
+    ~RestoreArgAttrs() {
+      for (auto &[op, attrs] : saved) {
+        if (auto fi = dyn_cast<FunctionOpInterface>(op))
+          for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
+            fi.setArgAttrs(i, attrs[i]);
+      }
+    }
+  } restoreGuard{origArgAttrs};
+
+  triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
+  unsigned checked = 0;
+
+  for (Operation &topOp : mod.getBody()->getOperations()) {
+    auto fi = dyn_cast<FunctionOpInterface>(topOp);
+    if (!fi || fi.isExternal())
+      continue;
+
+    Z3Ctx ctx;
+    GlobalMemConfig memCfg;
+    memCfg.allowPoisonInput = opts.allowPoisonInput;
+    SharedEnv shared(ctx, memCfg);
+    std::vector<Z3Expr> preconds;
+    collectUsedGridPreconds({&topOp}, shared, preconds);
+    std::vector<SymVal> symArgs;
+    std::string errMsg;
+    const auto &savedAttrs = origArgAttrs[&topOp];
+    for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
+      DictionaryAttr aa = (i < savedAttrs.size()) ? savedAttrs[i] : DictionaryAttr();
+      auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], aa,
+                               opts.allowPoisonInput, shared.mem.ptrBits,
+                               shared.mem.trackFPRawBits, preconds, errMsg);
+      if (!v)
+        return {VerifyStatus::Error, errMsg, "", {}, checked, elapsed()};
+      symArgs.push_back(std::move(*v));
+    }
+
+    SymState st(shared, opts.maxUnroll, "ai");
+    std::vector<SymVal> rets;
+    std::vector<RecordedVal> recorded;
+    if (!SymbolicExecutor(st).execFunction(&topOp, symArgs, rets, &recorded))
+      return {VerifyStatus::Error, st.errorMsg, "", {}, checked, elapsed()};
+    if (!st.approxs.empty()) {
+      std::string msg = "Approximations used:";
+      for (const auto &a : st.approxs) msg += " " + a;
+      return {VerifyStatus::Unknown, msg, "", {}, checked, elapsed()};
+    }
+
+    Z3Solver solver(ctx, opts.timeoutMs);
+    for (const auto &p : preconds)
+      solver.add(p);
+    solver.add(st.hitUnrollBound.lnot());
+    solver.add(st.ub.lnot());
+
+    for (const RecordedVal &rv : recorded) {
+      Value val = rv.val;
+      if (!std::holds_alternative<TensorVal>(rv.sym))
+        continue;
+      const auto &tv = std::get<TensorVal>(rv.sym);
+      if (!isa<IntegerType, IndexType, triton::PointerType>(tv.elemType))
+        continue;
+      if (rv.reachCond.isFalse())
+        continue;
+      auto *ai = axisAnalysis.getAxisInfo(val);
+      if (!ai || ai->getRank() == 0)
+        continue;
+
+      unsigned bw = mlirScalarBitWidth(tv.elemType);
+      unsigned ptrStride = 1;
+      if (auto pt = dyn_cast<triton::PointerType>(tv.elemType))
+        ptrStride = mlirScalarByteWidth(pt.getPointeeType());
+
+      llvm::SmallVector<int64_t, 4> shape = tv.shape;
+      if (shape.empty())
+        shape.push_back(1);
+      if (static_cast<int>(shape.size()) != ai->getRank())
+        continue;
+
+      std::vector<Z3Expr> viols;
+
+      if (auto cv = ai->getConstantValue()) {
+        Z3Expr expVal = apIntToBV(ctx, cv->zextOrTrunc(bw));
+        for (size_t i = 0; i < tv.numel(); ++i)
+          viols.push_back(tv.elems[i].np.land(tv.elems[i].val.ne(expVal)));
+      }
+
+      size_t rank = shape.size();
+      llvm::SmallVector<size_t, 4> strides(rank, 1);
+      for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
+        strides[d] = strides[d + 1] * static_cast<size_t>(shape[d + 1]);
+
+      for (size_t d = 0; d < rank; ++d) {
+        int64_t cont = ai->getContiguity(d);
+        int64_t div = ai->getDivisibility(d);
+        int64_t cons = ai->getConstancy(d);
+        int64_t dimSz = shape[d];
+
+        for (size_t f = 0; f < tv.numel(); ++f) {
+          int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(dimSz));
+
+          if (cont > 1 && (cd % cont) != 0) {
+            int64_t baseCd = cd - (cd % cont);
+            size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
+            uint64_t delta = static_cast<uint64_t>(cd - baseCd) * ptrStride;
+            Z3Expr expected = tv.elems[baseF].val.bvadd(ctx.bvVal(delta, bw));
+            viols.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(expected)));
+          }
+
+          if (div > 1 && (cd % cont) == 0) {
+            uint64_t modVal = static_cast<uint64_t>(div);
+            viols.push_back(tv.elems[f].np.land(isDivisibleBy(ctx, tv.elems[f].val, modVal).lnot()));
+          }
+
+          if (cons > 1 && (cd % cons) != 0) {
+            int64_t baseCd = cd - (cd % cons);
+            size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
+            viols.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(tv.elems[baseF].val)));
+          }
+        }
+      }
+
+      if (viols.empty())
+        continue;
+      ++checked;
+
+      solver.push();
+      solver.add(rv.reachCond.land(ctx.mkOr(viols)));
+      Z3_lbool res = solver.check();
+      if (res == Z3_L_TRUE) {
+        Z3Model m = solver.model();
+        auto cex = extractCex(ctx, m, symArgs, {}, {}, opts.cexFull, false);
+        std::string opStr, aiStr;
+        {
+          llvm::raw_string_ostream os(opStr);
+          if (Operation *def = val.getDefiningOp())
+            def->print(os);
+          else
+            val.print(os);
+        }
+        {
+          llvm::raw_string_ostream os(aiStr);
+          ai->print(os);
+        }
+        cex["claimed_axis_info"] = aiStr;
+        cex["concrete_value"] = fmtTV(m, tv, false, opts.cexFull, 16);
+        return {VerifyStatus::Incorrect,
+                "Unsound AxisInfo claimed: " + aiStr,
+                opStr, std::move(cex), checked, elapsed()};
+      }
+      if (res == Z3_L_UNDEF) {
+        std::string opStr;
+        llvm::raw_string_ostream os(opStr);
+        if (Operation *def = val.getDefiningOp())
+          def->print(os);
+        else
+          val.print(os);
+        return {VerifyStatus::Unknown,
+                "Solver unknown on AxisInfo: " + solver.reasonUnknown(),
+                opStr, {}, checked, elapsed()};
+      }
+      solver.pop();
+    }
+  }
+
+  return {VerifyStatus::Correct, "All checked AxisInfo facts are sound!", "", {}, checked, elapsed()};
+}
+
+} // namespace veriton
