@@ -1,0 +1,4 @@
+# Verify veriton-tv and veriton-eval exit 2 cleanly with zero args and --eval single-func works.
+# RUN: bash -c '%veriton-tv >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-eval >/dev/null 2>&1; test $? -eq 2'
+# RUN: bash -c '%veriton-eval --eval --arg=0=7 %S/../eval/concrete_mismatch.srctgt.mlir | grep -q "Outcome: OK"'

@@ -59,6 +59,19 @@ target_include_directories(veriton_smt PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_T
 target_compile_definitions(veriton_smt PRIVATE ${TRITON_TOOL_DEFINES})
 target_compile_options(veriton_smt PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
 
+# Zero-Z3 concrete MLIR evaluator library (never links Z3)
+add_library(veriton_eval OBJECT
+  lib/Eval/EvalState.cpp
+  lib/Eval/EvalControlFlow.cpp
+  lib/Eval/EvalArith.cpp
+  lib/Eval/EvalMath.cpp
+  lib/Eval/EvalTriton.cpp
+  lib/Eval/EvalGpu.cpp
+)
+target_include_directories(veriton_eval PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS})
+target_compile_definitions(veriton_eval PRIVATE ${TRITON_TOOL_DEFINES})
+target_compile_options(veriton_eval PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
+
 function(add_veriton_tool name src use_smt)
   if(use_smt)
     add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common> $<TARGET_OBJECTS:veriton_smt>)
@@ -66,7 +79,7 @@ function(add_veriton_tool name src use_smt)
     target_link_options(${name} PRIVATE -fuse-ld=lld "-Wl,-rpath,${Z3_LIB_DIR}")
     target_link_libraries(${name} PRIVATE ${TRITON_TOOL_OBJECTS} ${TRITON_TOOL_LINK_LIBS} ${Z3_LIBRARY})
   else()
-    add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common>)
+    add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common> $<TARGET_OBJECTS:veriton_eval>)
     target_include_directories(${name} PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS})
     target_link_options(${name} PRIVATE -fuse-ld=lld)
     target_link_libraries(${name} PRIVATE ${TRITON_TOOL_OBJECTS} ${TRITON_TOOL_LINK_LIBS})

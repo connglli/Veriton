@@ -18,7 +18,7 @@ static llvm::cl::OptionCategory VeritonCategory("Veriton Options");
 
 static llvm::cl::list<std::string> InputFiles(llvm::cl::Positional,
                                               llvm::cl::desc("<input .mlir file(s)>"),
-                                              llvm::cl::OneOrMore,
+                                              llvm::cl::ZeroOrMore,
                                               llvm::cl::cat(VeritonCategory));
 
 static llvm::cl::opt<std::string> PassesArg(
@@ -51,6 +51,10 @@ static llvm::cl::opt<bool> AllowPoisonInput(
 
 static llvm::cl::opt<bool> CheckAxisInfo(
     "check-axis-info", llvm::cl::desc("Check soundness of Triton's ModuleAxisInfoAnalysis in Z3"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<bool> ListOps(
+    "list-ops", llvm::cl::desc("List all supported MLIR operations and exit"),
     llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
 
 static void printVerifyResult(const std::string &label, const veriton::VerifyResult &res) {
@@ -86,6 +90,16 @@ int main(int argc, char **argv) {
 
   llvm::cl::HideUnrelatedOptions(VeritonCategory);
   llvm::cl::ParseCommandLineOptions(argc, argv, "Veriton: Z3 SMT Translation Validator for Triton MLIR\n");
+
+  if (ListOps) {
+    for (const auto &op : veriton::getSupportedSMTOps())
+      llvm::outs() << op << "\n";
+    return 0;
+  }
+  if (InputFiles.empty()) {
+    llvm::errs() << "VERITON_ERROR: missing input .mlir file\n";
+    return 2;
+  }
 
   MLIRContext ctx(registry);
   ctx.loadAllAvailableDialects();

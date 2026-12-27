@@ -1,0 +1,175 @@
+#pragma once
+
+#include "veriton/Eval.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
+
+#include <optional>
+#include <vector>
+
+namespace veriton {
+
+inline uint64_t maskU(uint64_t v, unsigned bw) {
+  return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
+}
+
+inline int64_t toS(uint64_t v, unsigned bw) {
+  v = maskU(v, bw);
+  if (bw >= 64)
+    return static_cast<int64_t>(v);
+  uint64_t sb = 1ULL << (bw - 1);
+  return (v & sb) ? static_cast<int64_t>(v | (~0ULL << bw))
+                  : static_cast<int64_t>(v);
+}
+
+inline const llvm::fltSemantics &fpSem(mlir::Type ty) {
+  if (mlir::isa<mlir::Float16Type>(ty)) return llvm::APFloat::IEEEhalf();
+  if (mlir::isa<mlir::BFloat16Type>(ty)) return llvm::APFloat::BFloat();
+  if (mlir::isa<mlir::Float32Type>(ty)) return llvm::APFloat::IEEEsingle();
+  if (mlir::isa<mlir::Float64Type>(ty)) return llvm::APFloat::IEEEdouble();
+  if (mlir::isa<mlir::Float8E5M2Type>(ty)) return llvm::APFloat::Float8E5M2();
+  return llvm::APFloat::IEEEsingle();
+}
+
+inline llvm::APFloat toAPF(uint64_t bits, mlir::Type ty) {
+  return llvm::APFloat(fpSem(ty), llvm::APInt(mlirScalarBitWidth(ty), bits));
+}
+
+inline uint64_t fromAPF(const llvm::APFloat &f) {
+  return f.bitcastToAPInt().getZExtValue();
+}
+
+inline uint64_t fromAPFCanon(const llvm::APFloat &f) {
+  if (f.isNaN())
+    return llvm::APFloat::getNaN(f.getSemantics()).bitcastToAPInt().getZExtValue();
+  return fromAPF(f);
+}
+
+inline bool fmfViol(mlir::arith::FastMathFlags fmf, const llvm::APFloat &f) {
+  if (mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nnan) && f.isNaN())
+    return true;
+  if (mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::ninf) && f.isInfinity())
+    return true;
+  return false;
+}
+
+std::vector<int64_t> resolveMD(const CMemDesc &md);
+
+struct EvalContext {
+  ConcreteExec &exec;
+  EvalState &st;
+  llvm::DenseMap<mlir::Value, CVal> &env;
+  llvm::DenseMap<mlir::Value, CVal> *rec;
+
+  void setVal(mlir::Value v, CVal val) const {
+    env[v] = val;
+    if (rec)
+      (*rec)[v] = std::move(val);
+  }
+
+  void setR(mlir::Operation &op, unsigned idx, CVal val) const {
+    setVal(op.getResult(idx), std::move(val));
+  }
+
+  bool execBlock(mlir::Block &blk, llvm::DenseMap<mlir::Value, CVal> &subEnv,
+                 std::vector<CVal> &yielded,
+                 llvm::DenseMap<mlir::Value, CVal> *r) const {
+    return exec.execBlock(blk, subEnv, yielded, r);
+  }
+
+  template <typename Fn>
+  bool runIntBin(mlir::Operation &op, Fn &&fn, bool divPoisonUB = false) const {
+    const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
+    const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
+    unsigned bw = mlirScalarBitWidth(a.elemTy);
+    CTensor out{a.shape, a.elemTy, {}};
+    out.elems.reserve(a.elems.size());
+    for (size_t i = 0; i < a.elems.size(); ++i) {
+      if (divPoisonUB && b.elems[i].poison) {
+        st.setUB("division by poison");
+        return true;
+      }
+      if (a.elems[i].poison || b.elems[i].poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
+      CElem r = fn(maskU(a.elems[i].bits, bw), maskU(b.elems[i].bits, bw), bw);
+      if (st.ub)
+        return true;
+      out.elems.push_back(r);
+    }
+    setR(op, 0, std::move(out));
+    return true;
+  }
+
+  template <typename Fn>
+  bool runFPBin(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+    const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
+    const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
+    bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+    CTensor out{a.shape, a.elemTy, {}};
+    out.elems.reserve(a.elems.size());
+    for (size_t i = 0; i < a.elems.size(); ++i) {
+      if (a.elems[i].poison || b.elems[i].poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
+      llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
+      llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
+      llvm::APFloat fr = fn(fa, fb);
+      if (fmfViol(fmf, fa) || fmfViol(fmf, fb) || fmfViol(fmf, fr)) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
+      out.elems.push_back({false, fromAPFCanon(fr), hasNsz && fr.isZero()});
+    }
+    setR(op, 0, std::move(out));
+    return true;
+  }
+
+  template <typename Fn>
+  bool runFPMinMax(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Fn &&fn) const {
+    const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
+    const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
+    bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+    CTensor out{a.shape, a.elemTy, {}};
+    out.elems.reserve(a.elems.size());
+    for (size_t i = 0; i < a.elems.size(); ++i) {
+      if (a.elems[i].poison || b.elems[i].poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
+      llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
+      llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
+      llvm::APFloat fr = fn(fa, fb);
+      if (fmfViol(fmf, fa) || fmfViol(fmf, fb) || fmfViol(fmf, fr)) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
+      bool az = false;
+      if (fr.isZero()) {
+        bool aZ = fa.isZero(), bZ = fb.isZero();
+        if (aZ && bZ)
+          az = a.elems[i].anyZero || b.elems[i].anyZero ||
+               (hasNsz && (fa.isNegative() != fb.isNegative()));
+        else if (aZ)
+          az = a.elems[i].anyZero;
+        else if (bZ)
+          az = b.elems[i].anyZero;
+      }
+      out.elems.push_back({false, fromAPFCanon(fr), az});
+    }
+    setR(op, 0, std::move(out));
+    return true;
+  }
+};
+
+std::optional<bool> execEvalArithOrUBOp(mlir::Operation &op, EvalContext &ec);
+std::optional<bool> execEvalMathOp(mlir::Operation &op, EvalContext &ec);
+std::optional<bool> execEvalTritonOp(mlir::Operation &op, EvalContext &ec);
+std::optional<bool> execEvalGpuOp(mlir::Operation &op, EvalContext &ec);
+
+} // namespace veriton

@@ -1,0 +1,3 @@
+# Verify veriton-tv and veriton-eval expose identical supported op lists.
+# RUN: bash -c 'diff -u <(%veriton-tv --list-ops) <(%veriton-eval --list-ops)'
+# RUN: bash -c 'test $(%veriton-tv --list-ops | wc -l) -ge 130'

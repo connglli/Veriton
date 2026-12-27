@@ -82,6 +82,7 @@ private:
 };
 
 TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const TensorVal &b);
+std::vector<std::string> getSupportedSMTOps();
 
 class SymbolicExecutor {
   friend struct ExecContext;
