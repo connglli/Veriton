@@ -70,6 +70,12 @@ Elem iteElem(Z3Ctx &ctx, const Z3Expr &c, const Elem &a, const Elem &b) {
     return a;
   if (c.isFalse())
     return b;
+  if (a.val.raw() == b.val.raw() && a.np.raw() == b.np.raw() &&
+      ((!a.rawBits && !b.rawBits) ||
+       (a.rawBits && b.rawBits && a.rawBits->raw() == b.rawBits->raw())) &&
+      ((!a.anyZero && !b.anyZero) ||
+       (a.anyZero && b.anyZero && a.anyZero->raw() == b.anyZero->raw())))
+    return a;
   std::optional<Z3Expr> rb;
   if (a.rawBits || b.rawBits)
     rb = ctx.ite(c, elemToBV(ctx, a), elemToBV(ctx, b));

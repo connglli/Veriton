@@ -4,12 +4,28 @@
 // ABI-compatible with LLVM/MLIR/Triton (-fno-exceptions -fno-rtti).
 
 #include <z3.h>
+#include <bit>
 #include <cassert>
 #include <cstdint>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace veriton {
+
+namespace detail {
+inline uint64_t maskBW(uint64_t v, unsigned bw) {
+  return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
+}
+inline int64_t sextBW(uint64_t v, unsigned bw) {
+  if (bw >= 64)
+    return static_cast<int64_t>(v);
+  v &= (1ULL << bw) - 1ULL;
+  uint64_t signBit = 1ULL << (bw - 1);
+  return (v & signBit) ? static_cast<int64_t>(v | (~0ULL << bw))
+                       : static_cast<int64_t>(v);
+}
+} // namespace detail
 
 class Z3Ctx;
 class Z3Sort;
@@ -122,6 +138,8 @@ public:
   bool isTrue() const { return Z3_get_bool_value(ctx_, ast_) == Z3_L_TRUE; }
   bool isFalse() const { return Z3_get_bool_value(ctx_, ast_) == Z3_L_FALSE; }
   bool isBVNumeral(uint64_t &out) const {
+    if (Z3_get_ast_kind(ctx_, ast_) != Z3_NUMERAL_AST)
+      return false;
     return Z3_get_numeral_uint64(ctx_, ast_, &out);
   }
   Z3Expr simplify() const { return Z3Expr(ctx_, Z3_simplify(ctx_, ast_)); }
@@ -133,9 +151,16 @@ public:
       return Z3Expr(ctx_, Z3_mk_false(ctx_));
     if (isFalse())
       return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    if (Z3_get_ast_kind(ctx_, ast_) == Z3_APP_AST) {
+      Z3_app app = Z3_to_app(ctx_, ast_);
+      if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) == Z3_OP_NOT)
+        return Z3Expr(ctx_, Z3_get_app_arg(ctx_, app, 0));
+    }
     return Z3Expr(ctx_, Z3_mk_not(ctx_, ast_));
   }
   Z3Expr land(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return *this;
     if (isFalse() || o.isFalse())
       return Z3Expr(ctx_, Z3_mk_false(ctx_));
     if (isTrue())
@@ -146,6 +171,8 @@ public:
     return Z3Expr(ctx_, Z3_mk_and(ctx_, 2, args));
   }
   Z3Expr lor(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return *this;
     if (isTrue() || o.isTrue())
       return Z3Expr(ctx_, Z3_mk_true(ctx_));
     if (isFalse())
@@ -156,40 +183,269 @@ public:
     return Z3Expr(ctx_, Z3_mk_or(ctx_, 2, args));
   }
   Z3Expr implies(const Z3Expr &o) const {
-    if (isFalse() || o.isTrue())
+    if (ast_ == o.ast_ || isFalse() || o.isTrue())
       return Z3Expr(ctx_, Z3_mk_true(ctx_));
     if (isTrue())
       return o;
+    if (o.isFalse())
+      return lnot();
     return Z3Expr(ctx_, Z3_mk_implies(ctx_, ast_, o.ast_));
   }
-  Z3Expr eq(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_eq(ctx_, ast_, o.ast_)); }
+  Z3Expr eq(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    if (isTrue())
+      return o;
+    if (o.isTrue())
+      return *this;
+    if (isFalse())
+      return o.lnot();
+    if (o.isFalse())
+      return lnot();
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b))
+      return Z3Expr(ctx_, a == b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    return Z3Expr(ctx_, Z3_mk_eq(ctx_, ast_, o.ast_));
+  }
   Z3Expr ne(const Z3Expr &o) const { return eq(o).lnot(); }
 
-  // Bitvector ops
-  Z3Expr bvadd(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvadd(ctx_, ast_, o.ast_)); }
-  Z3Expr bvsub(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvsub(ctx_, ast_, o.ast_)); }
-  Z3Expr bvmul(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvmul(ctx_, ast_, o.ast_)); }
-  Z3Expr bvneg() const { return Z3Expr(ctx_, Z3_mk_bvneg(ctx_, ast_)); }
-  Z3Expr bvand(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvand(ctx_, ast_, o.ast_)); }
-  Z3Expr bvor(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvor(ctx_, ast_, o.ast_)); }
-  Z3Expr bvxor(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvxor(ctx_, ast_, o.ast_)); }
-  Z3Expr bvnot() const { return Z3Expr(ctx_, Z3_mk_bvnot(ctx_, ast_)); }
+  // Bitvector ops (with lightweight O(1) constant and identity folding)
+  Z3Expr bvadd(const Z3Expr &o) const {
+    uint64_t a = 0, b = 0;
+    bool ca = isBVNumeral(a), cb = o.isBVNumeral(b);
+    if (cb && b == 0)
+      return *this;
+    if (ca && a == 0)
+      return o;
+    if (ca && cb) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return mkBV(detail::maskBW(a + b, bw), bw);
+    }
+    return Z3Expr(ctx_, Z3_mk_bvadd(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvsub(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return mkBV(0, bvSize());
+    uint64_t a = 0, b = 0;
+    bool ca = isBVNumeral(a), cb = o.isBVNumeral(b);
+    if (cb && b == 0)
+      return *this;
+    if (ca && cb) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return mkBV(detail::maskBW(a - b, bw), bw);
+    }
+    return Z3Expr(ctx_, Z3_mk_bvsub(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvmul(const Z3Expr &o) const {
+    uint64_t a = 0, b = 0;
+    bool ca = isBVNumeral(a), cb = o.isBVNumeral(b);
+    if ((ca && a == 0) || (cb && b == 0))
+      return mkBV(0, bvSize());
+    if (cb && b == 1)
+      return *this;
+    if (ca && a == 1)
+      return o;
+    if (ca && cb) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return mkBV(detail::maskBW(a * b, bw), bw);
+    }
+    return Z3Expr(ctx_, Z3_mk_bvmul(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvneg() const {
+    uint64_t a = 0;
+    if (isBVNumeral(a)) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return mkBV(detail::maskBW(0ULL - a, bw), bw);
+    }
+    return Z3Expr(ctx_, Z3_mk_bvneg(ctx_, ast_));
+  }
+  Z3Expr bvand(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return *this;
+    uint64_t a = 0, b = 0;
+    bool ca = isBVNumeral(a), cb = o.isBVNumeral(b);
+    if ((ca && a == 0) || (cb && b == 0))
+      return mkBV(0, bvSize());
+    if (ca || cb) {
+      unsigned bw = bvSize();
+      if (bw <= 64) {
+        uint64_t ones = detail::maskBW(~0ULL, bw);
+        if (ca && a == ones)
+          return o;
+        if (cb && b == ones)
+          return *this;
+        if (ca && cb)
+          return mkBV(a & b, bw);
+      }
+    }
+    return Z3Expr(ctx_, Z3_mk_bvand(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvor(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return *this;
+    uint64_t a = 0, b = 0;
+    bool ca = isBVNumeral(a), cb = o.isBVNumeral(b);
+    if (ca && a == 0)
+      return o;
+    if (cb && b == 0)
+      return *this;
+    if (ca || cb) {
+      unsigned bw = bvSize();
+      if (bw <= 64) {
+        uint64_t ones = detail::maskBW(~0ULL, bw);
+        if ((ca && a == ones) || (cb && b == ones))
+          return mkBV(ones, bw);
+        if (ca && cb)
+          return mkBV(a | b, bw);
+      }
+    }
+    return Z3Expr(ctx_, Z3_mk_bvor(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvxor(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return mkBV(0, bvSize());
+    uint64_t a = 0, b = 0;
+    bool ca = isBVNumeral(a), cb = o.isBVNumeral(b);
+    if (ca && a == 0)
+      return o;
+    if (cb && b == 0)
+      return *this;
+    if (ca && cb) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return mkBV(detail::maskBW(a ^ b, bw), bw);
+    }
+    return Z3Expr(ctx_, Z3_mk_bvxor(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvnot() const {
+    uint64_t a = 0;
+    if (isBVNumeral(a)) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return mkBV(detail::maskBW(~a, bw), bw);
+    }
+    return Z3Expr(ctx_, Z3_mk_bvnot(ctx_, ast_));
+  }
   Z3Expr bvshl(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvshl(ctx_, ast_, o.ast_)); }
   Z3Expr bvlshr(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvlshr(ctx_, ast_, o.ast_)); }
   Z3Expr bvashr(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvashr(ctx_, ast_, o.ast_)); }
   Z3Expr bvsdiv(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvsdiv(ctx_, ast_, o.ast_)); }
-  Z3Expr bvudiv(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvudiv(ctx_, ast_, o.ast_)); }
+  Z3Expr bvudiv(const Z3Expr &o) const {
+    uint64_t a = 0, b = 0;
+    bool cb = o.isBVNumeral(b);
+    if (cb && b != 0) {
+      unsigned bw = bvSize();
+      if (bw <= 64 && isBVNumeral(a))
+        return mkBV(a / b, bw);
+      if ((b & (b - 1)) == 0) {
+        unsigned tz = static_cast<unsigned>(std::countr_zero(b));
+        if (tz == 0)
+          return *this;
+        if (tz < bw)
+          return extract(bw - 1, tz).zext(tz);
+      }
+    }
+    return Z3Expr(ctx_, Z3_mk_bvudiv(ctx_, ast_, o.ast_));
+  }
   Z3Expr bvsrem(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvsrem(ctx_, ast_, o.ast_)); }
-  Z3Expr bvurem(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvurem(ctx_, ast_, o.ast_)); }
+  Z3Expr bvurem(const Z3Expr &o) const {
+    uint64_t a = 0, b = 0;
+    bool cb = o.isBVNumeral(b);
+    if (cb && b != 0) {
+      unsigned bw = bvSize();
+      if (bw <= 64 && isBVNumeral(a))
+        return mkBV(a % b, bw);
+      if ((b & (b - 1)) == 0) {
+        unsigned tz = static_cast<unsigned>(std::countr_zero(b));
+        if (tz == 0)
+          return mkBV(0, bw);
+        if (tz < bw)
+          return extract(tz - 1, 0).zext(bw - tz);
+      }
+    }
+    return Z3Expr(ctx_, Z3_mk_bvurem(ctx_, ast_, o.ast_));
+  }
 
-  Z3Expr bvslt(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvslt(ctx_, ast_, o.ast_)); }
-  Z3Expr bvsle(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvsle(ctx_, ast_, o.ast_)); }
-  Z3Expr bvsgt(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvsgt(ctx_, ast_, o.ast_)); }
-  Z3Expr bvsge(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvsge(ctx_, ast_, o.ast_)); }
-  Z3Expr bvult(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvult(ctx_, ast_, o.ast_)); }
-  Z3Expr bvule(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvule(ctx_, ast_, o.ast_)); }
-  Z3Expr bvugt(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvugt(ctx_, ast_, o.ast_)); }
-  Z3Expr bvuge(const Z3Expr &o) const { return Z3Expr(ctx_, Z3_mk_bvuge(ctx_, ast_, o.ast_)); }
+  Z3Expr bvslt(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b)) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return Z3Expr(ctx_, detail::sextBW(a, bw) < detail::sextBW(b, bw) ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    }
+    return Z3Expr(ctx_, Z3_mk_bvslt(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvsle(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b)) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return Z3Expr(ctx_, detail::sextBW(a, bw) <= detail::sextBW(b, bw) ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    }
+    return Z3Expr(ctx_, Z3_mk_bvsle(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvsgt(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b)) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return Z3Expr(ctx_, detail::sextBW(a, bw) > detail::sextBW(b, bw) ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    }
+    return Z3Expr(ctx_, Z3_mk_bvsgt(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvsge(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b)) {
+      unsigned bw = bvSize();
+      if (bw <= 64)
+        return Z3Expr(ctx_, detail::sextBW(a, bw) >= detail::sextBW(b, bw) ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    }
+    return Z3Expr(ctx_, Z3_mk_bvsge(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvult(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b) && bvSize() <= 64)
+      return Z3Expr(ctx_, a < b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    return Z3Expr(ctx_, Z3_mk_bvult(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvule(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b) && bvSize() <= 64)
+      return Z3Expr(ctx_, a <= b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    return Z3Expr(ctx_, Z3_mk_bvule(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvugt(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_false(ctx_));
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b) && bvSize() <= 64)
+      return Z3Expr(ctx_, a > b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    return Z3Expr(ctx_, Z3_mk_bvugt(ctx_, ast_, o.ast_));
+  }
+  Z3Expr bvuge(const Z3Expr &o) const {
+    if (ast_ == o.ast_)
+      return Z3Expr(ctx_, Z3_mk_true(ctx_));
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && o.isBVNumeral(b) && bvSize() <= 64)
+      return Z3Expr(ctx_, a >= b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
+    return Z3Expr(ctx_, Z3_mk_bvuge(ctx_, ast_, o.ast_));
+  }
 
   Z3Expr bvaddNoOverflow(const Z3Expr &o, bool isSigned) const {
     return Z3Expr(ctx_, Z3_mk_bvadd_no_overflow(ctx_, ast_, o.ast_, isSigned));
@@ -211,15 +467,41 @@ public:
   }
 
   Z3Expr zext(unsigned extra) const {
-    return extra ? Z3Expr(ctx_, Z3_mk_zero_ext(ctx_, extra, ast_)) : *this;
+    if (!extra)
+      return *this;
+    uint64_t a = 0;
+    unsigned bw = bvSize();
+    if (bw + extra <= 64 && isBVNumeral(a))
+      return mkBV(a, bw + extra);
+    return Z3Expr(ctx_, Z3_mk_zero_ext(ctx_, extra, ast_));
   }
   Z3Expr sext(unsigned extra) const {
-    return extra ? Z3Expr(ctx_, Z3_mk_sign_ext(ctx_, extra, ast_)) : *this;
+    if (!extra)
+      return *this;
+    uint64_t a = 0;
+    unsigned bw = bvSize();
+    if (bw + extra <= 64 && isBVNumeral(a))
+      return mkBV(detail::maskBW(static_cast<uint64_t>(detail::sextBW(a, bw)), bw + extra), bw + extra);
+    return Z3Expr(ctx_, Z3_mk_sign_ext(ctx_, extra, ast_));
   }
   Z3Expr extract(unsigned hi, unsigned lo) const {
+    unsigned bw = bvSize();
+    if (lo == 0 && hi == bw - 1)
+      return *this;
+    uint64_t a = 0;
+    if (bw <= 64 && isBVNumeral(a)) {
+      unsigned outW = hi - lo + 1;
+      return mkBV(detail::maskBW(a >> lo, outW), outW);
+    }
     return Z3Expr(ctx_, Z3_mk_extract(ctx_, hi, lo, ast_));
   }
   Z3Expr concat(const Z3Expr &lo) const {
+    uint64_t a = 0, b = 0;
+    if (isBVNumeral(a) && lo.isBVNumeral(b)) {
+      unsigned w1 = bvSize(), w2 = lo.bvSize();
+      if (w1 + w2 <= 64)
+        return mkBV((a << w2) | b, w1 + w2);
+    }
     return Z3Expr(ctx_, Z3_mk_concat(ctx_, ast_, lo.ast_));
   }
 
@@ -248,6 +530,11 @@ public:
   Z3Expr fpToIEEEBV() const { return Z3Expr(ctx_, Z3_mk_fpa_to_ieee_bv(ctx_, ast_)); }
 
 private:
+  Z3Expr mkBV(uint64_t v, unsigned bits) const {
+    Z3Sort s(ctx_, Z3_mk_bv_sort(ctx_, bits));
+    return Z3Expr(ctx_, Z3_mk_unsigned_int64(ctx_, v, s.raw()));
+  }
+
   Z3_context ctx_ = nullptr;
   Z3_ast ast_ = nullptr;
 };
@@ -335,6 +622,16 @@ public:
       return t;
     if (c.isFalse())
       return f;
+    if (t.raw() == f.raw())
+      return t;
+    if (t.isTrue())
+      return f.isFalse() ? c : c.lor(f);
+    if (t.isFalse())
+      return f.isTrue() ? c.lnot() : c.lnot().land(f);
+    if (f.isFalse())
+      return c.land(t);
+    if (f.isTrue())
+      return c.lnot().lor(t);
     return Z3Expr(ctx_, Z3_mk_ite(ctx_, c.raw(), t.raw(), f.raw()));
   }
   Z3Expr mkAnd(const std::vector<Z3Expr> &xs) const {
@@ -342,11 +639,31 @@ public:
       return boolVal(true);
     std::vector<Z3_ast> raw;
     raw.reserve(xs.size());
+    std::unordered_set<Z3_ast> seen;
+    bool useSet = xs.size() > 16;
+    if (useSet)
+      seen.reserve(xs.size());
     for (const auto &x : xs) {
       if (x.isFalse())
         return boolVal(false);
-      if (!x.isTrue())
-        raw.push_back(x.raw());
+      if (x.isTrue())
+        continue;
+      Z3_ast a = x.raw();
+      if (useSet) {
+        if (!seen.insert(a).second)
+          continue;
+      } else {
+        bool dup = false;
+        for (Z3_ast prev : raw) {
+          if (prev == a) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup)
+          continue;
+      }
+      raw.push_back(a);
     }
     if (raw.empty())
       return boolVal(true);
@@ -359,11 +676,31 @@ public:
       return boolVal(false);
     std::vector<Z3_ast> raw;
     raw.reserve(xs.size());
+    std::unordered_set<Z3_ast> seen;
+    bool useSet = xs.size() > 16;
+    if (useSet)
+      seen.reserve(xs.size());
     for (const auto &x : xs) {
       if (x.isTrue())
         return boolVal(true);
-      if (!x.isFalse())
-        raw.push_back(x.raw());
+      if (x.isFalse())
+        continue;
+      Z3_ast a = x.raw();
+      if (useSet) {
+        if (!seen.insert(a).second)
+          continue;
+      } else {
+        bool dup = false;
+        for (Z3_ast prev : raw) {
+          if (prev == a) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup)
+          continue;
+      }
+      raw.push_back(a);
     }
     if (raw.empty())
       return boolVal(false);

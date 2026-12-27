@@ -160,6 +160,11 @@ public:
                   const Z3Expr &active, Z3Expr &ubOut);
 
   bool hasGlobalWrites() const { return !writtenAddrs_.empty(); }
+  bool identicalGlobalTo(const MemoryState &other) const {
+    return mem_.raw() == other.mem_.raw() &&
+           memNpAllTrue_ == other.memNpAllTrue_ &&
+           (memNpAllTrue_ || memNp_.raw() == other.memNp_.raw());
+  }
   MemoryRefinementQuery buildGlobalRefinementMismatch(const MemoryState &tgt) const;
 
   // ---- Disjoint logical SMEM / TMEM buffers & MemDesc views ----

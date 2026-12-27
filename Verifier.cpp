@@ -261,31 +261,13 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     return {VerifyStatus::Unknown, msg, {}, elapsed()};
   }
 
-  Z3Solver solver(ctx, opts.timeoutMs);
-  for (const auto &p : preconds)
-    solver.add(p);
-  // #sink-safe unroll guard: both sides must finish within maxUnroll
-  solver.add(srcSt.hitUnrollBound.lnot());
-  solver.add(tgtSt.hitUnrollBound.lnot());
-  solver.add(srcSt.ub.lnot());
+  // Syntactic fast-path: build return and memory queries before allocating Z3Solver
+  // so syntactically identical transformations finish with zero solver calls.
+  bool needUBCheck = !tgtSt.ub.isFalse() && tgtSt.ub.raw() != srcSt.ub.raw();
 
-  // Check 1: Target UB
-  solver.push();
-  solver.add(tgtSt.ub);
-  Z3_lbool rUB = solver.check();
-  if (rUB == Z3_L_TRUE) {
-    auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
-    return {VerifyStatus::Incorrect, "Source is more defined than target (target triggered UB)", std::move(cex), elapsed()};
-  }
-  solver.pop();
-  if (rUB == Z3_L_UNDEF)
-    return {VerifyStatus::Unknown, "Solver unknown on UB: " + solver.reasonUnknown(), {}, elapsed()};
-
-  // Check 2: Return values (single combined query for speed; if a value mismatch is found
-  // and poison mismatch is syntactically possible, briefly probe poison first to match Alive2 priority).
+  std::vector<Z3Expr> viols;
+  std::vector<Z3Expr> poisonViols;
   if (!srcRets.empty()) {
-    std::vector<Z3Expr> viols;
-    std::vector<Z3Expr> poisonViols;
     for (size_t i = 0; i < srcRets.size(); ++i) {
       if (std::holds_alternative<TensorVal>(srcRets[i]) &&
           std::holds_alternative<TensorVal>(tgtRets[i])) {
@@ -302,68 +284,102 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
         }
       }
     }
-    if (!viols.empty()) {
-      solver.push();
-      solver.add(ctx.mkOr(viols));
-      Z3_lbool rVal = solver.check();
-      if (rVal == Z3_L_TRUE) {
-        Z3Model m = solver.model();
-        auto cex = extractCex(m, symArgs, srcRets, tgtRets);
-        bool isPoison = false;
-        for (size_t i = 0; i < srcRets.size(); ++i) {
-          if (std::holds_alternative<TensorVal>(srcRets[i])) {
-            const auto &sr = std::get<TensorVal>(srcRets[i]);
-            const auto &tr = std::get<TensorVal>(tgtRets[i]);
-            for (size_t k = 0; k < sr.numel(); ++k)
-              if (m.eval(sr.elems[k].np).isTrue() && m.eval(tr.elems[k].np).isFalse())
-                isPoison = true;
-          }
-        }
-        solver.pop();
-        if (!isPoison) {
-          Z3Expr anyPoison = ctx.mkOr(poisonViols);
-          if (!anyPoison.isFalse()) {
-            solver.push();
-            solver.setTimeout(std::min<unsigned>(opts.timeoutMs, 500));
-            solver.add(anyPoison);
-            if (solver.check() == Z3_L_TRUE) {
-              cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
+  }
+  Z3Expr anyRetViol = ctx.mkOr(viols);
+  bool needRetCheck = !anyRetViol.isFalse();
+
+  MemoryRefinementQuery mq;
+  bool needMemCheck = false;
+  if (opts.checkMemory && !srcSt.mem.identicalGlobalTo(tgtSt.mem)) {
+    mq = srcSt.mem.buildGlobalRefinementMismatch(tgtSt.mem);
+    needMemCheck = mq.hasWrites && !mq.mismatchCond.isFalse();
+  }
+
+  if (!needUBCheck && !needRetCheck && !needMemCheck)
+    return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};
+
+  Z3Solver solver(ctx, opts.timeoutMs);
+  for (const auto &p : preconds)
+    solver.add(p);
+  // #sink-safe unroll guard: both sides must finish within maxUnroll
+  solver.add(srcSt.hitUnrollBound.lnot());
+  solver.add(tgtSt.hitUnrollBound.lnot());
+  solver.add(srcSt.ub.lnot());
+
+  // Check 1: Target UB
+  if (needUBCheck) {
+    solver.push();
+    solver.add(tgtSt.ub);
+    Z3_lbool rUB = solver.check();
+    if (rUB == Z3_L_TRUE) {
+      auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
+      return {VerifyStatus::Incorrect, "Source is more defined than target (target triggered UB)", std::move(cex), elapsed()};
+    }
+    solver.pop();
+    if (rUB == Z3_L_UNDEF)
+      return {VerifyStatus::Unknown, "Solver unknown on UB: " + solver.reasonUnknown(), {}, elapsed()};
+  }
+
+  // Check 2: Return values (single combined query for speed; if a value mismatch is found
+  // and poison mismatch is syntactically possible, briefly probe poison first to match Alive2 priority).
+  if (needRetCheck) {
+    solver.push();
+    solver.add(anyRetViol);
+    Z3_lbool rVal = solver.check();
+    if (rVal == Z3_L_TRUE) {
+      Z3Model m = solver.model();
+      auto cex = extractCex(m, symArgs, srcRets, tgtRets);
+      bool isPoison = false;
+      for (size_t i = 0; i < srcRets.size(); ++i) {
+        if (std::holds_alternative<TensorVal>(srcRets[i])) {
+          const auto &sr = std::get<TensorVal>(srcRets[i]);
+          const auto &tr = std::get<TensorVal>(tgtRets[i]);
+          for (size_t k = 0; k < sr.numel(); ++k)
+            if (m.eval(sr.elems[k].np).isTrue() && m.eval(tr.elems[k].np).isFalse())
               isPoison = true;
-            }
-            solver.pop();
-            solver.setTimeout(opts.timeoutMs);
-          }
         }
-        return {VerifyStatus::Incorrect,
-                isPoison ? "Target is more poisonous than source" : "Value mismatch",
-                std::move(cex), elapsed()};
       }
       solver.pop();
-      if (rVal == Z3_L_UNDEF)
-        return {VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown(), {}, elapsed()};
+      if (!isPoison) {
+        Z3Expr anyPoison = ctx.mkOr(poisonViols);
+        if (!anyPoison.isFalse()) {
+          solver.push();
+          solver.setTimeout(std::min<unsigned>(opts.timeoutMs, 500));
+          solver.add(anyPoison);
+          if (solver.check() == Z3_L_TRUE) {
+            cex = extractCex(solver.model(), symArgs, srcRets, tgtRets);
+            isPoison = true;
+          }
+          solver.pop();
+          solver.setTimeout(opts.timeoutMs);
+        }
+      }
+      return {VerifyStatus::Incorrect,
+              isPoison ? "Target is more poisonous than source" : "Value mismatch",
+              std::move(cex), elapsed()};
     }
+    solver.pop();
+    if (rVal == Z3_L_UNDEF)
+      return {VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown(), {}, elapsed()};
   }
 
   // Check 3: Global memory
-  if (opts.checkMemory) {
-    auto mq = srcSt.mem.buildGlobalRefinementMismatch(tgtSt.mem);
-    if (mq.hasWrites) {
-      solver.push();
-      solver.add(mq.mismatchCond);
-      Z3_lbool rMem = solver.check();
-      if (rMem == Z3_L_TRUE) {
-        Z3Model m = solver.model();
-        auto cex = extractCex(m, symArgs, srcRets, tgtRets);
-        cex["mem_probe_addr"] = m.eval(mq.probeAddr).str();
-        cex["src_mem_byte"] = m.eval(mq.srcByte).str();
-        cex["tgt_mem_byte"] = m.eval(mq.tgtByte).str();
-        cex["tgt_mem_np"] = m.eval(mq.tgtNp).str();
-        return {VerifyStatus::Incorrect, "Mismatch in global memory", std::move(cex), elapsed()};
-      }
-      solver.pop();
-      if (rMem == Z3_L_UNDEF)
-        return {VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown(), {}, elapsed()};
+  if (needMemCheck) {
+    solver.push();
+    solver.add(mq.mismatchCond);
+    Z3_lbool rMem = solver.check();
+    if (rMem == Z3_L_TRUE) {
+      Z3Model m = solver.model();
+      auto cex = extractCex(m, symArgs, srcRets, tgtRets);
+      cex["mem_probe_addr"] = m.eval(mq.probeAddr).str();
+      cex["src_mem_byte"] = m.eval(mq.srcByte).str();
+      cex["tgt_mem_byte"] = m.eval(mq.tgtByte).str();
+      cex["tgt_mem_np"] = m.eval(mq.tgtNp).str();
+      return {VerifyStatus::Incorrect, "Mismatch in global memory", std::move(cex), elapsed()};
     }
+    solver.pop();
+    if (rMem == Z3_L_UNDEF)
+      return {VerifyStatus::Unknown, "Solver unknown on memory: " + solver.reasonUnknown(), {}, elapsed()};
   }
 
   return {VerifyStatus::Correct, "Transformation seems to be correct!", {}, elapsed()};
@@ -699,35 +715,39 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   solver.add(st.hitUnrollBound.lnot());
 
   // 1. Check whether any defined (non-UB) execution exists
-  solver.push();
-  solver.add(st.ub.lnot());
-  Z3_lbool rDef = solver.check();
-  if (rDef == Z3_L_TRUE) {
-    res.definedReachable = true;
-    res.definedExample = extractSingleExecModel(solver.model(), symArgs, rets);
-  }
-  solver.pop();
-  if (rDef == Z3_L_UNDEF) {
-    res.outcome = ExecOutcome::Unknown;
-    res.reason = "Solver unknown on definedness: " + solver.reasonUnknown();
-    res.elapsedSec = elapsed();
-    return res;
+  if (!st.ub.isTrue()) {
+    solver.push();
+    solver.add(st.ub.lnot());
+    Z3_lbool rDef = solver.check();
+    if (rDef == Z3_L_TRUE) {
+      res.definedReachable = true;
+      res.definedExample = extractSingleExecModel(solver.model(), symArgs, rets);
+    }
+    solver.pop();
+    if (rDef == Z3_L_UNDEF) {
+      res.outcome = ExecOutcome::Unknown;
+      res.reason = "Solver unknown on definedness: " + solver.reasonUnknown();
+      res.elapsedSec = elapsed();
+      return res;
+    }
   }
 
   // 2. Check whether UB is reachable
-  solver.push();
-  solver.add(st.ub);
-  Z3_lbool rUB = solver.check();
-  if (rUB == Z3_L_TRUE) {
-    res.ubReachable = true;
-    res.ubCounterexample = extractSingleExecModel(solver.model(), symArgs, rets);
-  }
-  solver.pop();
-  if (rUB == Z3_L_UNDEF) {
-    res.outcome = ExecOutcome::Unknown;
-    res.reason = "Solver unknown on UB check: " + solver.reasonUnknown();
-    res.elapsedSec = elapsed();
-    return res;
+  if (!st.ub.isFalse()) {
+    solver.push();
+    solver.add(st.ub);
+    Z3_lbool rUB = solver.check();
+    if (rUB == Z3_L_TRUE) {
+      res.ubReachable = true;
+      res.ubCounterexample = extractSingleExecModel(solver.model(), symArgs, rets);
+    }
+    solver.pop();
+    if (rUB == Z3_L_UNDEF) {
+      res.outcome = ExecOutcome::Unknown;
+      res.reason = "Solver unknown on UB check: " + solver.reasonUnknown();
+      res.elapsedSec = elapsed();
+      return res;
+    }
   }
 
   // 3. Check whether any defined execution can return poison
@@ -739,10 +759,11 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
           poisonConds.push_back(e.np.lnot());
       }
     }
-    if (!poisonConds.empty()) {
+    Z3Expr anyPoison = ctx.mkOr(poisonConds);
+    if (!anyPoison.isFalse()) {
       solver.push();
       solver.add(st.ub.lnot());
-      solver.add(ctx.mkOr(poisonConds));
+      solver.add(anyPoison);
       Z3_lbool rP = solver.check();
       if (rP == Z3_L_TRUE) {
         res.poisonReturnReachable = true;
