@@ -208,8 +208,18 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(argc, argv, "Veriton: Z3 SMT Translation Validator for Triton MLIR\n");
 
   if (ListOps) {
-    for (const auto &op : veriton::getSupportedSMTOps())
-      llvm::outs() << op << "\n";
+    auto ops = veriton::getSupportedSMTOps();
+    if (JsonOutput) {
+      llvm::outs() << "{\"ops\": [";
+      for (size_t i = 0; i < ops.size(); ++i) {
+        if (i) llvm::outs() << ", ";
+        llvm::outs() << "\"" << veriton::jsonEscape(ops[i]) << "\"";
+      }
+      llvm::outs() << "]}\n";
+    } else {
+      for (const auto &op : ops)
+        llvm::outs() << op << "\n";
+    }
     return 0;
   }
   if (InputFiles.empty())
@@ -218,6 +228,12 @@ int main(int argc, char **argv) {
     return emitEarlyError("expected at most 2 input .mlir files", 2);
   if (InputFiles.size() == 2 && !PassesArg.empty())
     return emitEarlyError("cannot combine 2 input files with --passes", 2);
+  if (CheckAxisInfo && InputFiles.size() > 1)
+    return emitEarlyError("cannot combine --check-axis-info with 2 input files", 2);
+  if (CheckAxisInfo && !PassesArg.empty())
+    return emitEarlyError("cannot combine --check-axis-info with --passes", 2);
+  if (!CheckAxisInfo && InputFiles.size() == 1 && PassesArg.empty() && !FuncArg.empty())
+    return emitEarlyError("cannot use --func in single-file @src/@tgt mode", 2);
   if (UnrollArg == 0)
     return emitEarlyError("--unroll must be >= 1", 2);
 
@@ -234,6 +250,7 @@ int main(int argc, char **argv) {
   opts.cexFull = CexFull;
   opts.smtStats = SmtStatsArg;
   opts.dumpSMT = DumpSmtArg;
+  opts.funcFilter = FuncArg;
 
   std::string err;
 

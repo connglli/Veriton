@@ -23,7 +23,7 @@ static llvm::cl::OptionCategory VeritonExecCategory("Veriton-Exec Options");
 
 static llvm::cl::opt<std::string> InputFile(
     llvm::cl::Positional, llvm::cl::desc("<input .mlir file>"),
-    llvm::cl::Required, llvm::cl::cat(VeritonExecCategory));
+    llvm::cl::init(""), llvm::cl::cat(VeritonExecCategory));
 
 static llvm::cl::opt<std::string> FuncArg(
     "func", llvm::cl::desc("Execute only the named function"),
@@ -77,6 +77,10 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(
       argc, argv, "Veriton-Exec: Z3 Symbolic Single-Function Executor for Triton MLIR\n");
 
+  if (InputFile.empty()) {
+    llvm::errs() << "VERITON_ERROR: missing input .mlir file\n";
+    return 2;
+  }
   if (UnrollArg == 0) {
     llvm::errs() << "VERITON_ERROR: --unroll must be >= 1\n";
     return 2;

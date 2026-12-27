@@ -81,6 +81,10 @@ static bool buildArgs(FunctionOpInterface fi,
       return false;
     }
     if (auto tdTy = dyn_cast<triton::TensorDescType>(ty)) {
+      if (argMap.count(i)) {
+        llvm::errs() << "EVAL_ERROR: cannot pin non-tensor argument --arg=" << i << "\n";
+        return false;
+      }
       veriton::CTensorDesc td;
       auto bsh = tdTy.getShape();
       td.blockShape.assign(bsh.begin(), bsh.end());
@@ -129,6 +133,17 @@ static int comparePair(Operation *sf, Operation *tf,
     if (!veriton::typesStructurallyCompatible(sFI.getArgumentTypes()[i],
                                               tFI.getArgumentTypes()[i])) {
       llvm::outs() << "EVAL_ERROR: argument " << i << " type mismatch\n";
+      return 2;
+    }
+  }
+  if (sFI.getNumResults() != tFI.getNumResults()) {
+    llvm::outs() << "EVAL_ERROR: return count mismatch\n";
+    return 2;
+  }
+  for (unsigned i = 0; i < sFI.getNumResults(); ++i) {
+    if (!veriton::typesStructurallyCompatible(sFI.getResultTypes()[i],
+                                              tFI.getResultTypes()[i])) {
+      llvm::outs() << "EVAL_ERROR: return " << i << " type mismatch\n";
       return 2;
     }
   }
@@ -508,6 +523,22 @@ int main(int argc, char **argv) {
     llvm::errs() << "EVAL_ERROR: cannot combine 2 input files with --passes\n";
     return 2;
   }
+  if (EvalSingle && CheckAxisInfo) {
+    llvm::errs() << "EVAL_ERROR: cannot combine --eval with --check-axis-info\n";
+    return 2;
+  }
+  if ((EvalSingle || CheckAxisInfo) && InputFiles.size() > 1) {
+    llvm::errs() << "EVAL_ERROR: cannot combine --eval/--check-axis-info with 2 input files\n";
+    return 2;
+  }
+  if ((EvalSingle || CheckAxisInfo) && !PassesArg.empty()) {
+    llvm::errs() << "EVAL_ERROR: cannot combine --eval/--check-axis-info with --passes\n";
+    return 2;
+  }
+  if (!EvalSingle && !CheckAxisInfo && InputFiles.size() == 1 && PassesArg.empty() && !FuncArg.empty()) {
+    llvm::errs() << "EVAL_ERROR: cannot use --func in single-file @src/@tgt mode\n";
+    return 2;
+  }
   if (UnrollArg == 0) {
     llvm::errs() << "EVAL_ERROR: --unroll must be >= 1\n";
     return 2;
@@ -555,6 +586,9 @@ int main(int argc, char **argv) {
   if (CheckAxisInfo) {
     auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
     if (!mod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
+    auto funcs = veriton::listDefinedFuncs(*mod, FuncArg);
+    if (funcs.empty()) { llvm::errs() << "EVAL_ERROR: No matching defined functions found\n"; return 2; }
+    if (!validateArgIndices(funcs)) return 2;
     return runAxisInfoCheck(*mod, argMap);
   }
 

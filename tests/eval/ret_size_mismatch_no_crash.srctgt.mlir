@@ -1,5 +1,7 @@
-// Verify veriton-eval handles return size mismatch safely without OOB read.
-// RUN: not %veriton-eval --arg=0=1 %s | grep -q "CONFIRMED_VAL: ret\[0\] size mismatch"
+// Verify veriton-eval and veriton-tv reject mismatched return types/sizes with
+// exit code 2 without crashing or reporting DISAGREE_EQUAL.
+// RUN: bash -c 'out=$(%veriton-eval --arg=0=1 %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_ERROR: return 0 type mismatch"'
+// RUN: bash -c 'out=$(%veriton-tv %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "Return 0 type mismatch"'
 module {
   tt.func @src(%x: i32) -> tensor<4xi32> {
     %r = tt.splat %x : i32 -> tensor<4xi32>

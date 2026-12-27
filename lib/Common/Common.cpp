@@ -114,7 +114,12 @@ bool runPassPipeline(MLIRContext &ctx, ModuleOp mod, llvm::StringRef pipeline,
     return false;
   }
   if (failed(pm.run(mod))) {
-    errOut = "Pass pipeline failed on module!";
+    if (failed(verify(mod))) {
+      verifierFailed = true;
+      errOut = "Pass pipeline produced invalid MLIR (verifier failure)!";
+    } else {
+      errOut = "Pass pipeline failed on module!";
+    }
     return false;
   }
   if (failed(verify(mod))) {
@@ -147,7 +152,7 @@ bool parseDouble(llvm::StringRef s, double &out) {
   errno = 0;
   char *end = nullptr;
   double v = std::strtod(tmp.c_str(), &end);
-  if (end == tmp.c_str() || *end != '\0' || errno == ERANGE)
+  if (end == tmp.c_str() || *end != '\0' || (errno == ERANGE && !std::isfinite(v)))
     return false;
   out = v;
   return true;

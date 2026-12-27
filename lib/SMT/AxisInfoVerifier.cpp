@@ -69,13 +69,19 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
   });
 
   unsigned checked = 0;
+  bool matchedAny = false;
 
   for (Operation &topOp : mod.getBody()->getOperations()) {
     auto fi = dyn_cast<FunctionOpInterface>(topOp);
     if (!fi || fi.isExternal())
       continue;
-    if (fi.isPrivate() && calledPrivate.contains(&topOp))
+    if (!opts.funcFilter.empty()) {
+      if (fi.getName() != opts.funcFilter)
+        continue;
+    } else if (fi.isPrivate() && calledPrivate.contains(&topOp)) {
       continue;
+    }
+    matchedAny = true;
 
     Z3Ctx ctx;
     GlobalMemConfig memCfg;
@@ -234,6 +240,9 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       }
     }
   }
+
+  if (!opts.funcFilter.empty() && !matchedAny)
+    return {VerifyStatus::Error, "No matching defined functions found", "", {}, checked, elapsed()};
 
   return {VerifyStatus::Correct, "All checked AxisInfo facts are sound!", "", {}, checked, elapsed()};
 }

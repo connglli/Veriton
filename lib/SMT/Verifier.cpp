@@ -198,7 +198,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   auto finish = [&](VerifyStatus st, std::string why,
                     std::map<std::string, std::string> cex = {}) -> VerifyResult {
     return VerifyResult{st, std::move(why), std::move(cex), elapsed(),
-                        std::move(stats), std::move(smtQueries)};
+                        std::move(stats), std::move(smtQueries), /*hasSmtStats=*/true};
   };
 
   if (!needUBCheck && !needRetCheck && !needMemCheck && !needVolCheck) {

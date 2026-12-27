@@ -26,7 +26,7 @@ struct VerifyResult {
   double elapsedSec = 0.0;
   SMTStats stats;
   std::vector<std::pair<std::string, std::string>> smtQueries;
-  bool hasSmtStats = true;
+  bool hasSmtStats = false;
 };
 
 struct VerifyOptions {
@@ -39,6 +39,7 @@ struct VerifyOptions {
   bool cexFull = false;
   bool smtStats = false;
   bool dumpSMT = false;
+  std::string funcFilter;
 };
 
 // Verify refinement: tgtFunc refines srcFunc

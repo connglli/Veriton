@@ -18,4 +18,6 @@
 # RUN: bash -c 'set +e; out=$(%veriton-tv --json --smt-stats --concrete-precheck --cex-full %S/../tv/triton/large_tensor_last_lane_bug.srctgt.mlir); rc=$?; test "$rc" -eq 1 && python3 -c "import json,sys; d=json.loads(sys.argv[1]); r=d[\"results\"][0]; assert \"smt_stats\" not in r and \"ret_0[31]\" in r[\"counterexample\"][\"mismatch_lane\"] and \"...\" not in r[\"counterexample\"][\"src_ret_0\"]" "$out"'
 # RUN: bash -c 'set +e; out=$(%veriton-tv --json %S/does_not_exist.mlir); rc=$?; test "$rc" -eq 2 && python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"summary\"][\"error\"]==1 and d[\"results\"][0][\"status\"]==\"error\"" "$out"'
 # RUN: bash -c 'out=$(%veriton-exec --cex-full %S/../tv/triton/large_tensor_last_lane_bug.srctgt.mlir); echo "$out" | grep -q "ret_0 =" && ! echo "$out" | grep -q "\.\.\."'
+# RUN: bash -c '%veriton-tv --json --list-ops | python3 -c "import json,sys; d=json.load(sys.stdin); assert len(d[\"ops\"]) >= 140"'
+# RUN: bash -c 'set +e; out=$(%veriton-tv --json --smt-stats %S/precheck_approx_no_false_pos.mlir); rc=$?; test "$rc" -eq 2 && python3 -c "import json,sys; d=json.loads(sys.argv[1]); r=d[\"results\"][0]; assert r[\"status\"]==\"unknown\" and \"smt_stats\" not in r" "$out"'
 # RUN: bash -c '"$(dirname %veriton-tv)/triton-exec" --list-profiles | grep -q "sm90"'

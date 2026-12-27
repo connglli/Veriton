@@ -103,39 +103,45 @@ static std::optional<CElem> parseAtom(std::string s, Type ty) {
       return std::nullopt;
     return CElem{false, maskU(uval, bw)};
   }
-  if (s.rfind("(_ +zero", 0) == 0)
-    return CElem{false, fromAPF(llvm::APFloat::getZero(fpSem(ty), false))};
-  if (s.rfind("(_ -zero", 0) == 0)
-    return CElem{false, fromAPF(llvm::APFloat::getZero(fpSem(ty), true))};
-  if (s.rfind("(_ +oo", 0) == 0)
-    return CElem{false, fromAPF(llvm::APFloat::getInf(fpSem(ty), false))};
-  if (s.rfind("(_ -oo", 0) == 0)
-    return CElem{false, fromAPF(llvm::APFloat::getInf(fpSem(ty), true))};
-  if (s.rfind("(_ NaN", 0) == 0)
-    return CElem{false, fromAPF(llvm::APFloat::getNaN(fpSem(ty)))};
-  if (s.rfind("(fp ", 0) == 0 && s.back() == ')') {
-    std::istringstream iss(s.substr(4, s.size() - 5));
-    std::string sg, ex, si;
-    if (!(iss >> sg >> ex >> si))
-      return std::nullopt;
-    auto parseBitTok = [](const std::string &t, unsigned &nbits, uint64_t &out) -> bool {
-      if (t.rfind("#x", 0) == 0) {
-        nbits = static_cast<unsigned>(t.size() - 2) * 4;
-        return parseU64(llvm::StringRef(t).substr(2), out, 16);
-      }
-      if (t.rfind("#b", 0) == 0) {
-        nbits = static_cast<unsigned>(t.size() - 2);
-        return parseU64(llvm::StringRef(t).substr(2), out, 2);
-      }
-      return false;
-    };
-    unsigned sb = 0, eb = 0, mb = 0;
-    uint64_t sv = 0, ev = 0, mv = 0;
-    if (!parseBitTok(sg, sb, sv) || !parseBitTok(ex, eb, ev) || !parseBitTok(si, mb, mv))
-      return std::nullopt;
-    return CElem{false, (sv << (eb + mb)) | (ev << mb) | mv};
-  }
   if (isa<FloatType>(ty)) {
+    if (s.rfind("(_ +zero", 0) == 0)
+      return CElem{false, fromAPF(llvm::APFloat::getZero(fpSem(ty), false))};
+    if (s.rfind("(_ -zero", 0) == 0)
+      return CElem{false, fromAPF(llvm::APFloat::getZero(fpSem(ty), true))};
+    if (s.rfind("(_ +oo", 0) == 0) {
+      if (isa<Float8E4M3FNType>(ty)) return std::nullopt;
+      return CElem{false, fromAPF(llvm::APFloat::getInf(fpSem(ty), false))};
+    }
+    if (s.rfind("(_ -oo", 0) == 0) {
+      if (isa<Float8E4M3FNType>(ty)) return std::nullopt;
+      return CElem{false, fromAPF(llvm::APFloat::getInf(fpSem(ty), true))};
+    }
+    if (s.rfind("(_ NaN", 0) == 0)
+      return CElem{false, fromAPF(llvm::APFloat::getNaN(fpSem(ty)))};
+    if (s.rfind("(fp ", 0) == 0 && s.back() == ')') {
+      std::istringstream iss(s.substr(4, s.size() - 5));
+      std::string sg, ex, si;
+      if (!(iss >> sg >> ex >> si))
+        return std::nullopt;
+      auto parseBitTok = [](const std::string &t, unsigned &nbits, uint64_t &out) -> bool {
+        if (t.rfind("#x", 0) == 0) {
+          nbits = static_cast<unsigned>(t.size() - 2) * 4;
+          return parseU64(llvm::StringRef(t).substr(2), out, 16);
+        }
+        if (t.rfind("#b", 0) == 0) {
+          nbits = static_cast<unsigned>(t.size() - 2);
+          return parseU64(llvm::StringRef(t).substr(2), out, 2);
+        }
+        return false;
+      };
+      unsigned sb = 0, eb = 0, mb = 0;
+      uint64_t sv = 0, ev = 0, mv = 0;
+      if (!parseBitTok(sg, sb, sv) || !parseBitTok(ex, eb, ev) || !parseBitTok(si, mb, mv))
+        return std::nullopt;
+      if (sb != 1 || eb == 0 || mb == 0 || sb + eb + mb != bw || bw > 64)
+        return std::nullopt;
+      return CElem{false, (sv << (eb + mb)) | (ev << mb) | mv};
+    }
     llvm::APFloat f(fpSem(ty));
     auto res = f.convertFromString(s, llvm::APFloat::rmNearestTiesToEven);
     if (res)
@@ -165,14 +171,21 @@ std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty,
     return CTensor{sh, ety, {*e}};
   }
   CTensor out{sh, ety, {}};
-  std::string inner = raw;
-  bool isList = (!inner.empty() && inner.front() == '[');
-  if (isList) {
-    inner.erase(inner.begin());
-    if (!inner.empty() && inner.back() == ']')
-      inner.pop_back();
+  size_t ta = raw.find_first_not_of(" \t\r\n");
+  if (ta == std::string::npos) {
+    if (errOut) *errOut = "Empty tensor argument value";
+    return std::nullopt;
+  }
+  size_t tb = raw.find_last_not_of(" \t\r\n");
+  std::string inner = raw.substr(ta, tb - ta + 1);
+  if (inner.front() == '[') {
+    if (inner.size() < 2 || inner.back() != ']') {
+      if (errOut) *errOut = "Malformed tensor list (missing closing ']'): " + raw;
+      return std::nullopt;
+    }
+    inner = inner.substr(1, inner.size() - 2);
   } else {
-    auto e = parseAtom(raw, ety);
+    auto e = parseAtom(inner, ety);
     if (!e) {
       if (errOut) *errOut = "Invalid tensor argument value: " + raw;
       return std::nullopt;
@@ -181,35 +194,45 @@ std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty,
     return out;
   }
   int dep = 0;
+  bool hasEllipsis = false;
   std::string cur;
+  auto pushTok = [&]() -> bool {
+    if (cur.find("...") != std::string::npos) {
+      hasEllipsis = true;
+      return true;
+    }
+    auto e = parseAtom(cur, ety);
+    if (!e) {
+      if (errOut) *errOut = "Invalid tensor element value: " + cur;
+      return false;
+    }
+    out.elems.push_back(*e);
+    return true;
+  };
   for (char c : inner) {
     if (c == '(') ++dep;
     else if (c == ')') --dep;
     if (c == ',' && dep == 0) {
-      if (cur.find("...") == std::string::npos) {
-        auto e = parseAtom(cur, ety);
-        if (!e) {
-          if (errOut) *errOut = "Invalid tensor element value: " + cur;
-          return std::nullopt;
-        }
-        out.elems.push_back(*e);
-      }
+      if (!pushTok())
+        return std::nullopt;
       cur.clear();
     } else {
       cur.push_back(c);
     }
   }
-  if (!cur.empty() && cur.find("...") == std::string::npos) {
-    auto e = parseAtom(cur, ety);
-    if (!e) {
-      if (errOut) *errOut = "Invalid tensor element value: " + cur;
-      return std::nullopt;
-    }
-    out.elems.push_back(*e);
+  if (!cur.empty() && !pushTok())
+    return std::nullopt;
+  if (out.elems.empty()) {
+    if (errOut) *errOut = "Empty tensor list argument: " + raw;
+    return std::nullopt;
+  }
+  if (out.elems.size() > n || (!hasEllipsis && out.elems.size() != n)) {
+    if (errOut) *errOut = "Tensor argument length " + std::to_string(out.elems.size()) +
+                          " does not match expected " + std::to_string(n);
+    return std::nullopt;
   }
   while (out.elems.size() < n)
     out.elems.push_back(CElem{false, 0});
-  out.elems.resize(n);
   return out;
 }
 
