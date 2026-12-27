@@ -30,6 +30,12 @@ struct TensorVal {
 
 using SymVal = std::variant<TensorVal, MemDescVal, AsyncTokenVal, BufferDescVal, TensorDescVal>;
 
+struct RecordedVal {
+  mlir::Value val;
+  SymVal sym;
+  Z3Expr reachCond;
+};
+
 struct SymStateSnapshot {
   MemorySnapshot mem;
   Z3Expr ub;
@@ -94,31 +100,31 @@ public:
   bool execFunction(mlir::Operation *funcOp,
                     const std::vector<SymVal> &argVals,
                     std::vector<SymVal> &outRets,
-                    llvm::DenseMap<mlir::Value, SymVal> *recordedEnv = nullptr);
+                    std::vector<RecordedVal> *recorded = nullptr);
 
 private:
   bool execBlockOps(mlir::Block &blk,
                     llvm::DenseMap<mlir::Value, SymVal> &env,
                     const Z3Expr &pathCond,
                     std::vector<SymVal> &yielded,
-                    llvm::DenseMap<mlir::Value, SymVal> *recordedEnv);
+                    std::vector<RecordedVal> *recorded);
 
   bool execCFG(mlir::Region &region,
                mlir::Block *entry,
                llvm::DenseMap<mlir::Value, SymVal> initEnv,
                const Z3Expr &initPathCond,
                std::vector<SymVal> &outRets,
-               llvm::DenseMap<mlir::Value, SymVal> *recordedEnv);
+               std::vector<RecordedVal> *recorded);
 
   bool execStructuredControlFlow(mlir::Operation &op,
                                  llvm::DenseMap<mlir::Value, SymVal> &env,
                                  const Z3Expr &pathCond,
-                                 llvm::DenseMap<mlir::Value, SymVal> *recordedEnv);
+                                 std::vector<RecordedVal> *recorded);
 
   bool execOp(mlir::Operation &op,
               llvm::DenseMap<mlir::Value, SymVal> &env,
               const Z3Expr &pathCond,
-              llvm::DenseMap<mlir::Value, SymVal> *recordedEnv);
+              std::vector<RecordedVal> *recorded);
 
   std::optional<SymVal> iteSymVal(const Z3Expr &c, const SymVal &a, const SymVal &b);
 

@@ -249,14 +249,14 @@ struct ExecContext {
   SymState &st;
   llvm::DenseMap<mlir::Value, SymVal> &env;
   const Z3Expr &pathCond;
-  llvm::DenseMap<mlir::Value, SymVal> *recordedEnv;
+  std::vector<RecordedVal> *recorded;
 
   Z3Ctx &ctx() const { return st.ctx(); }
 
   void setVal(mlir::Value v, SymVal val) const {
     env[v] = val;
-    if (recordedEnv)
-      (*recordedEnv)[v] = std::move(val);
+    if (recorded)
+      recorded->push_back(RecordedVal{v, std::move(val), pathCond});
   }
 
   void setRes(mlir::Operation &op, unsigned idx, SymVal val) const {
@@ -265,12 +265,12 @@ struct ExecContext {
 
   bool execBlock(mlir::Block &blk, llvm::DenseMap<mlir::Value, SymVal> &subEnv,
                  const Z3Expr &pc, std::vector<SymVal> &yielded,
-                 llvm::DenseMap<mlir::Value, SymVal> *rec) const {
+                 std::vector<RecordedVal> *rec) const {
     return exec.execBlockOps(blk, subEnv, pc, yielded, rec);
   }
 
   bool execStructuredCF(mlir::Operation &op) const {
-    return exec.execStructuredControlFlow(op, env, pathCond, recordedEnv);
+    return exec.execStructuredControlFlow(op, env, pathCond, recorded);
   }
 
   bool execRegionCFG(mlir::Region &region, mlir::Block *entry,

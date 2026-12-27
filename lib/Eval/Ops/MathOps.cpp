@@ -235,33 +235,33 @@ template <> struct OpEval<math::CountTrailingZerosOp> {
 };
 
 template <> struct OpEval<math::ExpOp> {
-  static bool eval(math::ExpOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::exp); }
+  static bool eval(math::ExpOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::exp, o.getFastmath()); }
 };
 template <> struct OpEval<math::Exp2Op> {
-  static bool eval(math::Exp2Op o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::exp2); }
+  static bool eval(math::Exp2Op o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::exp2, o.getFastmath()); }
 };
 template <> struct OpEval<math::LogOp> {
-  static bool eval(math::LogOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::log); }
+  static bool eval(math::LogOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::log, o.getFastmath()); }
 };
 template <> struct OpEval<math::Log2Op> {
-  static bool eval(math::Log2Op o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::log2); }
+  static bool eval(math::Log2Op o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::log2, o.getFastmath()); }
 };
 template <> struct OpEval<math::SinOp> {
-  static bool eval(math::SinOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::sin); }
+  static bool eval(math::SinOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::sin, o.getFastmath()); }
 };
 template <> struct OpEval<math::CosOp> {
-  static bool eval(math::CosOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::cos); }
+  static bool eval(math::CosOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::cos, o.getFastmath()); }
 };
 template <> struct OpEval<math::RsqrtOp> {
   static bool eval(math::RsqrtOp o, EvalContext &ec) {
-    return evalUnaryDoubleMath(*o, ec, [](double d) { return 1.0 / std::sqrt(d); });
+    return evalUnaryDoubleMath(*o, ec, [](double d) { return 1.0 / std::sqrt(d); }, o.getFastmath());
   }
 };
 template <> struct OpEval<math::ErfOp> {
-  static bool eval(math::ErfOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::erf); }
+  static bool eval(math::ErfOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::erf, o.getFastmath()); }
 };
 template <> struct OpEval<math::TanhOp> {
-  static bool eval(math::TanhOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::tanh); }
+  static bool eval(math::TanhOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::tanh, o.getFastmath()); }
 };
 
 void registerMathEvalOps(EvalOpRegistry &reg) {

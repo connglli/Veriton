@@ -1,0 +1,6 @@
+# Verify malformed --arg values fail gracefully with exit code 2 (never SIGABRT under -fno-exceptions).
+# RUN: bash -c '%veriton-eval --eval --arg=abc=1 %S/../tv/arith_ok.srctgt.mlir 2>&1; rc=$?; test "$rc" -eq 2'
+# RUN: bash -c '%veriton-eval --eval --arg=0=notanumber %S/../tv/arith_ok.srctgt.mlir 2>&1; rc=$?; test "$rc" -eq 2'
+# RUN: bash -c '%veriton-eval --eval --arg=0=0xZZZ %S/../tv/arith_ok.srctgt.mlir 2>&1; rc=$?; test "$rc" -eq 2'
+# RUN: bash -c '%veriton-exec --arg=abc=1 %S/../tv/arith_ok.srctgt.mlir 2>&1; rc=$?; test "$rc" -eq 2'
+# RUN: bash -c '%veriton-exec --arg=0=notanumber %S/../tv/arith_ok.srctgt.mlir 2>&1; rc=$?; test "$rc" -ne 134 && test "$rc" -ne 0'

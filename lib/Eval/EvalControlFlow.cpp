@@ -268,7 +268,7 @@ static bool evalCallOp(Operation &op, StringRef calleeName, ValueRange operands,
     ec.st.err = "Unsupported call to external function @" + calleeName.str();
     return false;
   }
-  if (ec.st.callDepth >= 8) {
+  if (ec.st.callDepth >= std::max(8u, ec.st.maxUnroll)) {
     ec.st.boundHit = true;
     return true;
   }

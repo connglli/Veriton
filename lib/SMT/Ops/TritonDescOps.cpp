@@ -11,7 +11,10 @@ namespace {
 
 static Elem makeDescPadElem(ExecContext &ec, const TensorDescVal &td, Type ety) {
   Z3Ctx &ctx = ec.ctx();
-  Elem zeroElem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(true)};
+  std::optional<Z3Expr> zeroRB;
+  if (ec.st.shared().mem.trackFPRawBits && isa<FloatType>(ety))
+    zeroRB = ctx.bvVal(0, mlirScalarBitWidth(ety));
+  Elem zeroElem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(true), zeroRB, std::nullopt};
   if (auto ft = dyn_cast<FloatType>(ety); ft && !td.padNaN.isFalse()) {
     llvm::APFloat nanF = llvm::APFloat::getNaN(ft.getFloatSemantics());
     std::optional<Z3Expr> nanRB;

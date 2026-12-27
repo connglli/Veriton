@@ -327,13 +327,16 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
         for (int64_t n = 1; n < N; ++n) {
           Elem cur = prep(out.elems[static_cast<size_t>(m * N + n)]);
           Z3Expr cmp = isMin ? cur.val.fpLt(acc.val) : cur.val.fpGt(acc.val);
+          Z3Expr zeroTie = acc.val.fpIsZero().land(cur.val.fpIsZero());
+          Z3Expr tieWin = isMin ? cur.val.fpIsNeg() : acc.val.fpIsNeg();
+          Z3Expr pickCur = ctx.ite(zeroTie, tieWin, cmp);
           Z3Expr nv = propNaN
                           ? ctx.ite(acc.val.fpIsNaN().lor(cur.val.fpIsNaN()),
                                     ctx.fpNaN(acc.val.sort()),
-                                    ctx.ite(cmp, cur.val, acc.val))
+                                    ctx.ite(pickCur, cur.val, acc.val))
                           : ctx.ite(acc.val.fpIsNaN(), cur.val,
                                     ctx.ite(cur.val.fpIsNaN(), acc.val,
-                                            ctx.ite(cmp, cur.val, acc.val)));
+                                            ctx.ite(pickCur, cur.val, acc.val)));
           acc = Elem{nv, acc.np.land(cur.np)};
         }
         if (M > 1) rowCache.emplace(rowKey, acc);

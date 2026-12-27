@@ -10,6 +10,7 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
@@ -165,27 +166,28 @@ struct IncomingEdge {
 bool SymbolicExecutor::execFunction(Operation *funcOp,
                                     const std::vector<SymVal> &argVals,
                                     std::vector<SymVal> &outRets,
-                                    llvm::DenseMap<Value, SymVal> *recordedEnv) {
+                                    std::vector<RecordedVal> *recorded) {
   if (funcOp->getNumRegions() == 0 || funcOp->getRegion(0).empty())
     return true;
   Region &body = funcOp->getRegion(0);
   Block &entry = body.front();
+  Z3Expr entryTrue = st_.ctx().boolVal(true);
   llvm::DenseMap<Value, SymVal> env;
   for (size_t i = 0; i < entry.getNumArguments() && i < argVals.size(); ++i) {
     env[entry.getArgument(i)] = argVals[i];
-    if (recordedEnv)
-      (*recordedEnv)[entry.getArgument(i)] = argVals[i];
+    if (recorded)
+      recorded->push_back(RecordedVal{entry.getArgument(i), argVals[i], entryTrue});
   }
   if (body.hasOneBlock())
-    return execBlockOps(entry, env, st_.ctx().boolVal(true), outRets, recordedEnv);
-  return execCFG(body, &entry, std::move(env), st_.ctx().boolVal(true), outRets, recordedEnv);
+    return execBlockOps(entry, env, entryTrue, outRets, recorded);
+  return execCFG(body, &entry, std::move(env), entryTrue, outRets, recorded);
 }
 
 bool SymbolicExecutor::execBlockOps(Block &blk,
                                     llvm::DenseMap<Value, SymVal> &env,
                                     const Z3Expr &pathCond,
                                     std::vector<SymVal> &yielded,
-                                    llvm::DenseMap<Value, SymVal> *recordedEnv) {
+                                    std::vector<RecordedVal> *recorded) {
   for (Operation &op : blk) {
     if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp, scf::ConditionOp,
             triton::ReduceReturnOp, triton::ScanReturnOp,
@@ -195,7 +197,7 @@ bool SymbolicExecutor::execBlockOps(Block &blk,
         yielded.push_back(env[v]);
       return true;
     }
-    if (!execOp(op, env, pathCond, recordedEnv))
+    if (!execOp(op, env, pathCond, recorded))
       return false;
   }
   return true;
@@ -274,7 +276,7 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
                                llvm::DenseMap<Value, SymVal> initEnv,
                                const Z3Expr &initPathCond,
                                std::vector<SymVal> &outRets,
-                               llvm::DenseMap<Value, SymVal> *recordedEnv) {
+                               std::vector<RecordedVal> *recorded) {
   Z3Ctx &ctx = st_.ctx();
 
   // 1. Compute reachable blocks in reverse-postorder (topological DAG order)
@@ -423,8 +425,8 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
 
       for (size_t i = 0; i < blk->getNumArguments() && i < blkArgs.size(); ++i) {
         env[blk->getArgument(i)] = blkArgs[i];
-        if (recordedEnv)
-          (*recordedEnv)[blk->getArgument(i)] = blkArgs[i];
+        if (recorded)
+          recorded->push_back(RecordedVal{blk->getArgument(i), blkArgs[i], reachCond});
       }
 
       st_.mem.restore(entryMem);
@@ -489,7 +491,7 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
           terminated = true;
           break;
         }
-        if (!execOp(op, env, reachCond, recordedEnv))
+        if (!execOp(op, env, reachCond, recorded))
           return false;
       }
 
@@ -525,24 +527,93 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
 // Structured Control Flow: scf.if, scf.for, scf.while
 //===----------------------------------------------------------------------===//
 
+static std::optional<SymVal> makePoisonSymVal(Z3Ctx &ctx, Type rty,
+                                              unsigned ptrBits,
+                                              std::string &errOut) {
+  if (auto tdTy = dyn_cast<triton::TensorDescType>(rty)) {
+    TensorDescVal td;
+    td.base = Elem{ctx.bvVal(0, ptrBits), ctx.boolVal(false)};
+    auto bsh = tdTy.getShape();
+    td.blockShape.assign(bsh.begin(), bsh.end());
+    td.elemType = tdTy.getSignlessBlockType().getElementType();
+    td.shape.assign(bsh.size(), Elem{ctx.bvVal(0, 32), ctx.boolVal(false)});
+    td.strides.assign(bsh.size(), Elem{ctx.bvVal(0, 64), ctx.boolVal(false)});
+    td.padNaN = ctx.boolVal(false);
+    return SymVal{std::move(td)};
+  }
+  if (auto bdTy = dyn_cast<triton::amdgpu::BufferDescType>(rty)) {
+    return SymVal{BufferDescVal{Elem{ctx.bvVal(0, ptrBits), ctx.boolVal(false)},
+                                Elem{ctx.bvVal(0, 32), ctx.boolVal(false)},
+                                bdTy.getElementType()}};
+  }
+  if (isa<triton::gpu::AsyncTokenType>(rty))
+    return SymVal{AsyncTokenVal{}};
+  if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(rty)) {
+    errOut = "Cannot synthesize unreachable result of non-tensor type";
+    return std::nullopt;
+  }
+  Type ety = getElemType(rty);
+  if (!mlirScalarToZ3Sort(ctx, ety, ptrBits)) {
+    errOut = "Unsupported result scalar type";
+    return std::nullopt;
+  }
+  auto sh = getShapeVec(rty);
+  return SymVal{TensorVal{sh, ety,
+                          std::vector<Elem>(numelFromShape(sh),
+                                            Elem{defaultScalarVal(ctx, ety, ptrBits),
+                                                 ctx.boolVal(false)})}};
+}
+
 bool SymbolicExecutor::execStructuredControlFlow(
     Operation &op,
     llvm::DenseMap<Value, SymVal> &env,
     const Z3Expr &pathCond,
-    llvm::DenseMap<Value, SymVal> *recordedEnv) {
+    std::vector<RecordedVal> *recorded) {
   Z3Ctx &ctx = st_.ctx();
   auto setRes = [&](unsigned idx, SymVal val) {
     Value v = op.getResult(idx);
     env[v] = val;
-    if (recordedEnv)
-      (*recordedEnv)[v] = std::move(val);
+    if (recorded)
+      recorded->push_back(RecordedVal{v, std::move(val), pathCond});
+  };
+  auto bindFallback = [&]() -> bool {
+    for (unsigned i = 0; i < op.getNumResults(); ++i) {
+      auto v = makePoisonSymVal(ctx, op.getResult(i).getType(), st_.mem.ptrBits(), st_.errorMsg);
+      if (!v)
+        return false;
+      setRes(i, std::move(*v));
+    }
+    return true;
   };
 
   if (auto o = dyn_cast<scf::IfOp>(op)) {
+    if (pathCond.isFalse())
+      return bindFallback();
     const auto &ct = std::get<TensorVal>(env[o.getCondition()]);
     const Elem &ce = ct.elems[0];
     st_.addUB(pathCond.land(ce.np.lnot()));
     Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
+
+    if (cBool.isTrue()) {
+      auto tEnv = env;
+      std::vector<SymVal> tRets;
+      if (!execBlockOps(o.getThenRegion().front(), tEnv, pathCond, tRets, nullptr))
+        return false;
+      for (unsigned i = 0; i < o.getNumResults() && i < tRets.size(); ++i)
+        setRes(i, std::move(tRets[i]));
+      return true;
+    }
+    if (cBool.isFalse()) {
+      std::vector<SymVal> fRets;
+      if (!o.getElseRegion().empty()) {
+        auto fEnv = env;
+        if (!execBlockOps(o.getElseRegion().front(), fEnv, pathCond, fRets, nullptr))
+          return false;
+      }
+      for (unsigned i = 0; i < o.getNumResults() && i < fRets.size(); ++i)
+        setRes(i, std::move(fRets[i]));
+      return true;
+    }
 
     auto snap0 = st_.snapshot();
     auto tEnv = env;
@@ -595,14 +666,21 @@ bool SymbolicExecutor::execStructuredControlFlow(
         uint64_t signBit = 1ULL << (bw - 1);
         return (u & signBit) ? static_cast<int64_t>(u | (~0ULL << bw)) : static_cast<int64_t>(u);
       };
-      int64_t stepSigned = isUnsigned ? static_cast<int64_t>(stU) : toSigned(stU);
-      if (stepSigned > 0) {
+      bool positiveStep = isUnsigned ? (stU > 0) : (toSigned(stU) > 0);
+      if (positiveStep) {
+        uint64_t stepMag = isUnsigned ? stU : static_cast<uint64_t>(toSigned(stU));
         uint64_t iters = 0;
         if (isUnsigned) {
-          if (lbU < ubU) iters = (ubU - lbU + stU - 1) / stU;
+          if (lbU < ubU) {
+            uint64_t diff = ubU - lbU;
+            iters = 1ULL + (diff - 1ULL) / stepMag;
+          }
         } else {
           int64_t lbI = toSigned(lbU), ubI = toSigned(ubU);
-          if (lbI < ubI) iters = static_cast<uint64_t>((ubI - lbI + stepSigned - 1) / stepSigned);
+          if (lbI < ubI) {
+            uint64_t diff = static_cast<uint64_t>(ubI) - static_cast<uint64_t>(lbI);
+            iters = 1ULL + (diff - 1ULL) / stepMag;
+          }
         }
         if (iters > st_.maxUnroll) {
           st_.hitUnrollBound = st_.hitUnrollBound.lor(pathCond);
@@ -717,6 +795,8 @@ bool SymbolicExecutor::execStructuredControlFlow(
       alive = stepCond;
     }
     st_.hitUnrollBound = st_.hitUnrollBound.lor(pathCond.land(alive));
+    if (!hasFinal)
+      return bindFallback();
     for (unsigned i = 0; i < o.getNumResults() && i < finalVals.size(); ++i)
       setRes(i, finalVals[i]);
     return true;
@@ -744,14 +824,11 @@ static bool bindRegionResults(Operation &op, ExecContext &ec,
     if (i < rets.size()) {
       ec.setRes(op, i, rets[i]);
     } else {
-      Type rty = op.getResult(i).getType();
-      Type ety = getElemType(rty);
-      auto sh = getShapeVec(rty);
-      ec.setRes(op, i,
-                TensorVal{sh, ety,
-                          std::vector<Elem>(numelFromShape(sh),
-                                            Elem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()),
-                                                 ctx.boolVal(false)})});
+      auto v = makePoisonSymVal(ctx, op.getResult(i).getType(),
+                                ec.st.mem.ptrBits(), ec.st.errorMsg);
+      if (!v)
+        return false;
+      ec.setRes(op, i, std::move(*v));
     }
   }
   return true;
@@ -759,6 +836,8 @@ static bool bindRegionResults(Operation &op, ExecContext &ec,
 
 template <> struct OpSMT<scf::ExecuteRegionOp> {
   static bool toSMT(scf::ExecuteRegionOp o, ExecContext &ec) {
+    if (ec.pathCond.isFalse())
+      return bindRegionResults(*o, ec, {});
     Region &reg = o.getRegion();
     if (reg.empty())
       return true;
@@ -771,6 +850,8 @@ template <> struct OpSMT<scf::ExecuteRegionOp> {
 
 static bool callOpToSMT(Operation &op, StringRef calleeName, ValueRange operands,
                         ExecContext &ec) {
+  if (ec.pathCond.isFalse())
+    return bindRegionResults(op, ec, {});
   ModuleOp mod = op.getParentOfType<ModuleOp>();
   if (!mod) {
     ec.st.errorMsg = "Call op outside module";
@@ -782,7 +863,7 @@ static bool callOpToSMT(Operation &op, StringRef calleeName, ValueRange operands
     ec.st.errorMsg = "Unsupported call to external function @" + calleeName.str();
     return false;
   }
-  if (ec.st.callDepth >= 8) {
+  if (ec.st.callDepth >= std::max(8u, ec.st.maxUnroll)) {
     ec.st.hitUnrollBound = ec.st.hitUnrollBound.lor(ec.pathCond);
     return bindRegionResults(op, ec, {});
   }

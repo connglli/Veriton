@@ -11,6 +11,9 @@
 #include "llvm/Support/SourceMgr.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <limits>
 
 using namespace mlir;
 
@@ -122,6 +125,34 @@ bool runPassPipeline(MLIRContext &ctx, ModuleOp mod, llvm::StringRef pipeline,
   return true;
 }
 
+bool parseU64(llvm::StringRef s, uint64_t &out, unsigned radix) {
+  s = s.trim();
+  if (s.empty() || s.front() == '-' || s.front() == '+')
+    return false;
+  return !s.getAsInteger(radix, out);
+}
+
+bool parseI64(llvm::StringRef s, int64_t &out, unsigned radix) {
+  s = s.trim();
+  if (s.empty())
+    return false;
+  return !s.getAsInteger(radix, out);
+}
+
+bool parseDouble(llvm::StringRef s, double &out) {
+  s = s.trim();
+  if (s.empty())
+    return false;
+  std::string tmp = s.str();
+  errno = 0;
+  char *end = nullptr;
+  double v = std::strtod(tmp.c_str(), &end);
+  if (end == tmp.c_str() || *end != '\0' || errno == ERANGE)
+    return false;
+  out = v;
+  return true;
+}
+
 bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs,
                          std::map<unsigned, std::string> &out,
                          std::string &errOut) {
@@ -131,7 +162,13 @@ bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs,
       errOut = "Expected --arg=<idx>=<val>, got: " + a;
       return false;
     }
-    out[static_cast<unsigned>(std::stoul(a.substr(0, pos)))] = a.substr(pos + 1);
+    uint64_t idx = 0;
+    if (!parseU64(llvm::StringRef(a).substr(0, pos), idx, 10) ||
+        idx > std::numeric_limits<unsigned>::max()) {
+      errOut = "Invalid argument index in --arg=" + a;
+      return false;
+    }
+    out[static_cast<unsigned>(idx)] = a.substr(pos + 1);
   }
   return true;
 }

@@ -99,7 +99,13 @@ static bool buildArgs(FunctionOpInterface fi,
       continue;
     }
     if (argMap.count(i)) {
-      args.push_back(veriton::parseArgTensor(argMap.at(i), ty));
+      std::string parseErr;
+      auto parsed = veriton::parseArgTensor(argMap.at(i), ty, &parseErr);
+      if (!parsed) {
+        llvm::errs() << "EVAL_ERROR: " << parseErr << "\n";
+        return false;
+      }
+      args.push_back(std::move(*parsed));
     } else {
       auto sh = veriton::getShapeVec(ty);
       args.push_back(veriton::CTensor{

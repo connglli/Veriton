@@ -24,7 +24,8 @@ static bool fpRoundToSMT(Operation &op, ExecContext &ec, arith::FastMathFlags fm
   return true;
 }
 
-static bool unaryMathUFToSMT(Operation &op, ExecContext &ec) {
+static bool unaryMathUFToSMT(Operation &op, ExecContext &ec,
+                             arith::FastMathFlags fmf) {
   Z3Ctx &ctx = ec.ctx();
   const auto &a = std::get<TensorVal>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
@@ -34,9 +35,14 @@ static bool unaryMathUFToSMT(Operation &op, ExecContext &ec) {
     ec.st.errorMsg = "Unsupported math unary sort";
     return false;
   }
+  bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
   auto uf = ec.st.shared().getUF(op.getName().getStringRef().str(), {*sIn}, *sOut);
   auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
-    return Elem{ctx.mkApp(uf, {e.val}), e.np};
+    Z3Expr r = ctx.mkApp(uf, {e.val});
+    Z3Expr np = e.np;
+    ec.checkFMF1(op, fmf, e.val, r, np);
+    std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
+    return Elem{r, np, std::nullopt, az};
   });
   ec.setRes(op, 0, TensorVal{a.shape, dstEt, std::move(elems)});
   return true;
@@ -154,11 +160,21 @@ template <> struct OpSMT<math::CopySignOp> {
     auto fmf = o.getFastmath();
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
-      Z3Expr r = ctx.ite(eb.val.fpIsNeg(), ea.val.fpAbs().fpNeg(), ea.val.fpAbs());
+      Z3Expr bNeg = eb.rawBits
+                        ? eb.rawBits->extract(eb.rawBits->bvSize() - 1, eb.rawBits->bvSize() - 1)
+                              .eq(ctx.bvVal(1, 1))
+                        : eb.val.fpIsNeg();
+      Z3Expr r = ctx.ite(bNeg, ea.val.fpAbs().fpNeg(), ea.val.fpAbs());
       Z3Expr np = ea.np.land(eb.np);
       ec.checkFMF2(*o, fmf, ea.val, eb.val, r, np);
+      std::optional<Z3Expr> rb;
+      if (ea.rawBits || eb.rawBits) {
+        Z3Expr ba = elemToBV(ctx, ea), bb = elemToBV(ctx, eb);
+        unsigned bw = ba.bvSize();
+        rb = bb.extract(bw - 1, bw - 1).concat(ba.extract(bw - 2, 0));
+      }
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      return Elem{r, np, std::nullopt, az};
+      return Elem{r, np, rb, az};
     });
     ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
@@ -216,7 +232,7 @@ template <> struct OpSMT<math::CountTrailingZerosOp> {
 #define DEFINE_UNARY_MATH_UF_SMT(OpType)                                       \
   template <> struct OpSMT<OpType> {                                           \
     static bool toSMT(OpType o, ExecContext &ec) {                             \
-      return unaryMathUFToSMT(*o, ec);                                         \
+      return unaryMathUFToSMT(*o, ec, o.getFastmath());                        \
     }                                                                          \
   };
 DEFINE_UNARY_MATH_UF_SMT(math::ExpOp)

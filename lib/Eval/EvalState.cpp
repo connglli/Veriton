@@ -72,22 +72,29 @@ std::string fmtEvalElem(const CElem &e, Type ty) {
   return oss.str();
 }
 
-static CElem parseAtom(std::string s, Type ty) {
+static std::optional<CElem> parseAtom(std::string s, Type ty) {
   auto trim = [](std::string x) {
     size_t a = x.find_first_not_of(" \t\r\n");
     size_t b = x.find_last_not_of(" \t\r\n");
     return (a == std::string::npos) ? "" : x.substr(a, b - a + 1);
   };
   s = trim(s);
+  if (s.empty())
+    return std::nullopt;
   if (s == "poison")
     return CElem{true, 0};
   unsigned bw = mlirScalarBitWidth(ty);
-  if (s.rfind("#x", 0) == 0)
-    return CElem{false, maskU(std::stoull(s.substr(2), nullptr, 16), bw)};
-  if (s.rfind("#b", 0) == 0)
-    return CElem{false, maskU(std::stoull(s.substr(2), nullptr, 2), bw)};
-  if (s.rfind("0x", 0) == 0)
-    return CElem{false, maskU(std::stoull(s.substr(2), nullptr, 16), bw)};
+  uint64_t uval = 0;
+  if (s.rfind("#x", 0) == 0 || s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0) {
+    if (!parseU64(llvm::StringRef(s).substr(2), uval, 16))
+      return std::nullopt;
+    return CElem{false, maskU(uval, bw)};
+  }
+  if (s.rfind("#b", 0) == 0 || s.rfind("0b", 0) == 0) {
+    if (!parseU64(llvm::StringRef(s).substr(2), uval, 2))
+      return std::nullopt;
+    return CElem{false, maskU(uval, bw)};
+  }
   if (s.rfind("(_ +zero", 0) == 0)
     return CElem{false, fromAPF(llvm::APFloat::getZero(fpSem(ty), false))};
   if (s.rfind("(_ -zero", 0) == 0)
@@ -101,19 +108,23 @@ static CElem parseAtom(std::string s, Type ty) {
   if (s.rfind("(fp ", 0) == 0 && s.back() == ')') {
     std::istringstream iss(s.substr(4, s.size() - 5));
     std::string sg, ex, si;
-    iss >> sg >> ex >> si;
-    auto parseBitTok = [](const std::string &t, unsigned &nbits) -> uint64_t {
+    if (!(iss >> sg >> ex >> si))
+      return std::nullopt;
+    auto parseBitTok = [](const std::string &t, unsigned &nbits, uint64_t &out) -> bool {
       if (t.rfind("#x", 0) == 0) {
         nbits = static_cast<unsigned>(t.size() - 2) * 4;
-        return std::stoull(t.substr(2), nullptr, 16);
+        return parseU64(llvm::StringRef(t).substr(2), out, 16);
       }
-      nbits = static_cast<unsigned>(t.size() - 2);
-      return std::stoull(t.substr(2), nullptr, 2);
+      if (t.rfind("#b", 0) == 0) {
+        nbits = static_cast<unsigned>(t.size() - 2);
+        return parseU64(llvm::StringRef(t).substr(2), out, 2);
+      }
+      return false;
     };
     unsigned sb = 0, eb = 0, mb = 0;
-    uint64_t sv = parseBitTok(sg, sb);
-    uint64_t ev = parseBitTok(ex, eb);
-    uint64_t mv = parseBitTok(si, mb);
+    uint64_t sv = 0, ev = 0, mv = 0;
+    if (!parseBitTok(sg, sb, sv) || !parseBitTok(ex, eb, ev) || !parseBitTok(si, mb, mv))
+      return std::nullopt;
     return CElem{false, (sv << (eb + mb)) | (ev << mb) | mv};
   }
   if (isa<FloatType>(ty)) {
@@ -122,16 +133,29 @@ static CElem parseAtom(std::string s, Type ty) {
     if (res)
       return CElem{false, fromAPF(f)};
     llvm::consumeError(res.takeError());
+    return std::nullopt;
   }
-  return CElem{false, maskU(static_cast<uint64_t>(std::stoll(s, nullptr, 0)), bw)};
+  int64_t sval = 0;
+  if (parseI64(s, sval, 0))
+    return CElem{false, maskU(static_cast<uint64_t>(sval), bw)};
+  if (parseU64(s, uval, 0))
+    return CElem{false, maskU(uval, bw)};
+  return std::nullopt;
 }
 
-CTensor parseArgTensor(const std::string &raw, Type ty) {
+std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty,
+                                      std::string *errOut) {
   auto sh = getShapeVec(ty);
   Type ety = getElemType(ty);
   size_t n = numelFromShape(sh);
-  if (sh.empty())
-    return CTensor{sh, ety, {parseAtom(raw, ety)}};
+  if (sh.empty()) {
+    auto e = parseAtom(raw, ety);
+    if (!e) {
+      if (errOut) *errOut = "Invalid scalar argument value: " + raw;
+      return std::nullopt;
+    }
+    return CTensor{sh, ety, {*e}};
+  }
   CTensor out{sh, ety, {}};
   std::string inner = raw;
   bool isList = (!inner.empty() && inner.front() == '[');
@@ -140,7 +164,12 @@ CTensor parseArgTensor(const std::string &raw, Type ty) {
     if (!inner.empty() && inner.back() == ']')
       inner.pop_back();
   } else {
-    out.elems.assign(n, parseAtom(raw, ety));
+    auto e = parseAtom(raw, ety);
+    if (!e) {
+      if (errOut) *errOut = "Invalid tensor argument value: " + raw;
+      return std::nullopt;
+    }
+    out.elems.assign(n, *e);
     return out;
   }
   int dep = 0;
@@ -149,15 +178,27 @@ CTensor parseArgTensor(const std::string &raw, Type ty) {
     if (c == '(') ++dep;
     else if (c == ')') --dep;
     if (c == ',' && dep == 0) {
-      if (cur.find("...") == std::string::npos)
-        out.elems.push_back(parseAtom(cur, ety));
+      if (cur.find("...") == std::string::npos) {
+        auto e = parseAtom(cur, ety);
+        if (!e) {
+          if (errOut) *errOut = "Invalid tensor element value: " + cur;
+          return std::nullopt;
+        }
+        out.elems.push_back(*e);
+      }
       cur.clear();
     } else {
       cur.push_back(c);
     }
   }
-  if (!cur.empty() && cur.find("...") == std::string::npos)
-    out.elems.push_back(parseAtom(cur, ety));
+  if (!cur.empty() && cur.find("...") == std::string::npos) {
+    auto e = parseAtom(cur, ety);
+    if (!e) {
+      if (errOut) *errOut = "Invalid tensor element value: " + cur;
+      return std::nullopt;
+    }
+    out.elems.push_back(*e);
+  }
   while (out.elems.size() < n)
     out.elems.push_back(CElem{false, 0});
   out.elems.resize(n);

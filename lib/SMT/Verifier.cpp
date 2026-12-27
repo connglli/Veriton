@@ -1,4 +1,5 @@
 #include "veriton/Verifier.h"
+#include "SemanticsDetail.h"
 
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -253,11 +254,13 @@ static std::string fmtElem(const Z3Model &m, const Elem &e,
 }
 
 static std::map<std::string, std::string> extractCex(
+    Z3Ctx &ctx,
     const Z3Model &m,
     const std::vector<SymVal> &symArgs,
     const std::vector<SymVal> &srcRets,
     const std::vector<SymVal> &tgtRets,
-    bool fullTensors = false) {
+    bool fullTensors = false,
+    bool includeMismatchLane = false) {
   std::map<std::string, std::string> cex;
   auto fmtTV = [&](const TensorVal &tv, bool preserveNaNBits) {
     if (tv.numel() == 1)
@@ -320,11 +323,15 @@ static std::map<std::string, std::string> extractCex(
       cex["src_ret_" + std::to_string(i)] = fmtTV(sr, false);
       cex["tgt_ret_" + std::to_string(i)] = fmtTV(tr, false);
       // Report exact first mismatching tensor coordinate when multi-lane.
-      if (sr.numel() > 1 && sr.numel() == tr.numel() && !cex.count("mismatch_lane")) {
+      if (includeMismatchLane && sr.numel() > 1 && sr.numel() == tr.numel() &&
+          !cex.count("mismatch_lane")) {
         for (size_t k = 0; k < sr.numel(); ++k) {
-          std::string sv = fmtElem(m, sr.elems[k]);
-          std::string tv = fmtElem(m, tr.elems[k]);
-          if (sv != "poison" && sv != tv) {
+          bool sDef = m.eval(sr.elems[k].np).isTrue();
+          bool tDef = m.eval(tr.elems[k].np).isTrue();
+          bool laneViol = sDef && (!tDef || m.eval(elemValRefines(ctx, sr.elems[k], tr.elems[k], sr.elemType)).isFalse());
+          if (laneViol) {
+            std::string sv = fmtElem(m, sr.elems[k]);
+            std::string tv = fmtElem(m, tr.elems[k]);
             llvm::SmallVector<int64_t, 4> coords;
             coordsFromFlat(k, sr.shape, coords);
             std::string coordStr = "ret_" + std::to_string(i) + "[";
@@ -593,7 +600,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     solver.add(tgtSt.ub);
     Z3_lbool rUB = runCheck("target_ub", solver);
     if (rUB == Z3_L_TRUE) {
-      auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets, opts.cexFull);
+      auto cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, false);
       return finish(VerifyStatus::Incorrect, "Source is more defined than target (target triggered UB)", std::move(cex));
     }
     if (rUB == Z3_L_UNDEF)
@@ -654,7 +661,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
       }
       if (rVal == Z3_L_TRUE) {
         Z3Model m = solver.model();
-        auto cex = extractCex(m, symArgs, srcRets, tgtRets, opts.cexFull);
+        auto cex = extractCex(ctx, m, symArgs, srcRets, tgtRets, opts.cexFull, true);
         bool isPoison = false;
         auto checkElemPoison = [&](const Elem &se, const Elem &te) {
           if (m.eval(se.np).isTrue() && m.eval(te.np).isFalse())
@@ -687,7 +694,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
             prepareSolver(std::min<unsigned>(opts.timeoutMs, 500));
             solver.add(anyPoison);
             if (runCheck("return_poison_probe", solver) == Z3_L_TRUE) {
-              cex = extractCex(solver.model(), symArgs, srcRets, tgtRets, opts.cexFull);
+              cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, true);
               isPoison = true;
             }
           }
@@ -708,7 +715,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     Z3_lbool rMem = runCheck("global_memory", solver);
     if (rMem == Z3_L_TRUE) {
       Z3Model m = solver.model();
-      auto cex = extractCex(m, symArgs, srcRets, tgtRets, opts.cexFull);
+      auto cex = extractCex(ctx, m, symArgs, srcRets, tgtRets, opts.cexFull, false);
       cex["mem_probe_addr"] = m.eval(mq.probeAddr).str();
       cex["src_mem_byte"] = m.eval(mq.srcByte).str();
       cex["tgt_mem_byte"] = m.eval(mq.tgtByte).str();
@@ -725,7 +732,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     solver.add(volMismatch);
     Z3_lbool rVol = runCheck("volatile_trace", solver);
     if (rVol == Z3_L_TRUE) {
-      auto cex = extractCex(solver.model(), symArgs, srcRets, tgtRets, opts.cexFull);
+      auto cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, false);
       return finish(VerifyStatus::Incorrect, "Volatile memory access mismatch", std::move(cex));
     }
     if (rVol == Z3_L_UNDEF)
@@ -760,6 +767,17 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     origArgAttrs[&topOp] = std::move(attrs);
   }
 
+  struct RestoreArgAttrs {
+    llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> &saved;
+    ~RestoreArgAttrs() {
+      for (auto &[op, attrs] : saved) {
+        if (auto fi = dyn_cast<FunctionOpInterface>(op))
+          for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
+            fi.setArgAttrs(i, attrs[i]);
+      }
+    }
+  } restoreGuard{origArgAttrs};
+
   triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
   unsigned checked = 0;
 
@@ -789,9 +807,14 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
 
     SymState st(shared, opts.maxUnroll, "ai");
     std::vector<SymVal> rets;
-    llvm::DenseMap<Value, SymVal> recorded;
+    std::vector<RecordedVal> recorded;
     if (!SymbolicExecutor(st).execFunction(&topOp, symArgs, rets, &recorded))
       return {VerifyStatus::Error, st.errorMsg, "", {}, checked, elapsed()};
+    if (!st.approxs.empty()) {
+      std::string msg = "Approximations used:";
+      for (const auto &a : st.approxs) msg += " " + a;
+      return {VerifyStatus::Unknown, msg, "", {}, checked, elapsed()};
+    }
 
     Z3Solver solver(ctx, opts.timeoutMs);
     for (const auto &p : preconds)
@@ -800,11 +823,14 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     solver.add(st.ub.lnot());
 
     // Verify every recorded integer / pointer SSA value against AxisInfo
-    for (auto &[val, sym] : recorded) {
-      if (!std::holds_alternative<TensorVal>(sym))
+    for (const RecordedVal &rv : recorded) {
+      Value val = rv.val;
+      if (!std::holds_alternative<TensorVal>(rv.sym))
         continue;
-      const auto &tv = std::get<TensorVal>(sym);
+      const auto &tv = std::get<TensorVal>(rv.sym);
       if (!isa<IntegerType, IndexType, triton::PointerType>(tv.elemType))
+        continue;
+      if (rv.reachCond.isFalse())
         continue;
       auto *ai = axisAnalysis.getAxisInfo(val);
       if (!ai || ai->getRank() == 0)
@@ -823,13 +849,10 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         continue;
 
       std::vector<Z3Expr> viols;
-      std::vector<std::string> violDesc;
 
       // 1. Check constantValue
       if (auto cv = ai->getConstantValue()) {
-        Z3Expr expVal = (cv->getBitWidth() <= 64)
-                            ? ctx.bvVal(cv->getZExtValue(), bw)
-                            : ctx.bvVal(0, bw);
+        Z3Expr expVal = apIntToBV(ctx, cv->zextOrTrunc(bw));
         for (size_t i = 0; i < tv.numel(); ++i)
           viols.push_back(tv.elems[i].np.land(tv.elems[i].val.ne(expVal)));
       }
@@ -864,8 +887,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
           // Note: Triton's AxisInfo tracks pointer divisibility in BYTES (not elements).
           if (div > 1 && (cd % cont) == 0) {
             uint64_t modVal = static_cast<uint64_t>(div);
-            if (bw >= 64 || modVal < (1ULL << bw))
-              viols.push_back(tv.elems[f].np.land(isDivisibleBy(ctx, tv.elems[f].val, modVal).lnot()));
+            viols.push_back(tv.elems[f].np.land(isDivisibleBy(ctx, tv.elems[f].val, modVal).lnot()));
           }
 
           // Constancy: within group [g*cons .. (g+1)*cons - 1], elem[cd] == elem[g*cons]
@@ -882,11 +904,11 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       ++checked;
 
       solver.push();
-      solver.add(ctx.mkOr(viols));
+      solver.add(rv.reachCond.land(ctx.mkOr(viols)));
       Z3_lbool res = solver.check();
       if (res == Z3_L_TRUE) {
         Z3Model m = solver.model();
-        auto cex = extractCex(m, symArgs, {}, {});
+        auto cex = extractCex(ctx, m, symArgs, {}, {}, opts.cexFull, false);
         std::string opStr, aiStr;
         {
           llvm::raw_string_ostream os(opStr);
@@ -902,16 +924,28 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         cex["claimed_axis_info"] = aiStr;
         // Print concrete tensor value
         std::string tvStr = "[";
-        for (size_t k = 0; k < std::min<size_t>(tv.numel(), 16); ++k) {
+        size_t lim = opts.cexFull ? tv.numel() : std::min<size_t>(tv.numel(), 16);
+        for (size_t k = 0; k < lim; ++k) {
           if (k) tvStr += ", ";
           tvStr += fmtElem(m, tv.elems[k]);
         }
-        if (tv.numel() > 16) tvStr += ", ...";
+        if (tv.numel() > lim) tvStr += ", ...";
         tvStr += "]";
         cex["concrete_value"] = tvStr;
         return {VerifyStatus::Incorrect,
                 "Unsound AxisInfo claimed: " + aiStr,
                 opStr, std::move(cex), checked, elapsed()};
+      }
+      if (res == Z3_L_UNDEF) {
+        std::string opStr;
+        llvm::raw_string_ostream os(opStr);
+        if (Operation *def = val.getDefiningOp())
+          def->print(os);
+        else
+          val.print(os);
+        return {VerifyStatus::Unknown,
+                "Solver unknown on AxisInfo: " + solver.reasonUnknown(),
+                opStr, {}, checked, elapsed()};
       }
       solver.pop();
     }
@@ -939,12 +973,19 @@ static std::optional<Z3Expr> parsePinnedScalar(Z3Ctx &ctx, const std::string &ra
   if (sortOpt->isBV()) {
     unsigned bw = sortOpt->bvSize();
     uint64_t val = 0;
-    if (s.rfind("#x", 0) == 0 || s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0)
-      val = std::stoull(s.substr(2), nullptr, 16);
-    else if (s.rfind("#b", 0) == 0 || s.rfind("0b", 0) == 0)
-      val = std::stoull(s.substr(2), nullptr, 2);
-    else
-      val = static_cast<uint64_t>(std::stoll(s, nullptr, 0));
+    if (s.rfind("#x", 0) == 0 || s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0) {
+      if (!parseU64(llvm::StringRef(s).substr(2), val, 16))
+        return std::nullopt;
+    } else if (s.rfind("#b", 0) == 0 || s.rfind("0b", 0) == 0) {
+      if (!parseU64(llvm::StringRef(s).substr(2), val, 2))
+        return std::nullopt;
+    } else {
+      int64_t sval = 0;
+      if (parseI64(s, sval, 0))
+        val = static_cast<uint64_t>(sval);
+      else if (!parseU64(s, val, 0))
+        return std::nullopt;
+    }
     return ctx.bvVal(val, bw);
   }
   if (sortOpt->isFP()) {
@@ -954,10 +995,15 @@ static std::optional<Z3Expr> parsePinnedScalar(Z3Ctx &ctx, const std::string &ra
     if (s == "-0.0" || s == "-0") return ctx.fpZero(*sortOpt, true);
     if (s == "0.0" || s == "+0.0" || s == "0") return ctx.fpZero(*sortOpt, false);
     if (s.rfind("#x", 0) == 0 || s.rfind("0x", 0) == 0) {
-      uint64_t bits = std::stoull(s.substr(2), nullptr, 16);
+      uint64_t bits = 0;
+      if (!parseU64(llvm::StringRef(s).substr(2), bits, 16))
+        return std::nullopt;
       return ctx.fpFromBV(ctx.bvVal(bits, mlirScalarBitWidth(ety)), *sortOpt);
     }
-    return ctx.fpFromDouble(std::stod(s), *sortOpt);
+    double dv = 0.0;
+    if (!parseDouble(s, dv))
+      return std::nullopt;
+    return ctx.fpFromDouble(dv, *sortOpt);
   }
   return std::nullopt;
 }

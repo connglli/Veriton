@@ -114,8 +114,8 @@ std::vector<std::string> SMTOpRegistry::supportedOps() const {
 bool SymbolicExecutor::execOp(Operation &op,
                               llvm::DenseMap<Value, SymVal> &env,
                               const Z3Expr &pathCond,
-                              llvm::DenseMap<Value, SymVal> *recordedEnv) {
-  ExecContext ec{*this, st_, env, pathCond, recordedEnv};
+                              std::vector<RecordedVal> *recorded) {
+  ExecContext ec{*this, st_, env, pathCond, recorded};
   if (auto res = SMTOpRegistry::instance().dispatch(op, ec))
     return *res;
   st_.errorMsg = "Unsupported op: " + op.getName().getStringRef().str();

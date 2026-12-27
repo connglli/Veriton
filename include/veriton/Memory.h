@@ -166,7 +166,7 @@ struct GlobalMemEnv {
   Z3Expr initMemNp;         // Array(bv(ptrBits - granShift), bool)
   Z3Expr validRead;         // Array(bv(ptrBits - granShift), bool)
   Z3Expr validWrite;        // Array(bv(ptrBits - granShift), bool)
-  std::map<std::pair<size_t, std::string>, Elem> volatileReads;
+  std::map<std::pair<size_t, unsigned>, std::pair<Z3Expr, Z3Expr>> volatileReads;
 
   explicit GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg = {});
   Elem getVolatileRead(size_t seqIdx, mlir::Type elemTy);

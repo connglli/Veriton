@@ -534,23 +534,28 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
 Elem GlobalMemEnv::getVolatileRead(size_t seqIdx, Type elemTy) {
   auto sortOpt = mlirScalarToZ3Sort(ctx, elemTy, ptrBits);
   assert(sortOpt.has_value());
-  std::string keyTy = std::to_string(reinterpret_cast<uintptr_t>(sortOpt->raw()));
-  auto key = std::make_pair(seqIdx, keyTy);
+  unsigned nbytes = mlirScalarByteWidth(elemTy);
+  unsigned bw = mlirScalarBitWidth(elemTy);
+  auto key = std::make_pair(seqIdx, nbytes);
   auto it = volatileReads.find(key);
-  if (it != volatileReads.end())
-    return it->second;
-  std::string nm = "vol_read_" + std::to_string(seqIdx);
-  Z3Expr np = allowPoisonInput ? ctx.constVar(nm + "_np", ctx.boolSort()) : ctx.boolVal(true);
-  Elem res;
-  if (sortOpt->isFP() && trackFPRawBits) {
-    unsigned bw = mlirScalarBitWidth(elemTy);
-    Z3Expr rawBV = ctx.constVar(nm + "_bits", ctx.bvSort(bw));
-    res = Elem{ctx.fpFromBV(rawBV, *sortOpt), np, rawBV, std::nullopt};
+  Z3Expr rawBV, np;
+  if (it != volatileReads.end()) {
+    rawBV = it->second.first;
+    np = it->second.second;
   } else {
-    res = Elem{ctx.constVar(nm, *sortOpt), np};
+    std::string nm = "vol_read_" + std::to_string(seqIdx) + "_b" + std::to_string(nbytes);
+    rawBV = ctx.constVar(nm, ctx.bvSort(8 * nbytes));
+    np = allowPoisonInput ? ctx.constVar(nm + "_np", ctx.boolSort()) : ctx.boolVal(true);
+    volatileReads.emplace(key, std::make_pair(rawBV, np));
   }
-  volatileReads.emplace(std::move(key), res);
-  return res;
+  if (sortOpt->isFP()) {
+    Z3Expr bits = (bw < 8 * nbytes) ? rawBV.extract(bw - 1, 0) : rawBV;
+    std::optional<Z3Expr> rb = trackFPRawBits ? std::optional<Z3Expr>(bits) : std::nullopt;
+    return Elem{ctx.fpFromBV(bits, *sortOpt), np, rb, std::nullopt};
+  }
+  unsigned sbw = sortOpt->bvSize();
+  Z3Expr v = (sbw < 8 * nbytes) ? rawBV.extract(sbw - 1, 0) : rawBV;
+  return Elem{v, np};
 }
 
 MemoryState::MemoryState(GlobalMemEnv &env)
