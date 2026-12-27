@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <unordered_map>
 
 using namespace mlir;
 
@@ -93,6 +94,217 @@ static Z3Expr evalCmpF(Z3Ctx &ctx, arith::CmpFPredicate pred, const Z3Expr &a, c
   case arith::CmpFPredicate::UNE: return nan.lor(a.fpEq(b).lnot());
   }
   llvm_unreachable("unhandled CmpFPredicate");
+}
+
+// ---- Exact AST-key helpers for uniform/duplicate tensor lane CSE ----
+
+struct ElemKey {
+  Z3_ast val;
+  Z3_ast np;
+  Z3_ast rawBits;
+  Z3_ast anyZero;
+  bool operator==(const ElemKey &o) const = default;
+};
+
+static inline ElemKey makeElemKey(const Elem &e) {
+  return ElemKey{e.val.raw(), e.np.raw(),
+                 e.rawBits ? e.rawBits->raw() : nullptr,
+                 e.anyZero ? e.anyZero->raw() : nullptr};
+}
+
+static inline size_t hashCombine(size_t h, const void *p) {
+  size_t k = std::hash<const void *>{}(p);
+  return h ^ (k + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+}
+
+struct ElemKeyHash {
+  size_t operator()(const ElemKey &k) const {
+    size_t h = std::hash<const void *>{}(k.val);
+    h = hashCombine(h, k.np);
+    h = hashCombine(h, k.rawBits);
+    h = hashCombine(h, k.anyZero);
+    return h;
+  }
+};
+
+struct ElemPairKey {
+  ElemKey a, b;
+  bool operator==(const ElemPairKey &o) const = default;
+};
+
+struct ElemPairKeyHash {
+  size_t operator()(const ElemPairKey &k) const {
+    ElemKeyHash eh;
+    size_t h = eh(k.a);
+    size_t h2 = eh(k.b);
+    return h ^ (h2 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+  }
+};
+
+struct ElemTripleKey {
+  ElemKey a, b, c;
+  bool operator==(const ElemTripleKey &o) const = default;
+};
+
+struct ElemTripleKeyHash {
+  size_t operator()(const ElemTripleKey &k) const {
+    ElemKeyHash eh;
+    size_t h = eh(k.a);
+    h ^= eh(k.b) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= eh(k.c) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct AstVecHash {
+  size_t operator()(const std::vector<Z3_ast> &v) const {
+    size_t h = v.size();
+    for (Z3_ast a : v)
+      h = hashCombine(h, a);
+    return h;
+  }
+};
+
+template <typename Fn>
+static std::vector<Elem> mapUnaryElems(const std::vector<Elem> &in, Fn &&fn) {
+  size_t n = in.size();
+  std::vector<Elem> out;
+  out.reserve(n);
+  if (n == 0)
+    return out;
+  if (n == 1) {
+    out.push_back(fn(in[0]));
+    return out;
+  }
+  ElemKey prevK = makeElemKey(in[0]);
+  out.push_back(fn(in[0]));
+  std::unordered_map<ElemKey, Elem, ElemKeyHash> cache;
+  for (size_t i = 1; i < n; ++i) {
+    ElemKey k = makeElemKey(in[i]);
+    if (k == prevK) {
+      out.push_back(out.back());
+      continue;
+    }
+    if (n > 2) {
+      if (cache.empty())
+        cache.emplace(prevK, out.back());
+      auto it = cache.find(k);
+      if (it != cache.end()) {
+        out.push_back(it->second);
+        prevK = k;
+        continue;
+      }
+      Elem r = fn(in[i]);
+      cache.emplace(k, r);
+      out.push_back(std::move(r));
+      prevK = k;
+    } else {
+      out.push_back(fn(in[i]));
+      prevK = k;
+    }
+  }
+  return out;
+}
+
+template <typename Fn>
+static std::vector<Elem> mapBinaryElems(const std::vector<Elem> &a,
+                                        const std::vector<Elem> &b, Fn &&fn) {
+  size_t n = a.size();
+  std::vector<Elem> out;
+  out.reserve(n);
+  if (n == 0)
+    return out;
+  if (n == 1) {
+    out.push_back(fn(a[0], b[0]));
+    return out;
+  }
+  ElemPairKey prevK{makeElemKey(a[0]), makeElemKey(b[0])};
+  out.push_back(fn(a[0], b[0]));
+  std::unordered_map<ElemPairKey, Elem, ElemPairKeyHash> cache;
+  for (size_t i = 1; i < n; ++i) {
+    ElemPairKey k{makeElemKey(a[i]), makeElemKey(b[i])};
+    if (k == prevK) {
+      out.push_back(out.back());
+      continue;
+    }
+    if (n > 2) {
+      if (cache.empty())
+        cache.emplace(prevK, out.back());
+      auto it = cache.find(k);
+      if (it != cache.end()) {
+        out.push_back(it->second);
+        prevK = k;
+        continue;
+      }
+      Elem r = fn(a[i], b[i]);
+      cache.emplace(k, r);
+      out.push_back(std::move(r));
+      prevK = k;
+    } else {
+      out.push_back(fn(a[i], b[i]));
+      prevK = k;
+    }
+  }
+  return out;
+}
+
+template <typename Fn>
+static std::vector<Elem> mapTernaryElems(const std::vector<Elem> &a,
+                                         const std::vector<Elem> &b,
+                                         const std::vector<Elem> &c,
+                                         bool scalarA, Fn &&fn) {
+  size_t n = b.size();
+  std::vector<Elem> out;
+  out.reserve(n);
+  if (n == 0)
+    return out;
+  auto getA = [&](size_t i) -> const Elem & { return scalarA ? a[0] : a[i]; };
+  if (n == 1) {
+    out.push_back(fn(getA(0), b[0], c[0]));
+    return out;
+  }
+  ElemTripleKey prevK{makeElemKey(getA(0)), makeElemKey(b[0]), makeElemKey(c[0])};
+  out.push_back(fn(getA(0), b[0], c[0]));
+  std::unordered_map<ElemTripleKey, Elem, ElemTripleKeyHash> cache;
+  for (size_t i = 1; i < n; ++i) {
+    ElemTripleKey k{makeElemKey(getA(i)), makeElemKey(b[i]), makeElemKey(c[i])};
+    if (k == prevK) {
+      out.push_back(out.back());
+      continue;
+    }
+    if (n > 2) {
+      if (cache.empty())
+        cache.emplace(prevK, out.back());
+      auto it = cache.find(k);
+      if (it != cache.end()) {
+        out.push_back(it->second);
+        prevK = k;
+        continue;
+      }
+      Elem r = fn(getA(i), b[i], c[i]);
+      cache.emplace(k, r);
+      out.push_back(std::move(r));
+      prevK = k;
+    } else {
+      out.push_back(fn(getA(i), b[i], c[i]));
+      prevK = k;
+    }
+  }
+  return out;
+}
+
+static bool isMemoryFreeRegion(Region &r) {
+  bool pure = true;
+  r.walk([&](Operation *op) {
+    if (isa<triton::StoreOp, triton::AtomicStoreOp, triton::AtomicRMWOp,
+            triton::amdgpu::BufferStoreOp, triton::gpu::LocalAllocOp,
+            triton::gpu::LocalDeallocOp, triton::gpu::LocalStoreOp,
+            triton::gpu::AsyncCopyGlobalToLocalOp, triton::gpu::AsyncCommitGroupOp,
+            triton::gpu::AsyncWaitOp, triton::nvidia_gpu::TMEMAllocOp,
+            triton::nvidia_gpu::TMEMStoreOp, triton::nvidia_gpu::TCGen5MMAOp>(op))
+      pure = false;
+  });
+  return pure;
 }
 
 } // namespace
@@ -439,19 +651,17 @@ bool SymbolicExecutor::execOp(Operation &op,
   auto runIntBinOp = [&](auto fn, bool nsw = false, bool nuw = false, bool divPoisonUB = false) {
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
-    TensorVal out{a.shape, a.elemType, {}};
-    out.elems.reserve(a.numel());
-    for (size_t i = 0; i < a.numel(); ++i) {
+    auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
       Z3Expr ubC = ctx.boolVal(false);
       Z3Expr npC = ctx.boolVal(true);
-      Z3Expr v = fn(a.elems[i].val, b.elems[i].val, nsw, nuw, npC, ubC);
+      Z3Expr v = fn(ea.val, eb.val, nsw, nuw, npC, ubC);
       if (divPoisonUB)
-        ubC = ubC.lor(b.elems[i].np.lnot());
+        ubC = ubC.lor(eb.np.lnot());
       if (!ubC.isFalse())
         st_.addUB(pathCond.land(ubC));
-      out.elems.push_back(Elem{v, a.elems[i].np.land(b.elems[i].np).land(npC)});
-    }
-    setRes(0, std::move(out));
+      return Elem{v, ea.np.land(eb.np).land(npC)};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   };
 
@@ -601,16 +811,14 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    TensorVal out{a.shape, a.elemType, {}};
-    out.elems.reserve(a.numel());
-    for (size_t i = 0; i < a.numel(); ++i) {
-      Z3Expr r = fn(a.elems[i].val, b.elems[i].val);
-      Z3Expr np = a.elems[i].np.land(b.elems[i].np);
-      checkFMF(fmf, a.elems[i].val, b.elems[i].val, r, np);
+    auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+      Z3Expr r = fn(ea.val, eb.val);
+      Z3Expr np = ea.np.land(eb.np);
+      checkFMF(fmf, ea.val, eb.val, r, np);
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      out.elems.push_back(Elem{r, np, std::nullopt, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, std::nullopt, az};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   };
 
@@ -618,18 +826,16 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    TensorVal out{a.shape, a.elemType, {}};
-    out.elems.reserve(a.numel());
-    for (size_t i = 0; i < a.numel(); ++i) {
-      const Z3Expr &x = a.elems[i].val;
-      const Z3Expr &y = b.elems[i].val;
+    auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+      const Z3Expr &x = ea.val;
+      const Z3Expr &y = eb.val;
       Z3Expr r = fn(x, y);
-      Z3Expr np = a.elems[i].np.land(b.elems[i].np);
+      Z3Expr np = ea.np.land(eb.np);
       checkFMF(fmf, x, y, r, np);
       std::optional<Z3Expr> az;
-      if (hasNsz || a.elems[i].anyZero || b.elems[i].anyZero) {
-        Z3Expr azA = elemAnyZero(ctx, a.elems[i]);
-        Z3Expr azB = elemAnyZero(ctx, b.elems[i]);
+      if (hasNsz || ea.anyZero || eb.anyZero) {
+        Z3Expr azA = elemAnyZero(ctx, ea);
+        Z3Expr azB = elemAnyZero(ctx, eb);
         Z3Expr aZ = x.fpIsZero();
         Z3Expr bZ = y.fpIsZero();
         Z3Expr bothZ = aZ.land(bZ);
@@ -638,9 +844,9 @@ bool SymbolicExecutor::execOp(Operation &op,
             ctx.ite(bothZ, azA.lor(azB).lor(hasNsz ? oppSignZ : ctx.boolVal(false)),
                     ctx.ite(aZ, azA, azB)));
       }
-      out.elems.push_back(Elem{r, np, std::nullopt, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, std::nullopt, az};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   };
 
@@ -708,8 +914,7 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &a = std::get<TensorVal>(env[o.getOperand()]);
     auto fmf = o.getFastmath();
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    TensorVal out{a.shape, a.elemType, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr r = e.val.fpNeg();
       Z3Expr np = e.np;
       checkFMF1(fmf, e.val, r, np);
@@ -720,9 +925,9 @@ bool SymbolicExecutor::execOp(Operation &op,
         rb = sbit.concat(e.rawBits->extract(bw - 2, 0));
       }
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : e.anyZero;
-      out.elems.push_back(Elem{r, np, rb, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, rb, az};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
 
@@ -731,13 +936,11 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &a = std::get<TensorVal>(env[o.getLhs()]);
     const auto &b = std::get<TensorVal>(env[o.getRhs()]);
     Type ety = getElemType(o.getType());
-    TensorVal out{a.shape, ety, {}};
-    out.elems.reserve(a.numel());
-    for (size_t i = 0; i < a.numel(); ++i) {
-      Z3Expr c = evalCmpI(o.getPredicate(), a.elems[i].val, b.elems[i].val);
-      out.elems.push_back(Elem{ctx.ite(c, ctx.bvVal(1, 1), ctx.bvVal(0, 1)), a.elems[i].np.land(b.elems[i].np)});
-    }
-    setRes(0, std::move(out));
+    auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+      Z3Expr c = evalCmpI(o.getPredicate(), ea.val, eb.val);
+      return Elem{ctx.ite(c, ctx.bvVal(1, 1), ctx.bvVal(0, 1)), ea.np.land(eb.np)};
+    });
+    setRes(0, TensorVal{a.shape, ety, std::move(elems)});
     return true;
   }
   if (auto o = dyn_cast<arith::CmpFOp>(op)) {
@@ -745,34 +948,30 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &b = std::get<TensorVal>(env[o.getRhs()]);
     Type ety = getElemType(o.getType());
     auto fmf = o.getFastmath();
-    TensorVal out{a.shape, ety, {}};
-    out.elems.reserve(a.numel());
-    for (size_t i = 0; i < a.numel(); ++i) {
-      Z3Expr c = evalCmpF(ctx, o.getPredicate(), a.elems[i].val, b.elems[i].val);
-      Z3Expr np = a.elems[i].np.land(b.elems[i].np);
+    auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+      Z3Expr c = evalCmpF(ctx, o.getPredicate(), ea.val, eb.val);
+      Z3Expr np = ea.np.land(eb.np);
       if (arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nnan))
-        np = np.land(a.elems[i].val.fpIsNaN().lnot()).land(b.elems[i].val.fpIsNaN().lnot());
+        np = np.land(ea.val.fpIsNaN().lnot()).land(eb.val.fpIsNaN().lnot());
       if (arith::bitEnumContainsAny(fmf, arith::FastMathFlags::ninf))
-        np = np.land(a.elems[i].val.fpIsInf().lnot()).land(b.elems[i].val.fpIsInf().lnot());
-      out.elems.push_back(Elem{ctx.ite(c, ctx.bvVal(1, 1), ctx.bvVal(0, 1)), np});
-    }
-    setRes(0, std::move(out));
+        np = np.land(ea.val.fpIsInf().lnot()).land(eb.val.fpIsInf().lnot());
+      return Elem{ctx.ite(c, ctx.bvVal(1, 1), ctx.bvVal(0, 1)), np};
+    });
+    setRes(0, TensorVal{a.shape, ety, std::move(elems)});
     return true;
   }
   if (auto o = dyn_cast<arith::SelectOp>(op)) {
     const auto &c = std::get<TensorVal>(env[o.getCondition()]);
     const auto &t = std::get<TensorVal>(env[o.getTrueValue()]);
     const auto &f = std::get<TensorVal>(env[o.getFalseValue()]);
-    TensorVal out{t.shape, t.elemType, {}};
-    out.elems.reserve(t.numel());
-    for (size_t i = 0; i < t.numel(); ++i) {
-      const Elem &ec = (c.numel() == 1) ? c.elems[0] : c.elems[i];
+    auto elems = mapTernaryElems(c.elems, t.elems, f.elems, c.numel() == 1,
+                                 [&](const Elem &ec, const Elem &et, const Elem &ef) {
       Z3Expr cb = ec.val.eq(ctx.bvVal(1, 1));
-      Elem chosen = iteElem(ctx, cb, t.elems[i], f.elems[i]);
+      Elem chosen = iteElem(ctx, cb, et, ef);
       chosen.np = ec.np.land(chosen.np);
-      out.elems.push_back(std::move(chosen));
-    }
-    setRes(0, std::move(out));
+      return chosen;
+    });
+    setRes(0, TensorVal{t.shape, t.elemType, std::move(elems)});
     return true;
   }
 
@@ -793,9 +992,7 @@ bool SymbolicExecutor::execOp(Operation &op,
       truncNsw = arith::bitEnumContainsAny(fl, arith::IntegerOverflowFlags::nsw);
       truncNuw = arith::bitEnumContainsAny(fl, arith::IntegerOverflowFlags::nuw);
     }
-    TensorVal out{a.shape, dstEt, {}};
-    out.elems.reserve(a.numel());
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr v = e.val;
       Z3Expr np = e.np;
       if (nneg)
@@ -809,9 +1006,9 @@ bool SymbolicExecutor::execOp(Operation &op,
         if (truncNsw)
           np = np.land(v.sext(srcBW - dstBW).eq(e.val));
       }
-      out.elems.push_back(Elem{v, np});
-    }
-    setRes(0, std::move(out));
+      return Elem{v, np};
+    });
+    setRes(0, TensorVal{a.shape, dstEt, std::move(elems)});
     return true;
   }
 
@@ -824,16 +1021,13 @@ bool SymbolicExecutor::execOp(Operation &op,
       st_.errorMsg = "Unsupported bitcast destination type";
       return false;
     }
-    TensorVal out{getShapeVec(rty), dstEt, {}};
-    out.elems.reserve(a.numel());
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr bv = elemToBV(ctx, e);
       if (dstSortOpt->isFP())
-        out.elems.push_back(Elem{ctx.fpFromBV(bv, *dstSortOpt), e.np, bv, std::nullopt});
-      else
-        out.elems.push_back(Elem{bv, e.np});
-    }
-    setRes(0, std::move(out));
+        return Elem{ctx.fpFromBV(bv, *dstSortOpt), e.np, bv, std::nullopt};
+      return Elem{bv, e.np};
+    });
+    setRes(0, TensorVal{getShapeVec(rty), dstEt, std::move(elems)});
     return true;
   }
 
@@ -856,15 +1050,14 @@ bool SymbolicExecutor::execOp(Operation &op,
         rm = ctx.rtz();
     }
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    TensorVal out{a.shape, dstEt, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr r = ctx.fpToFP(rm, e.val, *dstSortOpt);
       Z3Expr np = e.np;
       checkFMF1(fmf, e.val, r, np);
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      out.elems.push_back(Elem{r, np, std::nullopt, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, std::nullopt, az};
+    });
+    setRes(0, TensorVal{a.shape, dstEt, std::move(elems)});
     return true;
   }
 
@@ -881,16 +1074,15 @@ bool SymbolicExecutor::execOp(Operation &op,
     if (auto uo = dyn_cast<arith::UIToFPOp>(op))
       nneg = uo.getNonNeg();
     unsigned srcBW = mlirScalarBitWidth(a.elemType);
-    TensorVal out{a.shape, dstEt, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr np = e.np;
       if (nneg)
         np = np.land(e.val.bvsge(ctx.bvVal(0, srcBW)));
-      out.elems.push_back(Elem{isSigned ? ctx.bvToFPSigned(ctx.rne(), e.val, *dstSortOpt)
-                                        : ctx.bvToFPUnsigned(ctx.rne(), e.val, *dstSortOpt),
-                               np});
-    }
-    setRes(0, std::move(out));
+      return Elem{isSigned ? ctx.bvToFPSigned(ctx.rne(), e.val, *dstSortOpt)
+                           : ctx.bvToFPUnsigned(ctx.rne(), e.val, *dstSortOpt),
+                  np};
+    });
+    setRes(0, TensorVal{a.shape, dstEt, std::move(elems)});
     return true;
   }
 
@@ -908,16 +1100,10 @@ bool SymbolicExecutor::execOp(Operation &op,
                      : isa<Float16Type>(a.elemType) ? 11u
                      : isa<Float32Type>(a.elemType) ? 24u
                      : 53u;
-    TensorVal out{a.shape, dstEt, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Sort s = e.val.sort();
       Z3Expr v = isSigned ? ctx.fpToSBV(ctx.rtz(), e.val, dstBW)
                           : ctx.fpToUBV(ctx.rtz(), e.val, dstBW);
-      // Exact RTZ range check without fpRoundToIntegral:
-      // - Unsigned: trunc(x) in [0, 2^N - 1]  <=>  x > -1.0 && x < 2^N
-      // - Signed:   trunc(x) in [-2^(N-1), 2^(N-1) - 1]
-      //     <=> x > -(2^(N-1) + 1) && x < 2^(N-1)  when (N-1) < sigBits (exact in float sort s)
-      //     <=> x >= -2^(N-1)      && x < 2^(N-1)  when (N-1) >= sigBits (ULP >= 1, no fractions)
       Z3Expr inRng = e.val.fpIsNaN().lnot().land(e.val.fpIsInf().lnot());
       if (isSigned) {
         unsigned expBits = dstBW - 1;
@@ -935,9 +1121,9 @@ bool SymbolicExecutor::execOp(Operation &op,
           inRng = inRng.land(e.val.fpLt(ctx.fpFromDouble(p, s)));
         }
       }
-      out.elems.push_back(Elem{v, e.np.land(inRng)});
-    }
-    setRes(0, std::move(out));
+      return Elem{v, e.np.land(inRng)};
+    });
+    setRes(0, TensorVal{a.shape, dstEt, std::move(elems)});
     return true;
   }
 
@@ -946,18 +1132,17 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     unsigned bw = mlirScalarBitWidth(a.elemType);
     Z3Expr z = ctx.bvVal(0, bw);
-    TensorVal out{a.shape, a.elemType, {}};
-    for (const auto &e : a.elems)
-      out.elems.push_back(Elem{ctx.ite(e.val.bvslt(z), e.val.bvneg(), e.val), e.np});
-    setRes(0, std::move(out));
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
+      return Elem{ctx.ite(e.val.bvslt(z), e.val.bvneg(), e.val), e.np};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
   if (auto o = dyn_cast<math::AbsFOp>(op)) {
     const auto &a = std::get<TensorVal>(env[o.getOperand()]);
     auto fmf = o.getFastmath();
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    TensorVal out{a.shape, a.elemType, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr r = e.val.fpAbs();
       Z3Expr np = e.np;
       checkFMF1(fmf, e.val, r, np);
@@ -967,9 +1152,9 @@ bool SymbolicExecutor::execOp(Operation &op,
         rb = ctx.bvVal(0, 1).concat(e.rawBits->extract(bw - 2, 0));
       }
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      out.elems.push_back(Elem{r, np, rb, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, rb, az};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
   if (auto o = dyn_cast<math::FmaOp>(op)) {
@@ -988,15 +1173,15 @@ bool SymbolicExecutor::execOp(Operation &op,
       default: rm = ctx.rne(); break;
       }
     }
-    TensorVal out{a.shape, a.elemType, {}};
-    for (size_t i = 0; i < a.numel(); ++i) {
-      Z3Expr r = ctx.fpFMA(rm, a.elems[i].val, b.elems[i].val, c.elems[i].val);
-      Z3Expr np = a.elems[i].np.land(b.elems[i].np).land(c.elems[i].np);
-      checkFMF3(fmf, a.elems[i].val, b.elems[i].val, c.elems[i].val, r, np);
+    auto elems = mapTernaryElems(a.elems, b.elems, c.elems, false,
+                                 [&](const Elem &ea, const Elem &eb, const Elem &ec) {
+      Z3Expr r = ctx.fpFMA(rm, ea.val, eb.val, ec.val);
+      Z3Expr np = ea.np.land(eb.np).land(ec.np);
+      checkFMF3(fmf, ea.val, eb.val, ec.val, r, np);
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      out.elems.push_back(Elem{r, np, std::nullopt, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, std::nullopt, az};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
   if (isa<math::SqrtOp, triton::PreciseSqrtOp>(op)) {
@@ -1005,15 +1190,14 @@ bool SymbolicExecutor::execOp(Operation &op,
     if (auto so = dyn_cast<math::SqrtOp>(op))
       fmf = so.getFastmath();
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    TensorVal out{a.shape, a.elemType, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr r = ctx.fpSqrt(ctx.rne(), e.val);
       Z3Expr np = e.np;
       checkFMF1(fmf, e.val, r, np);
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      out.elems.push_back(Elem{r, np, std::nullopt, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, std::nullopt, az};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
   if (isa<math::FloorOp, math::CeilOp, math::TruncOp, math::RoundOp, math::RoundEvenOp>(op)) {
@@ -1030,15 +1214,14 @@ bool SymbolicExecutor::execOp(Operation &op,
                 : isa<math::TruncOp>(op) ? ctx.rtz()
                 : isa<math::RoundOp>(op) ? ctx.rna()
                 : ctx.rne();
-    TensorVal out{a.shape, a.elemType, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr r = ctx.fpRoundToIntegral(rm, e.val);
       Z3Expr np = e.np;
       checkFMF1(fmf, e.val, r, np);
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      out.elems.push_back(Elem{r, np, std::nullopt, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, std::nullopt, az};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
   if (auto o = dyn_cast<math::CopySignOp>(op)) {
@@ -1046,22 +1229,20 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &b = std::get<TensorVal>(env[o.getRhs()]);
     auto fmf = o.getFastmath();
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    TensorVal out{a.shape, a.elemType, {}};
-    for (size_t i = 0; i < a.numel(); ++i) {
-      Z3Expr r = ctx.ite(b.elems[i].val.fpIsNeg(), a.elems[i].val.fpAbs().fpNeg(), a.elems[i].val.fpAbs());
-      Z3Expr np = a.elems[i].np.land(b.elems[i].np);
-      checkFMF(fmf, a.elems[i].val, b.elems[i].val, r, np);
+    auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
+      Z3Expr r = ctx.ite(eb.val.fpIsNeg(), ea.val.fpAbs().fpNeg(), ea.val.fpAbs());
+      Z3Expr np = ea.np.land(eb.np);
+      checkFMF(fmf, ea.val, eb.val, r, np);
       std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(r.fpIsZero()) : std::nullopt;
-      out.elems.push_back(Elem{r, np, std::nullopt, az});
-    }
-    setRes(0, std::move(out));
+      return Elem{r, np, std::nullopt, az};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
   if (isa<math::CountLeadingZerosOp, math::CountTrailingZerosOp, math::CtPopOp>(op)) {
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     unsigned bw = mlirScalarBitWidth(a.elemType);
-    TensorVal out{a.shape, a.elemType, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr v = ctx.bvVal(0, bw);
       if (isa<math::CtPopOp>(op)) {
         for (unsigned k = 0; k < bw; ++k)
@@ -1075,9 +1256,9 @@ bool SymbolicExecutor::execOp(Operation &op,
         for (int k = static_cast<int>(bw) - 1; k >= 0; --k)
           v = ctx.ite(e.val.extract(k, k).eq(ctx.bvVal(1, 1)), ctx.bvVal(k, bw), v);
       }
-      out.elems.push_back(Elem{v, e.np});
-    }
-    setRes(0, std::move(out));
+      return Elem{v, e.np};
+    });
+    setRes(0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
   if (isa<math::ExpOp, math::Exp2Op, math::LogOp, math::Log2Op, math::SinOp,
@@ -1091,10 +1272,10 @@ bool SymbolicExecutor::execOp(Operation &op,
       return false;
     }
     auto uf = st_.shared().getUF(op.getName().getStringRef().str(), {*sIn}, *sOut);
-    TensorVal out{a.shape, dstEt, {}};
-    for (const auto &e : a.elems)
-      out.elems.push_back(Elem{ctx.mkApp(uf, {e.val}), e.np});
-    setRes(0, std::move(out));
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
+      return Elem{ctx.mkApp(uf, {e.val}), e.np};
+    });
+    setRes(0, TensorVal{a.shape, dstEt, std::move(elems)});
     return true;
   }
 
@@ -1102,25 +1283,23 @@ bool SymbolicExecutor::execOp(Operation &op,
   if (isa<triton::IntToPtrOp>(op)) {
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     Type dstEt = getElemType(op.getResult(0).getType());
-    TensorVal out{a.shape, dstEt, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       unsigned bw = e.val.bvSize();
       Z3Expr v = (bw < 64) ? e.val.zext(64 - bw) : (bw > 64 ? e.val.extract(63, 0) : e.val);
-      out.elems.push_back(Elem{v, e.np});
-    }
-    setRes(0, std::move(out));
+      return Elem{v, e.np};
+    });
+    setRes(0, TensorVal{a.shape, dstEt, std::move(elems)});
     return true;
   }
   if (isa<triton::PtrToIntOp>(op)) {
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     Type dstEt = getElemType(op.getResult(0).getType());
     unsigned dstBW = mlirScalarBitWidth(dstEt);
-    TensorVal out{a.shape, dstEt, {}};
-    for (const auto &e : a.elems) {
+    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr v = (dstBW < 64) ? e.val.extract(dstBW - 1, 0) : e.val;
-      out.elems.push_back(Elem{v, e.np});
-    }
-    setRes(0, std::move(out));
+      return Elem{v, e.np};
+    });
+    setRes(0, TensorVal{a.shape, dstEt, std::move(elems)});
     return true;
   }
   if (auto o = dyn_cast<triton::AddPtrOp>(op)) {
@@ -1129,18 +1308,14 @@ bool SymbolicExecutor::execOp(Operation &op,
     auto ptrTy = cast<triton::PointerType>(ptrT.elemType);
     unsigned elemBytes = mlirScalarByteWidth(ptrTy.getPointeeType());
     unsigned pbw = st_.mem.ptrBits();
-    TensorVal out{ptrT.shape, ptrT.elemType, {}};
-    out.elems.reserve(ptrT.numel());
-    for (size_t i = 0; i < ptrT.numel(); ++i) {
-      const Elem &ep = ptrT.elems[i];
-      const Elem &eo = offT.elems[i];
+    auto elems = mapBinaryElems(ptrT.elems, offT.elems, [&](const Elem &ep, const Elem &eo) {
       unsigned obw = eo.val.bvSize();
       Z3Expr oPtr = (obw < pbw) ? eo.val.sext(pbw - obw)
                                 : (obw > pbw ? eo.val.extract(pbw - 1, 0) : eo.val);
       Z3Expr addr = ep.val.bvadd(oPtr.bvmul(ctx.bvVal(elemBytes, pbw)));
-      out.elems.push_back(Elem{addr, ep.np.land(eo.np)});
-    }
-    setRes(0, std::move(out));
+      return Elem{addr, ep.np.land(eo.np)};
+    });
+    setRes(0, TensorVal{ptrT.shape, ptrT.elemType, std::move(elems)});
     return true;
   }
 
@@ -1150,11 +1325,11 @@ bool SymbolicExecutor::execOp(Operation &op,
     const auto &lot = std::get<TensorVal>(env[o.getMin()]);
     const auto &hit = std::get<TensorVal>(env[o.getMax()]);
     bool propNan = (o.getPropagateNan() == triton::PropagateNan::ALL);
-    TensorVal out{xt.shape, xt.elemType, {}};
-    for (size_t i = 0; i < xt.numel(); ++i) {
-      const Z3Expr &x = xt.elems[i].val;
-      const Z3Expr &lo = lot.elems[i].val;
-      const Z3Expr &hi = hit.elems[i].val;
+    auto elems = mapTernaryElems(xt.elems, lot.elems, hit.elems, false,
+                                 [&](const Elem &ex, const Elem &elo, const Elem &ehi) {
+      const Z3Expr &x = ex.val;
+      const Z3Expr &lo = elo.val;
+      const Z3Expr &hi = ehi.val;
       Z3Sort s = x.sort();
       Z3Expr v;
       if (propNan) {
@@ -1164,9 +1339,9 @@ bool SymbolicExecutor::execOp(Operation &op,
         Z3Expr mx = ctx.ite(x.fpIsNaN(), lo, ctx.ite(lo.fpIsNaN(), x, ctx.ite(x.fpGt(lo), x, lo)));
         v = ctx.ite(mx.fpIsNaN(), hi, ctx.ite(hi.fpIsNaN(), mx, ctx.ite(mx.fpLt(hi), mx, hi)));
       }
-      out.elems.push_back(Elem{v, xt.elems[i].np.land(lot.elems[i].np).land(hit.elems[i].np)});
-    }
-    setRes(0, std::move(out));
+      return Elem{v, ex.np.land(elo.np).land(ehi.np)};
+    });
+    setRes(0, TensorVal{xt.shape, xt.elemType, std::move(elems)});
     return true;
   }
 
@@ -1306,18 +1481,41 @@ bool SymbolicExecutor::execOp(Operation &op,
     Type ety = getElemType(o.getType());
     unsigned bw = mlirScalarBitWidth(ety);
     int64_t nbins = dstShape[0];
+
+    // Deduplicate identical (src, mask) lanes into weighted contributions.
+    struct HistLane {
+      Elem src;
+      Z3Expr m;
+      Z3Expr mNp;
+      uint64_t mult;
+    };
+    std::vector<HistLane> uniqueLanes;
+    std::unordered_map<ElemPairKey, size_t, ElemPairKeyHash> laneIdx;
+    Elem trueMaskElem{ctx.bvVal(1, 1), ctx.boolVal(true)};
+    for (size_t i = 0; i < src.numel(); ++i) {
+      const Elem &me = mask ? mask->elems[i] : trueMaskElem;
+      ElemPairKey k{makeElemKey(src.elems[i]), makeElemKey(me)};
+      auto [it, ins] = laneIdx.emplace(k, uniqueLanes.size());
+      if (ins) {
+        Z3Expr m = mask ? me.val.eq(ctx.bvVal(1, 1)) : ctx.boolVal(true);
+        uniqueLanes.push_back(HistLane{src.elems[i], m, me.np, 1});
+      } else {
+        uniqueLanes[it->second].mult += 1;
+      }
+    }
+
     TensorVal out{dstShape, ety, {}};
+    out.elems.reserve(static_cast<size_t>(nbins));
+    Z3Expr sharedNp = ctx.boolVal(true);
+    for (const auto &l : uniqueLanes)
+      sharedNp = sharedNp.land(l.mNp).land(l.m.implies(l.src.np));
     for (int64_t b = 0; b < nbins; ++b) {
       Z3Expr cnt = ctx.bvVal(0, bw);
-      Z3Expr np = ctx.boolVal(true);
-      for (size_t i = 0; i < src.numel(); ++i) {
-        Z3Expr m = mask ? mask->elems[i].val.eq(ctx.bvVal(1, 1)) : ctx.boolVal(true);
-        Z3Expr mNp = mask ? mask->elems[i].np : ctx.boolVal(true);
-        Z3Expr hit = m.land(src.elems[i].val.eq(ctx.bvVal(b, src.elems[i].val.bvSize())));
-        cnt = cnt.bvadd(ctx.ite(hit, ctx.bvVal(1, bw), ctx.bvVal(0, bw)));
-        np = np.land(mNp).land(m.implies(src.elems[i].np));
+      for (const auto &l : uniqueLanes) {
+        Z3Expr hit = l.m.land(l.src.val.eq(ctx.bvVal(b, l.src.val.bvSize())));
+        cnt = cnt.bvadd(ctx.ite(hit, ctx.bvVal(l.mult, bw), ctx.bvVal(0, bw)));
       }
-      out.elems.push_back(Elem{cnt, np});
+      out.elems.push_back(Elem{cnt, sharedNp});
     }
     setRes(0, std::move(out));
     return true;
@@ -1341,11 +1539,34 @@ bool SymbolicExecutor::execOp(Operation &op,
     }
     bool isFP = isa<FloatType>(c.elemType);
     TensorVal out{getShapeVec(o.getType()), c.elemType, {}};
-    out.elems.reserve(static_cast<size_t>(batch * M * N));
+    size_t totalOut = static_cast<size_t>(batch * M * N);
+    out.elems.reserve(totalOut);
+    std::unordered_map<std::vector<Z3_ast>, Elem, AstVecHash> dotCache;
+    std::vector<Z3_ast> key;
+    if (totalOut > 1)
+      key.reserve(static_cast<size_t>(2 + 4 * K));
     for (int64_t bi = 0; bi < batch; ++bi) {
       for (int64_t mi = 0; mi < M; ++mi) {
         for (int64_t ni = 0; ni < N; ++ni) {
           size_t ci = static_cast<size_t>(bi * M * N + mi * N + ni);
+          if (totalOut > 1) {
+            key.clear();
+            key.push_back(c.elems[ci].val.raw());
+            key.push_back(c.elems[ci].np.raw());
+            for (int64_t ki = 0; ki < K; ++ki) {
+              const Elem &ea = a.elems[static_cast<size_t>(bi * M * K + mi * K + ki)];
+              const Elem &eb = b.elems[static_cast<size_t>(bi * K * N + ki * N + ni)];
+              key.push_back(ea.val.raw());
+              key.push_back(ea.np.raw());
+              key.push_back(eb.val.raw());
+              key.push_back(eb.np.raw());
+            }
+            auto it = dotCache.find(key);
+            if (it != dotCache.end()) {
+              out.elems.push_back(it->second);
+              continue;
+            }
+          }
           Elem acc = c.elems[ci];
           for (int64_t ki = 0; ki < K; ++ki) {
             const Elem &ea = a.elems[static_cast<size_t>(bi * M * K + mi * K + ki)];
@@ -1363,7 +1584,9 @@ bool SymbolicExecutor::execOp(Operation &op,
               acc = Elem{acc.val.bvadd(va.bvmul(vb)), acc.np.land(ea.np).land(eb.np)};
             }
           }
-          out.elems.push_back(acc);
+          if (totalOut > 1)
+            dotCache.emplace(key, acc);
+          out.elems.push_back(std::move(acc));
         }
       }
     }
@@ -1385,13 +1608,40 @@ bool SymbolicExecutor::execOp(Operation &op,
         outShape.push_back(srcShape[d]);
     size_t outN = numelFromShape(outShape);
     Block &comb = o.getCombineOp().front();
+    bool canMemo = (outN > 1) && isMemoryFreeRegion(o.getCombineOp());
 
     std::vector<std::vector<Elem>> outLists(nIn);
+    std::unordered_map<std::vector<Z3_ast>, std::vector<Elem>, AstVecHash> sliceCache;
+    std::vector<Z3_ast> sliceKey;
+    if (canMemo)
+      sliceKey.reserve(static_cast<size_t>(axisLen) * nIn * 4);
+
     llvm::SmallVector<int64_t, 4> oc, sc;
     for (size_t of = 0; of < outN; ++of) {
       coordsFromFlat(of, outShape, oc);
       sc = oc;
       sc.insert(sc.begin() + axis, 0);
+      if (canMemo) {
+        sliceKey.clear();
+        for (int64_t k = 0; k < axisLen; ++k) {
+          sc[axis] = k;
+          size_t fk = flatFromCoords(sc, srcShape);
+          for (size_t r = 0; r < nIn; ++r) {
+            const Elem &e = srcs[r]->elems[fk];
+            sliceKey.push_back(e.val.raw());
+            sliceKey.push_back(e.np.raw());
+            sliceKey.push_back(e.rawBits ? e.rawBits->raw() : nullptr);
+            sliceKey.push_back(e.anyZero ? e.anyZero->raw() : nullptr);
+          }
+        }
+        auto it = sliceCache.find(sliceKey);
+        if (it != sliceCache.end()) {
+          for (size_t r = 0; r < nIn; ++r)
+            outLists[r].push_back(it->second[r]);
+          continue;
+        }
+        sc[axis] = 0;
+      }
       size_t f0 = flatFromCoords(sc, srcShape);
       std::vector<SymVal> accs;
       for (size_t r = 0; r < nIn; ++r)
@@ -1409,8 +1659,16 @@ bool SymbolicExecutor::execOp(Operation &op,
           return false;
         accs = std::move(nextAccs);
       }
-      for (size_t r = 0; r < nIn; ++r)
-        outLists[r].push_back(std::get<TensorVal>(accs[r]).elems[0]);
+      std::vector<Elem> resSlice;
+      resSlice.reserve(nIn);
+      for (size_t r = 0; r < nIn; ++r) {
+        const Elem &re = std::get<TensorVal>(accs[r]).elems[0];
+        outLists[r].push_back(re);
+        if (canMemo)
+          resSlice.push_back(re);
+      }
+      if (canMemo)
+        sliceCache.emplace(sliceKey, std::move(resSlice));
     }
     for (size_t r = 0; r < nIn; ++r) {
       Type rty = op.getResult(r).getType();
@@ -1434,14 +1692,52 @@ bool SymbolicExecutor::execOp(Operation &op,
         otherShape.push_back(srcShape[d]);
     size_t otherN = numelFromShape(otherShape);
     Block &comb = o.getCombineOp().front();
+    bool canMemo = (otherN > 1) && isMemoryFreeRegion(o.getCombineOp());
 
     std::vector<std::vector<Elem>> outLists(nIn, std::vector<Elem>(srcs[0]->numel()));
+    std::unordered_map<std::vector<Z3_ast>, std::vector<std::vector<Elem>>, AstVecHash> scanCache;
+    std::vector<Z3_ast> sliceKey;
+    if (canMemo)
+      sliceKey.reserve(static_cast<size_t>(axisLen) * nIn * 4);
+
     llvm::SmallVector<int64_t, 4> oc, sc;
     for (size_t of = 0; of < otherN; ++of) {
       coordsFromFlat(of, otherShape, oc);
       sc = oc;
       sc.insert(sc.begin() + axis, 0);
+      if (canMemo) {
+        sliceKey.clear();
+        for (int64_t step = 0; step < axisLen; ++step) {
+          int64_t k = rev ? (axisLen - 1 - step) : step;
+          sc[axis] = k;
+          size_t fk = flatFromCoords(sc, srcShape);
+          for (size_t r = 0; r < nIn; ++r) {
+            const Elem &e = srcs[r]->elems[fk];
+            sliceKey.push_back(e.val.raw());
+            sliceKey.push_back(e.np.raw());
+            sliceKey.push_back(e.rawBits ? e.rawBits->raw() : nullptr);
+            sliceKey.push_back(e.anyZero ? e.anyZero->raw() : nullptr);
+          }
+        }
+        auto it = scanCache.find(sliceKey);
+        if (it != scanCache.end()) {
+          for (int64_t step = 0; step < axisLen; ++step) {
+            int64_t k = rev ? (axisLen - 1 - step) : step;
+            sc[axis] = k;
+            size_t fk = flatFromCoords(sc, srcShape);
+            for (size_t r = 0; r < nIn; ++r)
+              outLists[r][fk] = it->second[r][static_cast<size_t>(step)];
+          }
+          continue;
+        }
+      }
       std::vector<SymVal> accs;
+      std::vector<std::vector<Elem>> lineOut;
+      if (canMemo) {
+        lineOut.resize(nIn);
+        for (size_t r = 0; r < nIn; ++r)
+          lineOut[r].reserve(static_cast<size_t>(axisLen));
+      }
       for (int64_t step = 0; step < axisLen; ++step) {
         int64_t k = rev ? (axisLen - 1 - step) : step;
         sc[axis] = k;
@@ -1462,9 +1758,15 @@ bool SymbolicExecutor::execOp(Operation &op,
             return false;
           accs = std::move(nextAccs);
         }
-        for (size_t r = 0; r < nIn; ++r)
-          outLists[r][fk] = std::get<TensorVal>(accs[r]).elems[0];
+        for (size_t r = 0; r < nIn; ++r) {
+          const Elem &re = std::get<TensorVal>(accs[r]).elems[0];
+          outLists[r][fk] = re;
+          if (canMemo)
+            lineOut[r].push_back(re);
+        }
       }
+      if (canMemo)
+        scanCache.emplace(sliceKey, std::move(lineOut));
     }
     for (size_t r = 0; r < nIn; ++r) {
       Type rty = op.getResult(r).getType();
@@ -1870,7 +2172,24 @@ bool SymbolicExecutor::execOp(Operation &op,
       bool propNaN = o.getNaN().value_or(false);
       TensorVal redOut{getShapeVec(o.getRed().getType()), md.elemType, {}};
       redOut.elems.reserve(static_cast<size_t>(M));
+      std::unordered_map<std::vector<Z3_ast>, Elem, AstVecHash> rowCache;
+      std::vector<Z3_ast> rowKey;
+      if (M > 1)
+        rowKey.reserve(static_cast<size_t>(2 * N));
       for (int64_t m = 0; m < M; ++m) {
+        if (M > 1) {
+          rowKey.clear();
+          for (int64_t n = 0; n < N; ++n) {
+            const Elem &e = out.elems[static_cast<size_t>(m * N + n)];
+            rowKey.push_back(e.val.raw());
+            rowKey.push_back(e.np.raw());
+          }
+          auto it = rowCache.find(rowKey);
+          if (it != rowCache.end()) {
+            redOut.elems.push_back(it->second);
+            continue;
+          }
+        }
         auto prep = [&](const Elem &e) -> Elem {
           return Elem{doAbs ? e.val.fpAbs() : e.val, e.np};
         };
@@ -1887,6 +2206,8 @@ bool SymbolicExecutor::execOp(Operation &op,
                                             ctx.ite(cmp, cur.val, acc.val)));
           acc = Elem{nv, acc.np.land(cur.np)};
         }
+        if (M > 1)
+          rowCache.emplace(rowKey, acc);
         redOut.elems.push_back(acc);
       }
       env[o.getRed()] = std::move(redOut);
