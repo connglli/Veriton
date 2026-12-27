@@ -59,6 +59,7 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 ./build/veriton-eval --arg=0=#x7fffffff pair.srctgt.mlir
 ./build/veriton-eval --passes="triton-licm" --arg=0=#x00000001 kernel.mlir
 ./build/veriton-eval --check-axis-info --arg=0=#x7fffffff kernel.mlir
+./build/veriton-eval --eval --arg=0=2.5 kernel.mlir
 ```
 
 ### Exit Codes

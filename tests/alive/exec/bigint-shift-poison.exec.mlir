@@ -1,5 +1,6 @@
 // Ported from Alive2: alive-tv/bigint.srctgt.ll
 // TEST-ARGS: --check-poison
+// SKIP-EVAL-CROSSCHECK
 // CHECK: Status: UB-free
 // CHECK: Return poison: reachable
 module {

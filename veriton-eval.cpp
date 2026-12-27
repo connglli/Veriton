@@ -70,6 +70,9 @@ static llvm::cl::opt<unsigned> UnrollArg(
 static llvm::cl::opt<bool> CheckAxisInfo(
     "check-axis-info", llvm::cl::desc("Verify concrete AxisInfo violation"),
     llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<bool> EvalSingle(
+    "eval", llvm::cl::desc("Evaluate single function(s) concretely and print outcome/returns"),
+    llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
 
 struct CElem {
   bool poison = false;
@@ -124,6 +127,16 @@ static inline unsigned byteWidthOf(Type ty) { return veriton::mlirScalarByteWidt
 using veriton::coordsFromFlat;
 using veriton::flatFromCoords;
 
+static bool isSupportedEvalType(Type ty) {
+  if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(ty))
+    return false;
+  Type ety = getElemTy(ty);
+  if (auto it = dyn_cast<IntegerType>(ety))
+    return it.getWidth() <= 64;
+  if (isa<FloatType>(ety))
+    return isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type>(ety);
+  return isa<IndexType, triton::PointerType>(ety);
+}
 static uint64_t maskU(uint64_t v, unsigned bw) {
   return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
 }
@@ -227,6 +240,13 @@ static CElem parseAtom(std::string s, Type ty) {
     uint64_t mv = parseBitTok(si, mb);
     return CElem{false, (sv << (eb + mb)) | (ev << mb) | mv};
   }
+  if (isa<FloatType>(ty)) {
+    llvm::APFloat f(fpSem(ty));
+    auto res = f.convertFromString(s, llvm::APFloat::rmNearestTiesToEven);
+    if (res)
+      return CElem{false, fromAPF(f)};
+    llvm::consumeError(res.takeError());
+  }
   return CElem{false, maskU(static_cast<uint64_t>(std::stoll(s, nullptr, 0)), bw)};
 }
 
@@ -238,8 +258,14 @@ static CTensor parseArgTensor(const std::string &raw, Type ty) {
     return CTensor{sh, ety, {parseAtom(raw, ety)}};
   CTensor out{sh, ety, {}};
   std::string inner = raw;
-  if (!inner.empty() && inner.front() == '[') inner.erase(inner.begin());
-  if (!inner.empty() && inner.back() == ']') inner.pop_back();
+  bool isList = (!inner.empty() && inner.front() == '[');
+  if (isList) {
+    inner.erase(inner.begin());
+    if (!inner.empty() && inner.back() == ']') inner.pop_back();
+  } else {
+    out.elems.assign(n, parseAtom(raw, ety));
+    return out;
+  }
   // Split top-level commas
   int dep = 0;
   std::string cur;
@@ -426,6 +452,13 @@ private:
 
   bool execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
               llvm::DenseMap<Value, CVal> *rec) {
+    for (Type rty : op.getResultTypes()) {
+      Type ety = getElemTy(rty);
+      if (auto it = dyn_cast<IntegerType>(ety); it && it.getWidth() > 64) {
+        st_.err = "Unsupported integer width > 64";
+        return false;
+      }
+    }
     auto setR = [&](unsigned idx, CVal v) {
       Value res = op.getResult(idx);
       env[res] = v;
@@ -1779,7 +1812,7 @@ static int comparePair(Operation *sf, Operation *tf,
   std::vector<CVal> args;
   for (unsigned i = 0; i < sFI.getNumArguments(); ++i) {
     Type ty = sFI.getArgumentTypes()[i];
-    if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(ty)) {
+    if (!isSupportedEvalType(ty)) {
       llvm::outs() << "EVAL_UNSUPPORTED: unsupported arg type\n";
       return 2;
     }
@@ -1863,6 +1896,67 @@ static int comparePair(Operation *sf, Operation *tf,
   return 0;
 }
 
+static int evalSingleFunc(Operation *fn, const std::string &name,
+                          const std::map<unsigned, std::string> &argMap) {
+  auto fi = cast<FunctionOpInterface>(fn);
+  std::vector<CVal> args;
+  for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
+    Type ty = fi.getArgumentTypes()[i];
+    if (!isSupportedEvalType(ty)) {
+      llvm::outs() << "EVAL_UNSUPPORTED: unsupported arg type\n";
+      return 2;
+    }
+    if (argMap.count(i)) {
+      args.push_back(parseArgTensor(argMap.at(i), ty));
+    } else {
+      auto sh = getShape(ty);
+      args.push_back(CTensor{sh, getElemTy(ty), std::vector<CElem>(numelOf(sh), {false, 0})});
+    }
+  }
+
+  EvalState st;
+  st.maxUnroll = UnrollArg;
+  std::vector<CVal> rets;
+  if (!ConcreteExec(st).execFunc(fn, args, rets)) {
+    llvm::outs() << "EVAL_UNSUPPORTED: " << st.err << "\n";
+    return 2;
+  }
+  if (st.boundHit) {
+    llvm::outs() << "EVAL_BOUND_HIT\n";
+    return 2;
+  }
+  llvm::outs() << "----------------------------------------\n";
+  llvm::outs() << "Function: @" << name << "\n";
+  if (st.ub) {
+    llvm::outs() << "Outcome: UB (" << st.ubReason << ")\n";
+    return 1;
+  }
+  llvm::outs() << "Outcome: OK\n";
+  bool anyPoison = false;
+  for (size_t i = 0; i < rets.size(); ++i) {
+    if (std::holds_alternative<CTensor>(rets[i])) {
+      const auto &tv = std::get<CTensor>(rets[i]);
+      for (const auto &e : tv.elems)
+        if (e.poison) anyPoison = true;
+      llvm::outs() << "  ret_" << i << " = ";
+      if (tv.elems.size() == 1) {
+        llvm::outs() << fmtElem(tv.elems[0], tv.elemTy) << "\n";
+      } else {
+        llvm::outs() << "[";
+        size_t lim = std::min<size_t>(tv.elems.size(), 8);
+        for (size_t k = 0; k < lim; ++k) {
+          if (k) llvm::outs() << ", ";
+          llvm::outs() << fmtElem(tv.elems[k], tv.elemTy);
+        }
+        if (tv.elems.size() > lim) llvm::outs() << ", ...";
+        llvm::outs() << "]\n";
+      }
+    }
+  }
+  llvm::outs() << "Return poison: " << (anyPoison ? "yes" : "no") << "\n";
+  return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1880,6 +1974,20 @@ int main(int argc, char **argv) {
   if (!veriton::parseArgAssignments(ArgVals, argMap, err)) {
     llvm::errs() << "EVAL_ERROR: " << err << "\n";
     return 2;
+  }
+
+  if (EvalSingle) {
+    auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
+    if (!mod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
+    auto funcs = veriton::listDefinedFuncs(*mod, FuncArg);
+    if (funcs.empty()) { llvm::errs() << "EVAL_ERROR: No matching defined functions found\n"; return 2; }
+    int worstRc = 0;
+    for (const auto &[nm, fn] : funcs) {
+      int rc = evalSingleFunc(fn, nm, argMap);
+      if (rc == 2) return 2;
+      if (rc != 0) worstRc = rc;
+    }
+    return worstRc;
   }
 
   if (CheckAxisInfo) {

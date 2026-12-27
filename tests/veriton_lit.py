@@ -9,7 +9,9 @@ Supports both styles seamlessly:
      - `*.src.mlir`    : `veriton-tv [args] <file> <file.tgt.mlir>` (paired modules;
                          `*.tgt.mlir` files are not run standalone)
      - `*.ident.mlir`  : `veriton-tv [args] <file> <file>` (reflexive identity check)
-     - `*.exec.mlir`   : `veriton-exec [args] <file>` (symbolic execution check)
+     - `*.exec.mlir`   : `veriton-exec [args] <file>` (symbolic execution check +
+                         automatic witness/UB/poison cross-check against `veriton-eval --eval`,
+                         unless `// SKIP-EVAL-CROSSCHECK` is present)
      - `*.mlir`        : `veriton-tv` with `// PASSES:` or `// CHECK-AXIS-INFO`
 
    Supported directives:
@@ -20,6 +22,7 @@ Supports both styles seamlessly:
      // CHECK: <expected output substring>
      // CHECK-NOT: <forbidden output substring>
      // EXPECT-EVAL: <expected veriton-eval output substring>
+     // SKIP-EVAL-CROSSCHECK
 """
 import os
 import re
@@ -37,6 +40,7 @@ def _parse_directives(path):
     expected_eval = None
     checks = []
     check_nots = []
+    skip_eval_crosscheck = False
     has_run = False
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
@@ -57,6 +61,8 @@ def _parse_directives(path):
                 checks.append(s[len("// CHECK:"):].strip())
             elif s.startswith("// CHECK-NOT:"):
                 check_nots.append(s[len("// CHECK-NOT:"):].strip())
+            elif s == "// SKIP-EVAL-CROSSCHECK":
+                skip_eval_crosscheck = True
     return {
         "has_run": has_run,
         "test_args": test_args,
@@ -66,6 +72,7 @@ def _parse_directives(path):
         "expected_eval": expected_eval,
         "checks": checks,
         "check_nots": check_nots,
+        "skip_eval_crosscheck": skip_eval_crosscheck,
     }
 
 
@@ -76,6 +83,146 @@ def _extract_cex_args(output):
         if m:
             args.append(f"--arg={m.group(1)}={m.group(2).strip()}")
     return args
+
+
+def _split_top_level_commas(s):
+    parts, cur, depth = [], [], 0
+    for ch in s:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def _parse_bit_tok(tok):
+    if tok.startswith("#x"):
+        return int(tok[2:], 16), (len(tok) - 2) * 4
+    if tok.startswith("#b"):
+        return int(tok[2:], 2), len(tok) - 2
+    raise ValueError(f"Unrecognized bit token: {tok!r}")
+
+
+def _canonical_atom(s):
+    s = s.strip()
+    if s == "poison":
+        return ("poison",)
+    if s.startswith("#x"):
+        return ("bits", int(s[2:], 16))
+    if s.startswith("#b"):
+        return ("bits", int(s[2:], 2))
+    if s.startswith("0x"):
+        return ("bits", int(s[2:], 16))
+    m = re.match(r"^\(_\s+(\+zero|-zero|\+oo|-oo|NaN)\s+(\d+)\s+(\d+)\)$", s)
+    if m:
+        kind, eb, sb = m.group(1), int(m.group(2)), int(m.group(3))
+        if kind == "NaN":
+            return ("nan",)
+        if kind == "+zero":
+            return ("bits", 0)
+        if kind == "-zero":
+            return ("bits", 1 << (eb + sb - 1))
+        exp_ones = ((1 << eb) - 1) << (sb - 1)
+        if kind == "+oo":
+            return ("bits", exp_ones)
+        return ("bits", (1 << (eb + sb - 1)) | exp_ones)
+    m = re.match(r"^\(fp\s+(\S+)\s+(\S+)\s+(\S+)\)$", s)
+    if m:
+        sv, _ = _parse_bit_tok(m.group(1))
+        ev, eb = _parse_bit_tok(m.group(2))
+        mv, mb = _parse_bit_tok(m.group(3))
+        return ("bits", (sv << (eb + mb)) | (ev << mb) | mv)
+    # veriton-eval float format: `<str> (0x<hex>)`
+    m = re.match(r"^(\S+)\s+\(0x([0-9a-fA-F]+)\)$", s)
+    if m:
+        txt, hx = m.group(1), m.group(2)
+        if "NaN" in txt or "nan" in txt:
+            return ("nan",)
+        return ("bits", int(hx, 16))
+    return ("raw", s)
+
+
+def _canonical_value(s):
+    s = s.strip()
+    if s.startswith("[") and s.endswith("]"):
+        elems = [
+            _canonical_atom(p)
+            for p in _split_top_level_commas(s[1:-1])
+            if p and p != "..."
+        ]
+        return ("vec", tuple(elems))
+    return _canonical_atom(s)
+
+
+def _parse_exec_models(output):
+    """Parse per-function sections from veriton-exec stdout."""
+    funcs = []
+    cur = None
+    sec = None
+    for line in output.splitlines():
+        m = re.match(r"^Function:\s+@(\S+)\s+\(", line)
+        if m:
+            cur = {
+                "func": m.group(1),
+                "status": "",
+                "defined": None,
+                "ub": None,
+                "poison": None,
+            }
+            funcs.append(cur)
+            sec = None
+            continue
+        if cur is None:
+            continue
+        if line.startswith("Status:"):
+            cur["status"] = line[len("Status:"):].strip()
+            sec = None
+        elif line.startswith("Sample defined execution:"):
+            cur["defined"] = {"args": [], "rets": {}}
+            sec = cur["defined"]
+        elif line.startswith("UB counterexample:"):
+            cur["ub"] = {"args": [], "rets": {}}
+            sec = cur["ub"]
+        elif line.startswith("Poison return counterexample:"):
+            cur["poison"] = {"args": [], "rets": {}}
+            sec = cur["poison"]
+        elif line.startswith("Return poison:"):
+            sec = None
+        elif sec is not None:
+            ma = re.match(r"^\s+%arg(\d+)\s*=\s*(.+)$", line)
+            if ma:
+                sec["args"].append(f"--arg={ma.group(1)}={ma.group(2).strip()}")
+                continue
+            mr = re.match(r"^\s+ret_(\d+)\s*=\s*(.+)$", line)
+            if mr:
+                sec["rets"][int(mr.group(1))] = mr.group(2).strip()
+                continue
+            if line.strip() == "" or line.startswith("---"):
+                sec = None
+    return funcs
+
+
+def _parse_eval_single_output(output):
+    outcome = None
+    rets = {}
+    ret_poison = None
+    for line in output.splitlines():
+        if line.startswith("Outcome:"):
+            outcome = line[len("Outcome:"):].strip()
+        elif line.startswith("Return poison:"):
+            ret_poison = line[len("Return poison:"):].strip()
+        else:
+            mr = re.match(r"^\s+ret_(\d+)\s*=\s*(.+)$", line)
+            if mr:
+                rets[int(mr.group(1))] = mr.group(2).strip()
+    return outcome, rets, ret_poison
 
 
 class VeritonTestFormat(lit.formats.ShTest):
@@ -92,6 +239,80 @@ class VeritonTestFormat(lit.formats.ShTest):
             if test.getSourcePath().endswith(".tgt.mlir"):
                 continue
             yield test
+
+    def _crosscheck_exec_with_eval(self, path, dirs, exec_out):
+        base_args = ["--eval"]
+        for a in dirs["test_args"]:
+            if a.startswith("--unroll="):
+                base_args.append(f"--unroll={int(a.split('=', 1)[1]) + 4}")
+
+        for fn_info in _parse_exec_models(exec_out):
+            fn = fn_info["func"]
+            # Check 1: Sample defined execution -> Outcome: OK + exact return values
+            if fn_info["defined"] is not None:
+                m = fn_info["defined"]
+                cmd = [self.veriton_eval] + base_args + [f"--func={fn}"] + m["args"] + [path]
+                ep = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                eout = ep.stdout + ("\n" + ep.stderr if ep.stderr else "")
+                outcome, erets, _ = _parse_eval_single_output(eout)
+                if ep.returncode != 0 or outcome != "OK":
+                    return (
+                        f"veriton-exec <-> veriton-eval cross-check failed on @{fn} "
+                        f"(Sample defined execution)!\nCommand: {' '.join(cmd)}\n"
+                        f"Expected exit=0 and Outcome: OK, got exit={ep.returncode}\nOutput:\n{eout}"
+                    )
+                for ridx, z3_val in m["rets"].items():
+                    if ridx not in erets:
+                        return (
+                            f"veriton-exec <-> veriton-eval missing ret_{ridx} on @{fn}\n"
+                            f"Command: {' '.join(cmd)}\nOutput:\n{eout}"
+                        )
+                    c_exec = _canonical_value(z3_val)
+                    c_eval = _canonical_value(erets[ridx])
+                    if c_exec != c_eval:
+                        return (
+                            f"veriton-exec <-> veriton-eval return mismatch on @{fn} ret_{ridx}!\n"
+                            f"Command: {' '.join(cmd)}\n"
+                            f"veriton-exec: {z3_val!r} -> {c_exec}\n"
+                            f"veriton-eval: {erets[ridx]!r} -> {c_eval}\nOutput:\n{eout}"
+                        )
+
+            # Check 2: UB counterexample -> Outcome: UB
+            if fn_info["ub"] is not None:
+                m = fn_info["ub"]
+                cmd = [self.veriton_eval] + base_args + [f"--func={fn}"] + m["args"] + [path]
+                ep = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                eout = ep.stdout + ("\n" + ep.stderr if ep.stderr else "")
+                outcome, _, _ = _parse_eval_single_output(eout)
+                if ep.returncode != 1 or not (outcome and outcome.startswith("UB")):
+                    return (
+                        f"veriton-exec <-> veriton-eval cross-check failed on @{fn} "
+                        f"(UB counterexample)!\nCommand: {' '.join(cmd)}\n"
+                        f"Expected exit=1 and Outcome: UB, got exit={ep.returncode}\nOutput:\n{eout}"
+                    )
+
+            # Check 3: Poison return counterexample -> Outcome: OK + Return poison: yes + matching rets
+            if fn_info["poison"] is not None:
+                m = fn_info["poison"]
+                cmd = [self.veriton_eval] + base_args + [f"--func={fn}"] + m["args"] + [path]
+                ep = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+                eout = ep.stdout + ("\n" + ep.stderr if ep.stderr else "")
+                outcome, erets, ret_poison = _parse_eval_single_output(eout)
+                if ep.returncode != 0 or outcome != "OK" or ret_poison != "yes":
+                    return (
+                        f"veriton-exec <-> veriton-eval cross-check failed on @{fn} "
+                        f"(Poison return counterexample)!\nCommand: {' '.join(cmd)}\n"
+                        f"Expected exit=0, Outcome: OK, Return poison: yes; "
+                        f"got exit={ep.returncode}, outcome={outcome!r}, poison={ret_poison!r}\nOutput:\n{eout}"
+                    )
+                for ridx, z3_val in m["rets"].items():
+                    if ridx in erets and _canonical_value(z3_val) != _canonical_value(erets[ridx]):
+                        return (
+                            f"veriton-exec <-> veriton-eval poison return mismatch on @{fn} ret_{ridx}!\n"
+                            f"Command: {' '.join(cmd)}\n"
+                            f"veriton-exec: {z3_val!r}\nveriton-eval: {erets[ridx]!r}\nOutput:\n{eout}"
+                        )
+        return None
 
     def execute(self, test, litConfig):
         path = test.getSourcePath()
@@ -129,6 +350,10 @@ class VeritonTestFormat(lit.formats.ShTest):
                     lit.Test.FAIL,
                     f"Command: {' '.join(cmd)}\nExpected exit=0, got {proc.returncode}\nOutput:\n{out}",
                 )
+            if not dirs["skip_eval_crosscheck"]:
+                cc_err = self._crosscheck_exec_with_eval(path, dirs, out)
+                if cc_err is not None:
+                    return lit.Test.FAIL, cc_err
             return lit.Test.PASS, ""
 
         # Declarative veriton-tv test (*.srctgt.mlir, *.src.mlir, *.ident.mlir, *.mlir)

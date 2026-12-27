@@ -1,0 +1,2 @@
+# Regression: veriton-eval --eval gracefully rejects >64-bit ints (exit 2, no abort).
+# RUN: bash -c "%veriton-eval --eval %S/../../alive/exec/bigint-shift-poison.exec.mlir | grep -q EVAL_UNSUPPORTED; test \${PIPESTATUS[0]} -eq 2"
