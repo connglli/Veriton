@@ -97,12 +97,16 @@ private:
                     llvm::DenseMap<mlir::Value, SymVal> *recordedEnv);
 
   bool execCFG(mlir::Region &region,
-               mlir::Block *blk,
-               llvm::DenseMap<mlir::Value, SymVal> env,
-               const Z3Expr &pathCond,
+               mlir::Block *entry,
+               llvm::DenseMap<mlir::Value, SymVal> initEnv,
+               const Z3Expr &initPathCond,
                std::vector<SymVal> &outRets,
-               unsigned depth,
                llvm::DenseMap<mlir::Value, SymVal> *recordedEnv);
+
+  bool execStructuredControlFlow(mlir::Operation &op,
+                                 llvm::DenseMap<mlir::Value, SymVal> &env,
+                                 const Z3Expr &pathCond,
+                                 llvm::DenseMap<mlir::Value, SymVal> *recordedEnv);
 
   bool execOp(mlir::Operation &op,
               llvm::DenseMap<mlir::Value, SymVal> &env,
