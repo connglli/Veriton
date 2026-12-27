@@ -77,6 +77,7 @@ static llvm::cl::opt<bool> EvalSingle(
 struct CElem {
   bool poison = false;
   uint64_t bits = 0; // raw bit pattern (unsigned masked for int/ptr, IEEE bits for fp)
+  bool anyZero = false; // true => FP zero may take either sign (fastmath<nsz>)
 };
 
 struct CTensor {
@@ -179,6 +180,16 @@ static bool elemEqual(const CElem &a, const CElem &b, Type ty) {
 static bool elemRefines(const CElem &src, const CElem &tgt, Type ty) {
   if (src.poison) return true;
   if (tgt.poison) return false;
+  if (isa<FloatType>(ty)) {
+    llvm::APFloat fa = toAPF(src.bits, ty);
+    llvm::APFloat fb = toAPF(tgt.bits, ty);
+    if (fa.isNaN() && fb.isNaN()) return true;
+    if (fa.isZero() && fb.isZero()) {
+      if (src.anyZero) return true;
+      if (tgt.anyZero) return false;
+    }
+    return src.bits == tgt.bits;
+  }
   return elemEqual(src, tgt, ty);
 }
 
@@ -635,6 +646,7 @@ private:
     auto runFPBin = [&](arith::FastMathFlags fmf, auto fn) -> bool {
       const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
       const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
+      bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
       CTensor out{a.shape, a.elemTy, {}};
       for (size_t i = 0; i < a.elems.size(); ++i) {
         if (a.elems[i].poison || b.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
@@ -645,7 +657,37 @@ private:
           out.elems.push_back({true, 0});
           continue;
         }
-        out.elems.push_back({false, fromAPF(fr)});
+        out.elems.push_back({false, fromAPF(fr), hasNsz && fr.isZero()});
+      }
+      setR(0, std::move(out));
+      return true;
+    };
+    auto runFPMinMax = [&](arith::FastMathFlags fmf, auto fn) -> bool {
+      const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
+      const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
+      bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
+      CTensor out{a.shape, a.elemTy, {}};
+      for (size_t i = 0; i < a.elems.size(); ++i) {
+        if (a.elems[i].poison || b.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
+        llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
+        llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
+        llvm::APFloat fr = fn(fa, fb);
+        if (fmfViol(fmf, fa) || fmfViol(fmf, fb) || fmfViol(fmf, fr)) {
+          out.elems.push_back({true, 0});
+          continue;
+        }
+        bool az = false;
+        if (fr.isZero()) {
+          bool aZ = fa.isZero(), bZ = fb.isZero();
+          if (aZ && bZ)
+            az = a.elems[i].anyZero || b.elems[i].anyZero ||
+                 (hasNsz && (fa.isNegative() != fb.isNegative()));
+          else if (aZ)
+            az = a.elems[i].anyZero;
+          else if (bZ)
+            az = b.elems[i].anyZero;
+        }
+        out.elems.push_back({false, fromAPF(fr), az});
       }
       setR(0, std::move(out));
       return true;
@@ -656,19 +698,23 @@ private:
     if (auto o = dyn_cast<arith::DivFOp>(op)) return runFPBin(o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.divide(b, llvm::APFloat::rmNearestTiesToEven); return a; });
     if (isa<triton::PreciseDivFOp>(op)) return runFPBin(arith::FastMathFlags::none, [](llvm::APFloat a, const llvm::APFloat &b) { a.divide(b, llvm::APFloat::rmNearestTiesToEven); return a; });
     if (auto o = dyn_cast<arith::RemFOp>(op)) return runFPBin(o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.mod(b); return a; });
-    if (auto o = dyn_cast<arith::MinimumFOp>(op)) return runFPBin(o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimum(a, b); });
-    if (auto o = dyn_cast<arith::MaximumFOp>(op)) return runFPBin(o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximum(a, b); });
-    if (auto o = dyn_cast<arith::MinNumFOp>(op)) return runFPBin(o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minnum(a, b); });
-    if (auto o = dyn_cast<arith::MaxNumFOp>(op)) return runFPBin(o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maxnum(a, b); });
+    if (auto o = dyn_cast<arith::MinimumFOp>(op)) return runFPMinMax(o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimum(a, b); });
+    if (auto o = dyn_cast<arith::MaximumFOp>(op)) return runFPMinMax(o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximum(a, b); });
+    if (auto o = dyn_cast<arith::MinNumFOp>(op)) return runFPMinMax(o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minnum(a, b); });
+    if (auto o = dyn_cast<arith::MaxNumFOp>(op)) return runFPMinMax(o.getFastmath(), [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maxnum(a, b); });
     if (auto o = dyn_cast<arith::NegFOp>(op)) {
       const auto &a = std::get<CTensor>(env[o.getOperand()]);
       auto fmf = o.getFastmath();
+      bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
       CTensor out{a.shape, a.elemTy, {}};
       for (const auto &e : a.elems) {
         if (e.poison) { out.elems.push_back({true, 0}); continue; }
         llvm::APFloat fa = toAPF(e.bits, a.elemTy);
         llvm::APFloat fr = -fa;
-        out.elems.push_back((fmfViol(fmf, fa) || fmfViol(fmf, fr)) ? CElem{true, 0} : CElem{false, fromAPF(fr)});
+        if (fmfViol(fmf, fa) || fmfViol(fmf, fr))
+          out.elems.push_back({true, 0});
+        else
+          out.elems.push_back({false, fromAPF(fr), hasNsz ? fr.isZero() : e.anyZero});
       }
       setR(0, std::move(out));
       return true;
@@ -705,10 +751,14 @@ private:
     if (auto o = dyn_cast<arith::CmpFOp>(op)) {
       const auto &a = std::get<CTensor>(env[o.getLhs()]);
       const auto &b = std::get<CTensor>(env[o.getRhs()]);
+      auto fmf = o.getFastmath();
       CTensor out{a.shape, getElemTy(o.getType()), {}};
       for (size_t i = 0; i < a.elems.size(); ++i) {
         if (a.elems[i].poison || b.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
-        auto cmp = toAPF(a.elems[i].bits, a.elemTy).compare(toAPF(b.elems[i].bits, a.elemTy));
+        llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
+        llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
+        if (fmfViol(fmf, fa) || fmfViol(fmf, fb)) { out.elems.push_back({true, 0}); continue; }
+        auto cmp = fa.compare(fb);
         bool uno = (cmp == llvm::APFloat::cmpUnordered);
         bool eq = (cmp == llvm::APFloat::cmpEqual);
         bool lt = (cmp == llvm::APFloat::cmpLessThan);
@@ -812,7 +862,10 @@ private:
         llvm::APFloat f = orig;
         bool loses = false;
         f.convert(fpSem(dstEt), rm, &loses);
-        out.elems.push_back((fmfViol(fmf, orig) || fmfViol(fmf, f)) ? CElem{true, 0} : CElem{false, fromAPF(f)});
+        bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
+        out.elems.push_back((fmfViol(fmf, orig) || fmfViol(fmf, f))
+                                ? CElem{true, 0}
+                                : CElem{false, fromAPF(f), hasNsz && f.isZero()});
       }
       setR(0, std::move(out));
       return true;
@@ -872,33 +925,60 @@ private:
     if (auto o = dyn_cast<math::AbsFOp>(op)) {
       const auto &a = std::get<CTensor>(env[o.getOperand()]);
       auto fmf = o.getFastmath();
+      bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
       CTensor out{a.shape, a.elemTy, {}};
       for (const auto &e : a.elems) {
         if (e.poison) { out.elems.push_back({true, 0}); continue; }
         llvm::APFloat fa = toAPF(e.bits, a.elemTy);
         llvm::APFloat fr = llvm::abs(fa);
-        out.elems.push_back((fmfViol(fmf, fa) || fmfViol(fmf, fr)) ? CElem{true, 0} : CElem{false, fromAPF(fr)});
+        out.elems.push_back((fmfViol(fmf, fa) || fmfViol(fmf, fr))
+                                ? CElem{true, 0}
+                                : CElem{false, fromAPF(fr), hasNsz && fr.isZero()});
       }
       setR(0, std::move(out));
       return true;
     }
-    if (isa<math::FmaOp>(op)) {
-      const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
-      const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
-      const auto &c = std::get<CTensor>(env[op.getOperand(2)]);
+    if (auto o = dyn_cast<math::FmaOp>(op)) {
+      const auto &a = std::get<CTensor>(env[o.getA()]);
+      const auto &b = std::get<CTensor>(env[o.getB()]);
+      const auto &c = std::get<CTensor>(env[o.getC()]);
+      auto fmf = o.getFastmath();
+      bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
+      auto rm = llvm::APFloat::rmNearestTiesToEven;
+      if (auto rmode = o.getRoundingmode()) {
+        switch (*rmode) {
+        case arith::RoundingMode::toward_zero: rm = llvm::APFloat::rmTowardZero; break;
+        case arith::RoundingMode::downward: rm = llvm::APFloat::rmTowardNegative; break;
+        case arith::RoundingMode::upward: rm = llvm::APFloat::rmTowardPositive; break;
+        case arith::RoundingMode::to_nearest_away: rm = llvm::APFloat::rmNearestTiesToAway; break;
+        default: rm = llvm::APFloat::rmNearestTiesToEven; break;
+        }
+      }
       CTensor out{a.shape, a.elemTy, {}};
       for (size_t i = 0; i < a.elems.size(); ++i) {
         if (a.elems[i].poison || b.elems[i].poison || c.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
         llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
-        fa.fusedMultiplyAdd(toAPF(b.elems[i].bits, a.elemTy), toAPF(c.elems[i].bits, a.elemTy),
-                            llvm::APFloat::rmNearestTiesToEven);
-        out.elems.push_back({false, fromAPF(fa)});
+        llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
+        llvm::APFloat fc = toAPF(c.elems[i].bits, a.elemTy);
+        llvm::APFloat fr = fa;
+        fr.fusedMultiplyAdd(fb, fc, rm);
+        if (fmfViol(fmf, fa) || fmfViol(fmf, fb) || fmfViol(fmf, fc) || fmfViol(fmf, fr))
+          out.elems.push_back({true, 0});
+        else
+          out.elems.push_back({false, fromAPF(fr), hasNsz && fr.isZero()});
       }
       setR(0, std::move(out));
       return true;
     }
     if (isa<math::FloorOp, math::CeilOp, math::TruncOp, math::RoundOp, math::RoundEvenOp>(op)) {
       const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
+      arith::FastMathFlags fmf = arith::FastMathFlags::none;
+      if (auto fo = dyn_cast<math::FloorOp>(op)) fmf = fo.getFastmath();
+      else if (auto co = dyn_cast<math::CeilOp>(op)) fmf = co.getFastmath();
+      else if (auto to = dyn_cast<math::TruncOp>(op)) fmf = to.getFastmath();
+      else if (auto ro = dyn_cast<math::RoundOp>(op)) fmf = ro.getFastmath();
+      else if (auto reo = dyn_cast<math::RoundEvenOp>(op)) fmf = reo.getFastmath();
+      bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
       auto rm = isa<math::FloorOp>(op) ? llvm::APFloat::rmTowardNegative
                 : isa<math::CeilOp>(op) ? llvm::APFloat::rmTowardPositive
                 : isa<math::TruncOp>(op) ? llvm::APFloat::rmTowardZero
@@ -907,22 +987,33 @@ private:
       CTensor out{a.shape, a.elemTy, {}};
       for (const auto &e : a.elems) {
         if (e.poison) { out.elems.push_back({true, 0}); continue; }
-        llvm::APFloat f = toAPF(e.bits, a.elemTy);
+        llvm::APFloat orig = toAPF(e.bits, a.elemTy);
+        llvm::APFloat f = orig;
         f.roundToIntegral(rm);
-        out.elems.push_back({false, fromAPF(f)});
+        if (fmfViol(fmf, orig) || fmfViol(fmf, f))
+          out.elems.push_back({true, 0});
+        else
+          out.elems.push_back({false, fromAPF(f), hasNsz && f.isZero()});
       }
       setR(0, std::move(out));
       return true;
     }
-    if (isa<math::CopySignOp>(op)) {
-      const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
-      const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
+    if (auto o = dyn_cast<math::CopySignOp>(op)) {
+      const auto &a = std::get<CTensor>(env[o.getLhs()]);
+      const auto &b = std::get<CTensor>(env[o.getRhs()]);
+      auto fmf = o.getFastmath();
+      bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
       CTensor out{a.shape, a.elemTy, {}};
       for (size_t i = 0; i < a.elems.size(); ++i) {
         if (a.elems[i].poison || b.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
         llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
-        fa.copySign(toAPF(b.elems[i].bits, a.elemTy));
-        out.elems.push_back({false, fromAPF(fa)});
+        llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
+        llvm::APFloat fr = fa;
+        fr.copySign(fb);
+        if (fmfViol(fmf, fa) || fmfViol(fmf, fb) || fmfViol(fmf, fr))
+          out.elems.push_back({true, 0});
+        else
+          out.elems.push_back({false, fromAPF(fr), hasNsz && fr.isZero()});
       }
       setR(0, std::move(out));
       return true;
@@ -946,26 +1037,40 @@ private:
             math::Log2Op, math::SinOp, math::CosOp, math::RsqrtOp, math::ErfOp, math::TanhOp>(op)) {
       const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
       Type dstEt = getElemTy(op.getResult(0).getType());
+      arith::FastMathFlags fmf = arith::FastMathFlags::none;
+      if (auto so = dyn_cast<math::SqrtOp>(op))
+        fmf = so.getFastmath();
+      bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
       CTensor out{a.shape, dstEt, {}};
       for (const auto &e : a.elems) {
         if (e.poison) { out.elems.push_back({true, 0}); continue; }
-        llvm::APFloat fa = toAPF(e.bits, a.elemTy);
-        bool loses = false;
-        fa.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven, &loses);
-        double d = fa.convertToDouble();
-        double r = isa<math::SqrtOp, triton::PreciseSqrtOp>(op) ? std::sqrt(d)
-                   : isa<math::ExpOp>(op) ? std::exp(d)
-                   : isa<math::Exp2Op>(op) ? std::exp2(d)
-                   : isa<math::LogOp>(op) ? std::log(d)
-                   : isa<math::Log2Op>(op) ? std::log2(d)
-                   : isa<math::SinOp>(op) ? std::sin(d)
-                   : isa<math::CosOp>(op) ? std::cos(d)
-                   : isa<math::RsqrtOp>(op) ? (1.0 / std::sqrt(d))
-                   : isa<math::ErfOp>(op) ? std::erf(d)
-                   : std::tanh(d);
-        llvm::APFloat fr(r);
-        fr.convert(fpSem(dstEt), llvm::APFloat::rmNearestTiesToEven, &loses);
-        out.elems.push_back({false, fromAPF(fr)});
+        llvm::APFloat orig = toAPF(e.bits, a.elemTy);
+        llvm::APFloat fr(0.0);
+        if (isa<math::SqrtOp, triton::PreciseSqrtOp>(op) && isa<Float32Type>(dstEt) && isa<Float32Type>(a.elemTy)) {
+          // Single-rounded float sqrt avoids double-rounding on f32 midpoints.
+          fr = llvm::APFloat(std::sqrt(orig.convertToFloat()));
+        } else {
+          llvm::APFloat fa = orig;
+          bool loses = false;
+          fa.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven, &loses);
+          double d = fa.convertToDouble();
+          double r = isa<math::SqrtOp, triton::PreciseSqrtOp>(op) ? std::sqrt(d)
+                     : isa<math::ExpOp>(op) ? std::exp(d)
+                     : isa<math::Exp2Op>(op) ? std::exp2(d)
+                     : isa<math::LogOp>(op) ? std::log(d)
+                     : isa<math::Log2Op>(op) ? std::log2(d)
+                     : isa<math::SinOp>(op) ? std::sin(d)
+                     : isa<math::CosOp>(op) ? std::cos(d)
+                     : isa<math::RsqrtOp>(op) ? (1.0 / std::sqrt(d))
+                     : isa<math::ErfOp>(op) ? std::erf(d)
+                     : std::tanh(d);
+          fr = llvm::APFloat(r);
+          fr.convert(fpSem(dstEt), llvm::APFloat::rmNearestTiesToEven, &loses);
+        }
+        if (fmfViol(fmf, orig) || fmfViol(fmf, fr))
+          out.elems.push_back({true, 0});
+        else
+          out.elems.push_back({false, fromAPF(fr), hasNsz && fr.isZero()});
       }
       setR(0, std::move(out));
       return true;

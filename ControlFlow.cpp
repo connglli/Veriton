@@ -550,7 +550,7 @@ bool SymbolicExecutor::execStructuredControlFlow(
     // Fast exact unrolling when bounds are static constants
     Z3Expr lbS = lbE.val.simplify(), ubS = ubE.val.simplify(), stS = stE.val.simplify();
     uint64_t lbU = 0, ubU = 0, stU = 0;
-    if (lbS.isBVNumeral(lbU) && ubS.isBVNumeral(ubU) && stS.isBVNumeral(stU)) {
+    if (lbS.bvSize() <= 64 && lbS.isBVNumeral(lbU) && ubS.isBVNumeral(ubU) && stS.isBVNumeral(stU)) {
       unsigned bw = lbS.bvSize();
       auto toSigned = [&](uint64_t u) -> int64_t {
         if (bw == 64) return static_cast<int64_t>(u);

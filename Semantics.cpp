@@ -50,10 +50,8 @@ static Z3Expr apFloatToFP(Z3Ctx &ctx, const llvm::APFloat &apf, Type ty) {
 static Z3Expr bvSDivSafe(Z3Ctx &ctx, const Z3Expr &a, const Z3Expr &b) {
   unsigned bw = a.bvSize();
   Z3Expr zero = ctx.bvVal(0, bw);
-  Z3Expr intMin = (bw == 64) ? ctx.bvVal(1ULL << 63, 64)
-                             : ctx.bvVal(1ULL << (bw - 1), bw);
-  Z3Expr negOne = (bw == 64) ? ctx.bvVal(~0ULL, 64)
-                             : ctx.bvVal((1ULL << bw) - 1, bw);
+  Z3Expr intMin = apIntToBV(ctx, llvm::APInt::getSignedMinValue(bw));
+  Z3Expr negOne = apIntToBV(ctx, llvm::APInt::getAllOnes(bw));
   return b.ne(zero).land(a.eq(intMin).land(b.eq(negOne)).lnot());
 }
 
