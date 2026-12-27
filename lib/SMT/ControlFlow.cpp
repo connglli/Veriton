@@ -4,6 +4,7 @@
 //     topological DAG merging (eliminating O(2^B) diamond blowup), and
 //     bounded wavefront loop unrolling with dead-path pruning.
 
+#include "OpRegistry.h"
 #include "veriton/Semantics.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -720,6 +721,30 @@ bool SymbolicExecutor::execStructuredControlFlow(
   }
 
   return false;
+}
+
+template <> struct OpSMT<scf::IfOp> {
+  static bool toSMT(scf::IfOp o, ExecContext &ec) { return ec.execStructuredCF(*o); }
+};
+
+template <> struct OpSMT<scf::ForOp> {
+  static bool toSMT(scf::ForOp o, ExecContext &ec) { return ec.execStructuredCF(*o); }
+};
+
+template <> struct OpSMT<scf::WhileOp> {
+  static bool toSMT(scf::WhileOp o, ExecContext &ec) { return ec.execStructuredCF(*o); }
+};
+
+void registerControlFlowSMTOps(SMTOpRegistry &reg) {
+  reg.add<scf::IfOp>();
+  reg.add<scf::ForOp>();
+  reg.add<scf::WhileOp>();
+  reg.addTerminator<cf::BranchOp>();
+  reg.addTerminator<cf::CondBranchOp>();
+  reg.addTerminator<func::ReturnOp>();
+  reg.addTerminator<triton::ReturnOp>();
+  reg.addTerminator<scf::YieldOp>();
+  reg.addTerminator<scf::ConditionOp>();
 }
 
 } // namespace veriton

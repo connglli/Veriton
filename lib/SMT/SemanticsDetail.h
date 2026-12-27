@@ -269,6 +269,10 @@ struct ExecContext {
     return exec.execBlockOps(blk, subEnv, pc, yielded, rec);
   }
 
+  bool execStructuredCF(mlir::Operation &op) const {
+    return exec.execStructuredControlFlow(op, env, pathCond, recordedEnv);
+  }
+
   void checkFMF1(mlir::Operation &op, mlir::arith::FastMathFlags fmf,
                  const Z3Expr &ea, const Z3Expr &res, Z3Expr &np) const {
     if (mlir::arith::bitEnumContainsAny(
@@ -374,12 +378,5 @@ struct ExecContext {
     return true;
   }
 };
-
-// Dialect-modular symbolic op handlers (nullopt = op not handled by this module).
-std::optional<bool> execArithOrUBOp(mlir::Operation &op, ExecContext &ec);
-std::optional<bool> execMathOp(mlir::Operation &op, ExecContext &ec);
-std::optional<bool> execTritonOp(mlir::Operation &op, ExecContext &ec);
-std::optional<bool> execTritonMemOp(mlir::Operation &op, ExecContext &ec);
-std::optional<bool> execGpuOp(mlir::Operation &op, ExecContext &ec);
 
 } // namespace veriton

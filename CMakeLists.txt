@@ -40,7 +40,7 @@ target_include_directories(veriton_common PRIVATE ${VERITON_INCLUDE_DIR} ${TRITO
 target_compile_definitions(veriton_common PRIVATE ${TRITON_TOOL_DEFINES})
 target_compile_options(veriton_common PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
 
-# Shared Z3 symbolic memory model, control flow, semantics, solver, and verifier
+# Shared Z3 symbolic memory model, control flow, per-op ::toSMT semantics, solver, and verifier
 add_library(veriton_smt OBJECT
   lib/SMT/Z3Wrap.cpp
   lib/SMT/Solver.cpp
@@ -48,11 +48,16 @@ add_library(veriton_smt OBJECT
   lib/SMT/SharedMemory.cpp
   lib/SMT/ControlFlow.cpp
   lib/SMT/Semantics.cpp
-  lib/SMT/ArithSemantics.cpp
-  lib/SMT/MathSemantics.cpp
-  lib/SMT/TritonSemantics.cpp
-  lib/SMT/TritonMemSemantics.cpp
-  lib/SMT/GpuSemantics.cpp
+  lib/SMT/Ops/ArithIntOps.cpp
+  lib/SMT/Ops/ArithFpOps.cpp
+  lib/SMT/Ops/ArithCastOps.cpp
+  lib/SMT/Ops/MathOps.cpp
+  lib/SMT/Ops/TritonElemOps.cpp
+  lib/SMT/Ops/TritonShapeOps.cpp
+  lib/SMT/Ops/TritonReduceDotOps.cpp
+  lib/SMT/Ops/TritonMemOps.cpp
+  lib/SMT/Ops/TritonDescOps.cpp
+  lib/SMT/Ops/GpuOps.cpp
   lib/SMT/Verifier.cpp
 )
 target_include_directories(veriton_smt PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
