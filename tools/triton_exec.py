@@ -24,9 +24,23 @@ PROFILES = {
     "sm89": ("cuda", 89, 32),
     "sm90": ("cuda", 90, 32),
     "sm100": ("cuda", 100, 32),
+    "sm103": ("cuda", 103, 32),
     "gfx90a": ("hip", "gfx90a", 64),
     "gfx942": ("hip", "gfx942", 64),
+    "gfx950": ("hip", "gfx950", 64),
+    "gfx1100": ("hip", "gfx1100", 32),
+    "gfx1200": ("hip", "gfx1200", 32),
+    "gfx1250": ("hip", "gfx1250", 32),
 }
+
+
+class CudaRuntimeError(RuntimeError):
+    """GPU execution trap or memory fault (e.g. misaligned/illegal address, assert)."""
+
+    def __init__(self, code: int, name: str):
+        super().__init__(f"{name} (rc={code})")
+        self.code = code
+        self.name = name
 
 _NP_MOD = None
 
@@ -150,6 +164,8 @@ class CudaBuf:
             cu.cuCtxSetCurrent.restype = ctypes.c_int
             cu.cuCtxSynchronize.argtypes = []
             cu.cuCtxSynchronize.restype = ctypes.c_int
+            cu.cuGetErrorName.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
+            cu.cuGetErrorName.restype = ctypes.c_int
             cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
             cu.cuMemAlloc_v2.restype = ctypes.c_int
             cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
@@ -174,8 +190,14 @@ class CudaBuf:
     @classmethod
     def sync(cls):
         if cls._cu is not None:
-            if cls._cu.cuCtxSynchronize() != 0:
-                raise RuntimeError("cuCtxSynchronize failed")
+            rc = cls._cu.cuCtxSynchronize()
+            if rc != 0:
+                name_p = ctypes.c_char_p()
+                if cls._cu.cuGetErrorName(rc, ctypes.byref(name_p)) == 0 and name_p.value:
+                    name = name_p.value.decode("utf-8", errors="replace")
+                else:
+                    name = f"CUDA_ERROR_{rc}"
+                raise CudaRuntimeError(rc, name)
 
     def __init__(self, arr):
         np = _np()
@@ -471,8 +493,20 @@ def _run(ns, ap) -> int:
                 )
 
     if ns.diff:
-        b0 = execute_ir(ns.inputs[0], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages)
-        b1 = execute_ir(ns.inputs[1], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages)
+        try:
+            b0 = execute_ir(ns.inputs[0], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages)
+            err0 = None
+        except CudaRuntimeError as e:
+            b0, err0 = None, e
+        if err0 is not None:
+            print(f"GPU_PRE_ERROR: pre={err0}", file=sys.stderr)
+            return 2
+        try:
+            b1 = execute_ir(ns.inputs[1], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages)
+        except CudaRuntimeError as err1:
+            print(f"GPU_DIFF: pre=OK != post={err1}")
+            sys.stdout.flush()
+            return 1
         diff = False
         for idx in sorted(b0.keys()):
             a0, a1 = b0[idx][0], b1[idx][0]

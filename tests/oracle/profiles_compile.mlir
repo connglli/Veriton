@@ -6,6 +6,7 @@
 // RUN: %triton-exec --compile-only --profile=sm90 %s | grep -q "COMPILED profile=sm90"
 // RUN: %triton-exec --compile-only --profile=sm100 %s | grep -q "COMPILED profile=sm100"
 // RUN: %triton-exec --compile-only --profile=gfx942 %s | grep -q "COMPILED profile=gfx942"
+// RUN: %triton-exec --compile-only --profile=gfx1100 %s | grep -q "COMPILED profile=gfx1100"
 module {
   tt.func public @vec_scale(%in: !tt.ptr<i32> {tt.divisibility = 16 : i32},
                             %out: !tt.ptr<i32> {tt.divisibility = 16 : i32},
