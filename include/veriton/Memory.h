@@ -1,7 +1,7 @@
 #pragma once
 
-#include "Common.h"
-#include "Z3Wrap.h"
+#include "veriton/Common.h"
+#include "veriton/Z3Wrap.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Types.h"
 #include "llvm/ADT/ArrayRef.h"

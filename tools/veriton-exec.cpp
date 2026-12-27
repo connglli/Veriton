@@ -2,9 +2,9 @@
 // Symbolically executes each function to check definedness, UB reachability, and return poison,
 // reporting concrete Z3 witnesses and counterexamples.
 
-#include "Common.h"
+#include "veriton/Common.h"
 #include "RegisterTritonDialects.h"
-#include "Verifier.h"
+#include "veriton/Verifier.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"

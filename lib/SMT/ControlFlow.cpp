@@ -4,7 +4,7 @@
 //     topological DAG merging (eliminating O(2^B) diamond blowup), and
 //     bounded wavefront loop unrolling with dead-path pruning.
 
-#include "Semantics.h"
+#include "veriton/Semantics.h"
 
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"

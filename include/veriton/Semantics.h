@@ -1,8 +1,8 @@
 #pragma once
 
-#include "Common.h"
-#include "Memory.h"
-#include "Z3Wrap.h"
+#include "veriton/Common.h"
+#include "veriton/Memory.h"
+#include "veriton/Z3Wrap.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Types.h"

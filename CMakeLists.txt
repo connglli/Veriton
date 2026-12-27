@@ -30,27 +30,39 @@ if(NOT Z3_LIB_DIR)
   get_filename_component(Z3_LIB_DIR "${Z3_LIBRARY}" DIRECTORY)
 endif()
 
+set(VERITON_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include")
+
 # Shared zero-Z3 MLIR / CLI helpers (compiled once, used by all three tools)
-add_library(veriton_common OBJECT Common.cpp)
-target_include_directories(veriton_common PRIVATE ${TRITON_TOOL_INCLUDE_DIRS})
+add_library(veriton_common OBJECT
+  lib/Common/Common.cpp
+)
+target_include_directories(veriton_common PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS})
 target_compile_definitions(veriton_common PRIVATE ${TRITON_TOOL_DEFINES})
 target_compile_options(veriton_common PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
 
 # Shared Z3 symbolic memory model, control flow, semantics, solver, and verifier
-add_library(veriton_smt OBJECT Solver.cpp Memory.cpp SharedMemory.cpp ControlFlow.cpp Semantics.cpp Verifier.cpp)
-target_include_directories(veriton_smt PRIVATE ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
+add_library(veriton_smt OBJECT
+  lib/SMT/Z3Wrap.cpp
+  lib/SMT/Solver.cpp
+  lib/SMT/Memory.cpp
+  lib/SMT/SharedMemory.cpp
+  lib/SMT/ControlFlow.cpp
+  lib/SMT/Semantics.cpp
+  lib/SMT/Verifier.cpp
+)
+target_include_directories(veriton_smt PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
 target_compile_definitions(veriton_smt PRIVATE ${TRITON_TOOL_DEFINES})
 target_compile_options(veriton_smt PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
 
 function(add_veriton_tool name src use_smt)
   if(use_smt)
     add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common> $<TARGET_OBJECTS:veriton_smt>)
-    target_include_directories(${name} PRIVATE ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
+    target_include_directories(${name} PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS} ${Z3_INCLUDE_DIR})
     target_link_options(${name} PRIVATE -fuse-ld=lld "-Wl,-rpath,${Z3_LIB_DIR}")
     target_link_libraries(${name} PRIVATE ${TRITON_TOOL_OBJECTS} ${TRITON_TOOL_LINK_LIBS} ${Z3_LIBRARY})
   else()
     add_executable(${name} ${src} $<TARGET_OBJECTS:veriton_common>)
-    target_include_directories(${name} PRIVATE ${TRITON_TOOL_INCLUDE_DIRS})
+    target_include_directories(${name} PRIVATE ${VERITON_INCLUDE_DIR} ${TRITON_TOOL_INCLUDE_DIRS})
     target_link_options(${name} PRIVATE -fuse-ld=lld)
     target_link_libraries(${name} PRIVATE ${TRITON_TOOL_OBJECTS} ${TRITON_TOOL_LINK_LIBS})
   endif()
@@ -58,9 +70,9 @@ function(add_veriton_tool name src use_smt)
   target_compile_options(${name} PRIVATE -O2 -fno-exceptions -fno-rtti -D__STDC_FORMAT_MACROS)
 endfunction()
 
-add_veriton_tool(veriton-tv   veriton-tv.cpp   ON)
-add_veriton_tool(veriton-exec veriton-exec.cpp ON)
-add_veriton_tool(veriton-eval veriton-eval.cpp OFF)
+add_veriton_tool(veriton-tv   tools/veriton-tv.cpp   ON)
+add_veriton_tool(veriton-exec tools/veriton-exec.cpp ON)
+add_veriton_tool(veriton-eval tools/veriton-eval.cpp OFF)
 
 find_program(LIT_EXECUTABLE NAMES lit llvm-lit)
 if(LIT_EXECUTABLE)

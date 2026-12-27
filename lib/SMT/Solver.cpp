@@ -2,7 +2,7 @@
 // Dispatches quantifier-free BV / FPBV queries to Z3's bit-blasting SAT tactics
 // (qfbv / qffpbv) and simplifies array/UF queries before falling back to smt.
 
-#include "Z3Wrap.h"
+#include "veriton/Z3Wrap.h"
 
 namespace veriton {
 

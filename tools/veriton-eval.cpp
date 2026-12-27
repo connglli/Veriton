@@ -3,7 +3,7 @@
 // parses MLIR via MLIR's real parser, executes ops on native CPU integers,
 // llvm::APFloat (exact IEEE-754 f16/bf16/f32/f64/f8e5m2), and concrete byte maps.
 
-#include "Common.h"
+#include "veriton/Common.h"
 #include "RegisterTritonDialects.h"
 
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"

@@ -1,6 +1,6 @@
-#include "Common.h"
+#include "veriton/Common.h"
 #include "RegisterTritonDialects.h"
-#include "Verifier.h"
+#include "veriton/Verifier.h"
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"

@@ -6,7 +6,7 @@
 //   - Lazy compact Array(bvK, elemSort) promotion (K = ceil(log2(numel))) for
 //     large non-strided dynamic SMEM accesses and O(1) branch merges
 
-#include "Memory.h"
+#include "veriton/Memory.h"
 
 #include <algorithm>
 #include <bit>
