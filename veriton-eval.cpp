@@ -66,7 +66,13 @@ static llvm::cl::list<std::string> ArgVals(
     llvm::cl::cat(VeritonEvalCategory));
 static llvm::cl::opt<unsigned> UnrollArg(
     "unroll", llvm::cl::desc("Max loop unroll bound"),
-    llvm::cl::init(16), llvm::cl::cat(VeritonEvalCategory));
+    llvm::cl::init(8), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<unsigned> SrcUnrollArg(
+    "src-unroll", llvm::cl::desc("Override loop unroll bound for source (0 = use --unroll)"),
+    llvm::cl::init(0), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<unsigned> TgtUnrollArg(
+    "tgt-unroll", llvm::cl::desc("Override loop unroll bound for target (0 = use --unroll)"),
+    llvm::cl::init(0), llvm::cl::cat(VeritonEvalCategory));
 static llvm::cl::opt<bool> CheckAxisInfo(
     "check-axis-info", llvm::cl::desc("Verify concrete AxisInfo violation"),
     llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
@@ -164,6 +170,12 @@ static llvm::APFloat toAPF(uint64_t bits, Type ty) {
 
 static uint64_t fromAPF(const llvm::APFloat &f) {
   return f.bitcastToAPInt().getZExtValue();
+}
+
+static uint64_t fromAPFCanon(const llvm::APFloat &f) {
+  if (f.isNaN())
+    return llvm::APFloat::getNaN(f.getSemantics()).bitcastToAPInt().getZExtValue();
+  return fromAPF(f);
 }
 
 static bool elemEqual(const CElem &a, const CElem &b, Type ty) {
@@ -307,7 +319,7 @@ struct CVolEvent {
 };
 
 struct EvalState {
-  unsigned maxUnroll = 16;
+  unsigned maxUnroll = 8;
   bool ub = false;
   std::string ubReason;
   bool boundHit = false;
@@ -674,7 +686,7 @@ private:
           out.elems.push_back({true, 0});
           continue;
         }
-        out.elems.push_back({false, fromAPF(fr), hasNsz && fr.isZero()});
+        out.elems.push_back({false, fromAPFCanon(fr), hasNsz && fr.isZero()});
       }
       setR(0, std::move(out));
       return true;
@@ -704,7 +716,7 @@ private:
           else if (bZ)
             az = b.elems[i].anyZero;
         }
-        out.elems.push_back({false, fromAPF(fr), az});
+        out.elems.push_back({false, fromAPFCanon(fr), az});
       }
       setR(0, std::move(out));
       return true;
@@ -882,7 +894,7 @@ private:
         bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
         out.elems.push_back((fmfViol(fmf, orig) || fmfViol(fmf, f))
                                 ? CElem{true, 0}
-                                : CElem{false, fromAPF(f), hasNsz && f.isZero()});
+                                : CElem{false, fromAPFCanon(f), hasNsz && f.isZero()});
       }
       setR(0, std::move(out));
       return true;
@@ -982,7 +994,7 @@ private:
         if (fmfViol(fmf, fa) || fmfViol(fmf, fb) || fmfViol(fmf, fc) || fmfViol(fmf, fr))
           out.elems.push_back({true, 0});
         else
-          out.elems.push_back({false, fromAPF(fr), hasNsz && fr.isZero()});
+          out.elems.push_back({false, fromAPFCanon(fr), hasNsz && fr.isZero()});
       }
       setR(0, std::move(out));
       return true;
@@ -1010,7 +1022,7 @@ private:
         if (fmfViol(fmf, orig) || fmfViol(fmf, f))
           out.elems.push_back({true, 0});
         else
-          out.elems.push_back({false, fromAPF(f), hasNsz && f.isZero()});
+          out.elems.push_back({false, fromAPFCanon(f), hasNsz && f.isZero()});
       }
       setR(0, std::move(out));
       return true;
@@ -1995,7 +2007,8 @@ static int comparePair(Operation *sf, Operation *tf,
   }
 
   EvalState sSt, tSt;
-  sSt.maxUnroll = tSt.maxUnroll = UnrollArg;
+  sSt.maxUnroll = SrcUnrollArg ? SrcUnrollArg : UnrollArg;
+  tSt.maxUnroll = TgtUnrollArg ? TgtUnrollArg : UnrollArg;
   std::vector<CVal> sRets, tRets;
   if (!ConcreteExec(sSt).execFunc(sf, args, sRets)) {
     llvm::outs() << "EVAL_UNSUPPORTED: src: " << sSt.err << "\n";

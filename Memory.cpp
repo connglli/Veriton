@@ -53,12 +53,24 @@ Z3Expr defaultScalarVal(Z3Ctx &ctx, Type ty, unsigned ptrBits) {
   return ctx.bvVal(0, sortOpt->bvSize());
 }
 
+static Z3Expr canonicalQNaNBV(Z3Ctx &ctx, const Z3Sort &fpSort) {
+  unsigned eb = fpSort.fpEBits();
+  unsigned sb = fpSort.fpSBits();
+  unsigned mb = sb - 1;
+  uint64_t expMask = ((1ULL << eb) - 1ULL) << mb;
+  uint64_t quietBit = 1ULL << (mb - 1);
+  return ctx.bvVal(expMask | quietBit, eb + sb);
+}
+
 Z3Expr elemToBV(Z3Ctx &ctx, const Elem &e) {
   if (!e.val.sort().isFP())
     return e.val;
   if (e.rawBits)
     return *e.rawBits;
-  return e.val.fpToIEEEBV();
+  // Map arithmetic NaNs to the canonical GPU quiet NaN bit-pattern rather than
+  // exposing Z3's shared unconstrained fp.to_ieee_bv(NaN) UF.
+  Z3Sort s = e.val.sort();
+  return ctx.ite(e.val.fpIsNaN(), canonicalQNaNBV(ctx, s), e.val.fpToIEEEBV());
 }
 
 Z3Expr elemAnyZero(Z3Ctx &ctx, const Elem &e) {

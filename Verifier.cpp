@@ -294,7 +294,10 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     return {VerifyStatus::Error, "Return count mismatch", {}, elapsed()};
 
   Z3Ctx ctx;
-  GlobalMemConfig memCfg = analyzeGlobalMem({srcFunc, tgtFunc}, opts.allowPoisonInput, opts.maxUnroll);
+  unsigned srcUnroll = opts.srcUnroll ? opts.srcUnroll : opts.maxUnroll;
+  unsigned tgtUnroll = opts.tgtUnroll ? opts.tgtUnroll : opts.maxUnroll;
+  GlobalMemConfig memCfg = analyzeGlobalMem(
+      {srcFunc, tgtFunc}, opts.allowPoisonInput, std::max(srcUnroll, tgtUnroll));
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
   for (int i = 0; i < 3; ++i) {
@@ -314,8 +317,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     symArgs.push_back(std::move(*v));
   }
 
-  SymState srcSt(shared, opts.maxUnroll, "src");
-  SymState tgtSt(shared, opts.maxUnroll, "tgt");
+  SymState srcSt(shared, srcUnroll, "src");
+  SymState tgtSt(shared, tgtUnroll, "tgt");
   // Strengthening tt.divisibility/tt.contiguity/tt.constancy on @tgt adds a stricter
   // precondition (UB when violated).
   for (unsigned i = 0; i < tgtArgTys.size(); ++i) {
@@ -492,6 +495,21 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   };
 
+  // Snapshot original arg attributes before ModuleAxisInfoAnalysis mutates callee
+  // arg attributes in place (otherwise unsound interprocedural hints would be
+  // assumed as preconditions!).
+  llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> origArgAttrs;
+  for (Operation &topOp : mod.getBody()->getOperations()) {
+    auto fi = dyn_cast<FunctionOpInterface>(topOp);
+    if (!fi || fi.isExternal())
+      continue;
+    std::vector<DictionaryAttr> attrs;
+    attrs.reserve(fi.getNumArguments());
+    for (unsigned i = 0; i < fi.getNumArguments(); ++i)
+      attrs.push_back(fi.getArgAttrDict(i));
+    origArgAttrs[&topOp] = std::move(attrs);
+  }
+
   triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
   unsigned checked = 0;
 
@@ -512,8 +530,10 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     }
     std::vector<SymVal> symArgs;
     std::string errMsg;
+    const auto &savedAttrs = origArgAttrs[&topOp];
     for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
-      auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], fi.getArgAttrDict(i),
+      DictionaryAttr aa = (i < savedAttrs.size()) ? savedAttrs[i] : DictionaryAttr();
+      auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], aa,
                                opts.allowPoisonInput, shared.mem.ptrBits,
                                shared.mem.trackFPRawBits, preconds, errMsg);
       if (!v)

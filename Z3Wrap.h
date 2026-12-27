@@ -80,6 +80,8 @@ public:
   bool isFP() const { return Z3_get_sort_kind(ctx_, sort_) == Z3_FLOATING_POINT_SORT; }
   bool isBool() const { return Z3_get_sort_kind(ctx_, sort_) == Z3_BOOL_SORT; }
   unsigned bvSize() const { return Z3_get_bv_sort_size(ctx_, sort_); }
+  unsigned fpEBits() const { return Z3_fpa_get_ebits(ctx_, sort_); }
+  unsigned fpSBits() const { return Z3_fpa_get_sbits(ctx_, sort_); }
   bool operator==(const Z3Sort &o) const {
     return ctx_ == o.ctx_ && Z3_is_eq_sort(ctx_, sort_, o.sort_);
   }

@@ -19,6 +19,8 @@ struct VerifyResult {
 
 struct VerifyOptions {
   unsigned maxUnroll = 8;
+  unsigned srcUnroll = 0; // 0 => inherit maxUnroll
+  unsigned tgtUnroll = 0; // 0 => inherit maxUnroll
   unsigned timeoutMs = 15000;
   bool allowPoisonInput = false;
   bool checkMemory = true;

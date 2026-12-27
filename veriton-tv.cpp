@@ -33,6 +33,14 @@ static llvm::cl::opt<unsigned> UnrollArg(
     "unroll", llvm::cl::desc("Maximum loop unroll depth"),
     llvm::cl::init(8), llvm::cl::cat(VeritonCategory));
 
+static llvm::cl::opt<unsigned> SrcUnrollArg(
+    "src-unroll", llvm::cl::desc("Override loop unroll depth for source (0 = use --unroll)"),
+    llvm::cl::init(0), llvm::cl::cat(VeritonCategory));
+
+static llvm::cl::opt<unsigned> TgtUnrollArg(
+    "tgt-unroll", llvm::cl::desc("Override loop unroll depth for target (0 = use --unroll)"),
+    llvm::cl::init(0), llvm::cl::cat(VeritonCategory));
+
 static llvm::cl::opt<unsigned> TimeoutArg(
     "timeout", llvm::cl::desc("Z3 solver timeout in ms"),
     llvm::cl::init(15000), llvm::cl::cat(VeritonCategory));
@@ -84,6 +92,8 @@ int main(int argc, char **argv) {
 
   veriton::VerifyOptions opts;
   opts.maxUnroll = UnrollArg;
+  opts.srcUnroll = SrcUnrollArg;
+  opts.tgtUnroll = TgtUnrollArg;
   opts.timeoutMs = TimeoutArg;
   opts.allowPoisonInput = AllowPoisonInput;
 
