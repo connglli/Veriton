@@ -1,14 +1,15 @@
 # Veriton
 
-**Veriton** is a formal translation validator, symbolic executor, and concrete evaluator for [OpenAI Triton](https://github.com/triton-lang/triton) MLIR programs. It ships three command-line tools:
+**Veriton** is a formal translation validator, symbolic executor, and concrete evaluator for [OpenAI Triton](https://github.com/triton-lang/triton) MLIR programs. It ships four command-line tools under `build/`:
 
 - **`veriton-tv`** — Z3 SMT translation validator for Triton MLIR passes and soundness checker for Triton's `ModuleAxisInfoAnalysis`.
 - **`veriton-exec`** — Z3 SMT symbolic single-function executor (akin to `alive-exec`) for checking UB reachability, always-UB functions, and poison returns with concrete witnesses.
 - **`veriton-eval`** — Zero-Z3 concrete MLIR interpreter and differential evaluator for replaying counterexamples and checking pass transformations on concrete inputs.
+- **`triton-exec`** — Thin Veriton-free Triton compiler and GPU execution oracle (`tools/triton_exec.py`, installed into `build/triton-exec`) for multi-profile compilation checks, pre/post-pass differential execution, and cross-checking against `veriton-eval`.
 
 ## Supported Scope
 
-Veriton supports 149 operations across Triton (`tt`, including tensor descriptors/TMA load/store/gather/scatter, atomics, volatile loads, `clmul`, and intra-module `tt.call`), TritonGPU (`ttg`), Gluon (`gluon`), NVIDIA Blackwell TMEM (`ttng`), AMDGPU buffer (`amdg`), and standard MLIR (`arith`, `math`, `ub`, `scf`, `cf`, `func`, `llvm.intr.assume`) under single-CTA sequential semantics with Alive2-style poison/UB refinement. Multi-warp/multi-CTA barrier races, non-IEEE fast-math/TF32 dot approximations, and raw LLVM/NVVM/ROCDL dialects are currently unsupported (conservative `UNKNOWN` or error). Run `veriton-tv --list-ops` or see [DOCUMENT.md](DOCUMENT.md) for the complete reference.
+Veriton supports 149 operations across Triton (`tt`, including tensor descriptors/TMA load/store/gather/scatter, atomics, volatile loads, `clmul`, and intra-module `tt.call`), TritonGPU (`ttg`), Gluon (`gluon`), NVIDIA Blackwell TMEM (`ttng`), AMDGPU buffer (`amdg`), and standard MLIR (`arith`, `math`, `ub`, `scf`, `cf`, `func`, `llvm.intr.assume`) under single-CTA sequential semantics with Alive2-style poison/UB refinement and bit-exact IEEE-754 + OCP FP8 (`f8E4M3FN`, `f8E5M2`) arithmetic. Multi-warp/multi-CTA barrier races, non-IEEE fast-math/TF32 dot approximations, and raw LLVM/NVVM/ROCDL dialects are currently unsupported (conservative `UNKNOWN` or error). Run `veriton-tv --list-ops` or see [DOCUMENT.md](DOCUMENT.md) for the complete reference.
 
 ## Building
 
@@ -55,7 +56,7 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 
 # 2. Symbolic single-function execution in Z3 (veriton-exec)
 ./build/veriton-exec kernel.mlir
-./build/veriton-exec --check-ub --check-poison --func=my_kernel kernel.mlir
+./build/veriton-exec --check-ub --check-poison --cex-full --func=my_kernel kernel.mlir
 ./build/veriton-exec --arg=0=10 kernel.mlir
 
 # 3. Concrete zero-Z3 counterexample replay & evaluation (veriton-eval)
@@ -64,17 +65,19 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 ./build/veriton-eval --check-axis-info --arg=0=#x7fffffff kernel.mlir
 ./build/veriton-eval --eval --cex-full --arg=0=2.5 kernel.mlir
 
-# 4. Optional Veriton-free Triton GPU & multi-profile oracle (tools/triton_exec.py)
-./tools/triton_exec.py --compile-only --profile=sm90 kernel.ttir
-./tools/triton_exec.py --diff pre.ttgir post.ttgir --arg=0=buf:i32:8 --arg=1=i32:7
-./tools/triton_exec.py --compare-eval=./build/veriton-eval --arg=0=evalbuf:i32:8 kernel.ttir
+# 4. Veriton-free Triton GPU & multi-profile oracle (build/triton-exec)
+./build/triton-exec --list-profiles
+./build/triton-exec --compile-only --profile=sm90 kernel.ttir
+./build/triton-exec --diff pre.ttgir post.ttgir --arg=0=buf:i32:8 --arg=1=i32:7
+./build/triton-exec --compare-eval=./build/veriton-eval --arg=0=evalbuf:i32:8 kernel.ttir
 ```
 
 ### Exit Codes
 
-- `veriton-tv`: `0` = verified correct, `1` = counterexample / verifier failure found, `2` = error or unsupported IR.
+- `veriton-tv`: `0` = verified correct, `1` = counterexample / verifier failure found, `2` = error, unsupported IR, or Z3 unknown.
 - `veriton-exec`: `0` = completed cleanly, `1` = always-UB (or reachable UB/poison when `--check-ub` / `--check-poison` is set), `2` = error, unsupported IR, or Z3 unknown.
 - `veriton-eval`: `0` = equal / concrete check passed, `1` = concrete mismatch / UB / AxisInfo violation confirmed, `2` = error or unsupported IR, `3` = source triggered UB on supplied inputs.
+- `triton-exec`: `0` = ran/compiled cleanly (or `--diff` / `--compare-eval` outputs match), `1` = output mismatch detected, `2` = error or unavailable GPU/profile.
 
 ## Testing
 
