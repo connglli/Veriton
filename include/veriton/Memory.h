@@ -111,6 +111,17 @@ struct WrittenRange {
   Z3Expr active;
 };
 
+struct SlotStoreEntry {
+  Z3Expr slot;
+  Z3_ast baseAst;
+  uint64_t constOff;
+  bool isConstSlot;
+  uint64_t constSlotVal;
+  Z3Expr val;
+  Z3Expr np;
+  Z3Expr active;
+};
+
 struct VolatileEvent {
   Z3Expr active;
   Z3Expr addr;
@@ -159,6 +170,7 @@ struct MemorySnapshot {
   std::map<int, SharedBuffer> smem;
   std::vector<PendingAsyncCopy> curAsyncGroup;
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups;
+  std::vector<SlotStoreEntry> recentStores;
 };
 
 struct MemoryRefinementQuery {
@@ -246,6 +258,7 @@ private:
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups_;
   std::vector<WrittenRange> writtenAddrs_;
   std::vector<VolatileEvent> volatileEvents_;
+  std::vector<SlotStoreEntry> recentStores_;
 };
 
 } // namespace veriton

@@ -108,10 +108,22 @@ Z3Expr Z3Expr::bvadd(const Z3Expr &o) const {
     return *this;
   if (ca && a == 0)
     return o;
-  if (ca && cb) {
-    unsigned bw = bvSize();
-    if (bw <= 64)
-      return mkBV(maskBW(a + b, bw), bw);
+  unsigned bw = bvSize();
+  if (ca && cb && bw <= 64)
+    return mkBV(maskBW(a + b, bw), bw);
+  // Fold (x + c1) + c2 -> x + (c1 + c2) to keep pointer/byte offsets flat.
+  if (cb && bw <= 64 && Z3_get_ast_kind(ctx_, ast_) == Z3_APP_AST) {
+    Z3_app app = Z3_to_app(ctx_, ast_);
+    if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) == Z3_OP_BADD &&
+        Z3_get_app_num_args(ctx_, app) == 2) {
+      Z3Expr lhs(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      Z3Expr rhs(ctx_, Z3_get_app_arg(ctx_, app, 1));
+      uint64_t c1 = 0;
+      if (rhs.isBVNumeral(c1))
+        return lhs.bvadd(mkBV(maskBW(c1 + b, bw), bw));
+      if (lhs.isBVNumeral(c1))
+        return rhs.bvadd(mkBV(maskBW(c1 + b, bw), bw));
+    }
   }
   return Z3Expr(ctx_, Z3_mk_bvadd(ctx_, ast_, o.ast_));
 }
@@ -398,6 +410,39 @@ Z3Expr Z3Expr::extract(unsigned hi, unsigned lo) const {
     unsigned outW = hi - lo + 1;
     return mkBV(maskBW(a >> lo, outW), outW);
   }
+  if (Z3_get_ast_kind(ctx_, ast_) == Z3_APP_AST) {
+    Z3_app app = Z3_to_app(ctx_, ast_);
+    Z3_func_decl decl = Z3_get_app_decl(ctx_, app);
+    Z3_decl_kind dk = Z3_get_decl_kind(ctx_, decl);
+    if (dk == Z3_OP_EXTRACT) {
+      unsigned innerLo = static_cast<unsigned>(Z3_get_decl_int_parameter(ctx_, decl, 1));
+      Z3Expr base(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      return base.extract(innerLo + hi, innerLo + lo);
+    }
+    if (dk == Z3_OP_CONCAT && Z3_get_app_num_args(ctx_, app) == 2) {
+      Z3Expr hiPart(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      Z3Expr loPart(ctx_, Z3_get_app_arg(ctx_, app, 1));
+      unsigned wLo = loPart.bvSize();
+      if (hi < wLo)
+        return loPart.extract(hi, lo);
+      if (lo >= wLo)
+        return hiPart.extract(hi - wLo, lo - wLo);
+    }
+    if (dk == Z3_OP_ZERO_EXT) {
+      Z3Expr inner(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      unsigned wIn = inner.bvSize();
+      if (hi < wIn)
+        return inner.extract(hi, lo);
+      if (lo >= wIn)
+        return mkBV(0, hi - lo + 1);
+    }
+    if (dk == Z3_OP_SIGN_EXT) {
+      Z3Expr inner(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      unsigned wIn = inner.bvSize();
+      if (hi < wIn)
+        return inner.extract(hi, lo);
+    }
+  }
   return Z3Expr(ctx_, Z3_mk_extract(ctx_, hi, lo, ast_));
 }
 
@@ -407,6 +452,37 @@ Z3Expr Z3Expr::concat(const Z3Expr &lo) const {
     unsigned w1 = bvSize(), w2 = lo.bvSize();
     if (w1 + w2 <= 64)
       return mkBV((a << w2) | b, w1 + w2);
+  }
+  // Fold adjacent extracts from the same bitvector:
+  // concat(extract(h1, l1, x), extract(h2, l2, x)) -> extract(h1, l2, x) when l1 == h2 + 1.
+  auto asExtract = [&](const Z3Expr &e, Z3_ast &base, unsigned &ehi, unsigned &elo) -> bool {
+    if (Z3_get_ast_kind(ctx_, e.raw()) != Z3_APP_AST)
+      return false;
+    Z3_app app = Z3_to_app(ctx_, e.raw());
+    Z3_func_decl decl = Z3_get_app_decl(ctx_, app);
+    if (Z3_get_decl_kind(ctx_, decl) != Z3_OP_EXTRACT)
+      return false;
+    ehi = static_cast<unsigned>(Z3_get_decl_int_parameter(ctx_, decl, 0));
+    elo = static_cast<unsigned>(Z3_get_decl_int_parameter(ctx_, decl, 1));
+    base = Z3_get_app_arg(ctx_, app, 0);
+    return true;
+  };
+  Z3_ast b1 = nullptr, b2 = nullptr;
+  unsigned h1 = 0, l1 = 0, h2 = 0, l2 = 0;
+  if (asExtract(lo, b2, h2, l2)) {
+    if (asExtract(*this, b1, h1, l1) && b1 == b2 && l1 == h2 + 1)
+      return Z3Expr(ctx_, b1).extract(h1, l2);
+    // Also handle left-nested concat(prefix, extract(h1, l1, x)) ++ extract(h2, l2, x).
+    if (Z3_get_ast_kind(ctx_, ast_) == Z3_APP_AST) {
+      Z3_app app = Z3_to_app(ctx_, ast_);
+      if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) == Z3_OP_CONCAT &&
+          Z3_get_app_num_args(ctx_, app) == 2) {
+        Z3Expr pfx(ctx_, Z3_get_app_arg(ctx_, app, 0));
+        Z3Expr tail(ctx_, Z3_get_app_arg(ctx_, app, 1));
+        if (asExtract(tail, b1, h1, l1) && b1 == b2 && l1 == h2 + 1)
+          return pfx.concat(Z3Expr(ctx_, b1).extract(h1, l2));
+      }
+    }
   }
   return Z3Expr(ctx_, Z3_mk_concat(ctx_, ast_, lo.ast_));
 }

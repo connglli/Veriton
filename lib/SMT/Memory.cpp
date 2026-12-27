@@ -492,6 +492,61 @@ void MemoryState::recordUB(Z3Ctx &c, Z3Expr &ubOut, const Z3Expr &cond) {
 
 // ---- Global flat byte-addressed memory (slot-granular when proven aligned) ----
 
+namespace {
+
+struct SlotAddrInfo {
+  Z3_ast baseAst = nullptr;
+  uint64_t constOff = 0;
+  bool isConstSlot = false;
+  uint64_t constSlotVal = 0;
+};
+
+static uint64_t maskSlotBits(uint64_t v, unsigned bits) {
+  return (bits >= 64) ? v : (v & ((1ULL << bits) - 1ULL));
+}
+
+// Decompose a slot address into (baseAst, constOff) modulo 2^slotBits for sound
+// syntactic store-to-load forwarding: base + c1 != base + c2 iff c1 != c2 (mod 2^W).
+static SlotAddrInfo decomposeSlotAddr(const Z3Expr &slot, unsigned slotBits) {
+  SlotAddrInfo info;
+  uint64_t cv = 0;
+  if (slotBits <= 64 && slot.isBVNumeral(cv)) {
+    info.isConstSlot = true;
+    info.constSlotVal = maskSlotBits(cv, slotBits);
+    info.baseAst = nullptr;
+    info.constOff = info.constSlotVal;
+    return info;
+  }
+  Z3_context c = slot.ctx();
+  Z3_ast cur = slot.raw();
+  uint64_t off = 0;
+  for (unsigned depth = 0; depth < 4 && slotBits <= 64; ++depth) {
+    if (Z3_get_ast_kind(c, cur) != Z3_APP_AST)
+      break;
+    Z3_app app = Z3_to_app(c, cur);
+    if (Z3_get_decl_kind(c, Z3_get_app_decl(c, app)) != Z3_OP_BADD ||
+        Z3_get_app_num_args(c, app) != 2)
+      break;
+    Z3Expr a0(c, Z3_get_app_arg(c, app, 0));
+    Z3Expr a1(c, Z3_get_app_arg(c, app, 1));
+    uint64_t k = 0;
+    if (a1.isBVNumeral(k)) {
+      off = maskSlotBits(off + k, slotBits);
+      cur = a0.raw();
+    } else if (a0.isBVNumeral(k)) {
+      off = maskSlotBits(off + k, slotBits);
+      cur = a1.raw();
+    } else {
+      break;
+    }
+  }
+  info.baseAst = cur;
+  info.constOff = off;
+  return info;
+}
+
+} // namespace
+
 Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
                             const Z3Expr &active, Z3Expr &ubOut) {
   unsigned G = env_.granularity;
@@ -512,9 +567,42 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
   for (unsigned k = 0; k < nSlots; ++k) {
     Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
     valids.push_back(env_.validRead.select(slot));
-    chunks.push_back(mem_.select(slot));
-    if (!memNpAllTrue_)
-      nps.push_back(memNp_.select(slot));
+
+    // Sound syntactic store-to-load forwarding: scan recent stores backwards,
+    // skipping only provably disjoint slots (same base with distinct mod-2^W offset
+    // or distinct numerals) and forwarding on unconditional exact slot matches.
+    bool forwarded = false;
+    if (!recentStores_.empty()) {
+      SlotAddrInfo q = decomposeSlotAddr(slot, slotBits);
+      for (auto it = recentStores_.rbegin(); it != recentStores_.rend(); ++it) {
+        if (it->active.isFalse())
+          continue;
+        bool sameSlot = (it->slot.raw() == slot.raw()) ||
+                        (q.isConstSlot && it->isConstSlot && q.constSlotVal == it->constSlotVal) ||
+                        (!q.isConstSlot && !it->isConstSlot && q.baseAst == it->baseAst &&
+                         q.constOff == it->constOff);
+        if (sameSlot) {
+          if (it->active.isTrue()) {
+            chunks.push_back(it->val);
+            if (!memNpAllTrue_)
+              nps.push_back(it->np);
+            forwarded = true;
+          }
+          break;
+        }
+        bool provablyDisjoint =
+            (q.isConstSlot && it->isConstSlot && q.constSlotVal != it->constSlotVal) ||
+            (!q.isConstSlot && !it->isConstSlot && q.baseAst == it->baseAst &&
+             q.constOff != it->constOff);
+        if (!provablyDisjoint)
+          break;
+      }
+    }
+    if (!forwarded) {
+      chunks.push_back(mem_.select(slot));
+      if (!memNpAllTrue_)
+        nps.push_back(memNp_.select(slot));
+    }
   }
   recordUB(ctx(), ubOut, active.land(ctx().mkAnd(valids).lnot()));
 
@@ -577,7 +665,16 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
     valids.push_back(env_.validWrite.select(slot));
   }
   recordUB(ctx(), ubOut, active.land(ctx().mkAnd(valids).lnot()));
-  writtenAddrs_.push_back(WrittenRange{baseSlot, nSlots, active});
+  bool dupRange = false;
+  for (const auto &wr : writtenAddrs_) {
+    if (wr.baseSlot.raw() == baseSlot.raw() && wr.nSlots == nSlots &&
+        wr.active.raw() == active.raw()) {
+      dupRange = true;
+      break;
+    }
+  }
+  if (!dupRange)
+    writtenAddrs_.push_back(WrittenRange{baseSlot, nSlots, active});
 
   Z3Expr rawBV = elemToBV(ctx(), e);
   if (rawBV.bvSize() < nbytes * 8)
@@ -588,6 +685,7 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
     memNpAllTrue_ = false;
 
   unsigned slotValBits = 8 * G;
+  constexpr size_t kMaxRecentStores = 64;
   for (unsigned k = 0; k < nSlots; ++k) {
     Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
     Z3Expr chunk = (nSlots == 1)
@@ -596,6 +694,12 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
     mem_ = mem_.store(slot, ctx().ite(active, chunk, mem_.select(slot)));
     if (updateNp)
       memNp_ = memNp_.store(slot, ctx().ite(active, e.np, memNp_.select(slot)));
+    SlotAddrInfo si = decomposeSlotAddr(slot, slotBits);
+    if (recentStores_.size() >= kMaxRecentStores)
+      recentStores_.erase(recentStores_.begin());
+    recentStores_.push_back(SlotStoreEntry{slot, si.baseAst, si.constOff,
+                                           si.isConstSlot, si.constSlotVal,
+                                           chunk, e.np, active});
   }
 }
 
@@ -658,7 +762,8 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
 // (SMEM/TMEM buffer and async copy methods live in SharedMemory.cpp.)
 
 MemorySnapshot MemoryState::snapshot() const {
-  return MemorySnapshot{mem_, memNp_, memNpAllTrue_, smem_, curAsyncGroup_, pendingAsyncGroups_};
+  return MemorySnapshot{mem_, memNp_, memNpAllTrue_, smem_, curAsyncGroup_,
+                        pendingAsyncGroups_, recentStores_};
 }
 
 void MemoryState::restore(const MemorySnapshot &s) {
@@ -668,10 +773,12 @@ void MemoryState::restore(const MemorySnapshot &s) {
   smem_ = s.smem;
   curAsyncGroup_ = s.curAsyncGroup;
   pendingAsyncGroups_ = s.pendingAsyncGroups;
+  recentStores_ = s.recentStores;
 }
 
 void MemoryState::mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
                               const MemorySnapshot &fSnap) {
+  recentStores_.clear();
   mem_ = ctx().ite(cond, tSnap.mem, fSnap.mem);
   if (tSnap.memNpAllTrue && fSnap.memNpAllTrue) {
     memNpAllTrue_ = true;
