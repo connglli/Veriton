@@ -76,8 +76,8 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 
 - `veriton-tv`: `0` = verified correct, `1` = counterexample / verifier failure found, `2` = error, unsupported IR, or Z3 unknown.
 - `veriton-exec`: `0` = completed cleanly, `1` = always-UB (or reachable UB/poison when `--check-ub` / `--check-poison` is set), `2` = error, unsupported IR, or Z3 unknown.
-- `veriton-eval`: `0` = equal / concrete check passed, `1` = concrete mismatch / UB / AxisInfo violation confirmed, `2` = error or unsupported IR, `3` = source triggered UB on supplied inputs.
-- `triton-exec`: `0` = ran/compiled cleanly (or `--diff` / `--compare-eval` outputs match), `1` = output mismatch detected, `2` = error or unavailable GPU/profile.
+- `veriton-eval`: `0` = equal / concrete check passed, `1` = concrete mismatch / UB / AxisInfo violation confirmed, `2` = error, unsupported IR, or unroll bound hit, `3` = source (or `--check-axis-info` target) triggered UB on supplied inputs.
+- `triton-exec`: `0` = ran/compiled cleanly (or `--diff` / `--compare-eval` outputs match bit-for-bit across written and unwritten buffer bytes), `1` = output mismatch detected, `2` = error or unavailable GPU/profile.
 
 ## Testing
 
