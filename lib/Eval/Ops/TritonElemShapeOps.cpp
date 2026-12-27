@@ -328,19 +328,35 @@ template <> struct OpEval<triton::GetNumProgramsOp> {
 
 template <> struct OpEval<triton::ExternElementwiseOp> {
   static bool eval(triton::ExternElementwiseOp o, EvalContext &ec) {
-    const auto &a = std::get<CTensor>(ec.env[o.getSrcs()[0]]);
+    if (!o.getPure()) {
+      ec.st.err = "Unsupported impure tt.extern_elementwise";
+      return false;
+    }
     Type rty = o.getType(), dstEt = getElemType(rty);
     unsigned dbw = mlirScalarBitWidth(dstEt);
-    CTensor out{getShapeVec(rty), dstEt, {}};
-    for (size_t i = 0; i < a.elems.size(); ++i) {
-      uint64_t h = 0x123456789ABCDEF0ULL;
+    auto outShape = getShapeVec(rty);
+    size_t n = numelFromShape(outShape);
+    uint64_t symSeed = 0x123456789ABCDEF0ULL;
+    for (char ch : o.getSymbol())
+      symSeed = (symSeed * 1099511628211ULL) ^ static_cast<uint8_t>(ch);
+    CTensor out{outShape, dstEt, {}};
+    out.elems.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      uint64_t h = symSeed;
       bool p = false;
       for (Value v : o.getSrcs()) {
         const auto &tv = std::get<CTensor>(ec.env[v]);
-        if (tv.elems[i].poison) p = true;
-        h = (h * 1315423911ULL) ^ tv.elems[i].bits;
+        if (tv.elems[i].poison)
+          p = true;
+        uint64_t b = tv.elems[i].bits;
+        if (isa<FloatType>(tv.elemTy))
+          b = fromAPFCanon(toAPF(b, tv.elemTy));
+        h = (h * 1315423911ULL) ^ b;
       }
-      out.elems.push_back({p, maskU(h, dbw)});
+      uint64_t res = maskU(h, dbw);
+      if (isa<FloatType>(dstEt))
+        res = fromAPFCanon(toAPF(res, dstEt));
+      out.elems.push_back({p, res});
     }
     ec.setR(*o, 0, std::move(out));
     return true;

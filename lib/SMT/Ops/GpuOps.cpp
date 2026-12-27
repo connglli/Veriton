@@ -230,7 +230,8 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
 
 template <> struct OpSMT<triton::gpu::AsyncCommitGroupOp> {
   static bool toSMT(triton::gpu::AsyncCommitGroupOp o, ExecContext &ec) {
-    ec.st.mem.commitAsyncGroup();
+    if (!ec.pathCond.isFalse())
+      ec.st.mem.commitAsyncGroup();
     if (o->getNumResults() > 0)
       ec.setRes(*o, 0, AsyncTokenVal{});
     return true;
@@ -239,7 +240,8 @@ template <> struct OpSMT<triton::gpu::AsyncCommitGroupOp> {
 
 template <> struct OpSMT<triton::gpu::AsyncWaitOp> {
   static bool toSMT(triton::gpu::AsyncWaitOp o, ExecContext &ec) {
-    ec.st.mem.waitAsyncGroups(o.getNum());
+    if (!ec.pathCond.isFalse())
+      ec.st.mem.waitAsyncGroups(o.getNum());
     if (o->getNumResults() > 0)
       ec.setRes(*o, 0, AsyncTokenVal{});
     return true;

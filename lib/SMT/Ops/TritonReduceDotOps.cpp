@@ -1,5 +1,6 @@
 #include "../OpRegistry.h"
 
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -21,9 +22,11 @@ static bool isMemoryFreeRegion(Region &r) {
             triton::gpu::LocalStoreOp, triton::gpu::AsyncCopyGlobalToLocalOp,
             triton::gpu::AsyncCommitGroupOp, triton::gpu::AsyncWaitOp,
             triton::nvidia_gpu::TMEMAllocOp, triton::nvidia_gpu::TMEMStoreOp,
-            triton::nvidia_gpu::TCGen5MMAOp>(op))
+            triton::nvidia_gpu::TCGen5MMAOp, triton::CallOp, func::CallOp>(op))
       pure = false;
     if (auto lo = dyn_cast<triton::LoadOp>(op); lo && lo.getIsVolatile())
+      pure = false;
+    if (auto eo = dyn_cast<triton::ExternElementwiseOp>(op); eo && !eo.getPure())
       pure = false;
   });
   return pure;

@@ -533,24 +533,35 @@ void MemoryState::mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
   curAsyncGroup_.clear();
   for (auto c : tSnap.curAsyncGroup) {
     c.pathCond = cond.land(c.pathCond);
-    curAsyncGroup_.push_back(std::move(c));
+    if (!c.pathCond.isFalse())
+      curAsyncGroup_.push_back(std::move(c));
   }
   for (auto c : fSnap.curAsyncGroup) {
     c.pathCond = cond.lnot().land(c.pathCond);
-    curAsyncGroup_.push_back(std::move(c));
+    if (!c.pathCond.isFalse())
+      curAsyncGroup_.push_back(std::move(c));
   }
-  if (tSnap.pendingAsyncGroups.size() == fSnap.pendingAsyncGroups.size()) {
-    pendingAsyncGroups_.resize(tSnap.pendingAsyncGroups.size());
-    for (size_t gi = 0; gi < tSnap.pendingAsyncGroups.size(); ++gi) {
-      pendingAsyncGroups_[gi].clear();
-      for (auto c : tSnap.pendingAsyncGroups[gi]) {
-        c.pathCond = cond.land(c.pathCond);
-        pendingAsyncGroups_[gi].push_back(std::move(c));
-      }
-      for (auto c : fSnap.pendingAsyncGroups[gi]) {
-        c.pathCond = cond.lnot().land(c.pathCond);
-        pendingAsyncGroups_[gi].push_back(std::move(c));
-      }
+  // Align pending async groups from the back because async_wait(num) retains
+  // the newest `num` committed groups and drains older groups from the front.
+  size_t tSz = tSnap.pendingAsyncGroups.size();
+  size_t fSz = fSnap.pendingAsyncGroups.size();
+  size_t mSz = std::max(tSz, fSz);
+  pendingAsyncGroups_.clear();
+  pendingAsyncGroups_.resize(mSz);
+  for (size_t gi = 0; gi < tSz; ++gi) {
+    size_t dstIdx = (mSz - tSz) + gi;
+    for (auto c : tSnap.pendingAsyncGroups[gi]) {
+      c.pathCond = cond.land(c.pathCond);
+      if (!c.pathCond.isFalse())
+        pendingAsyncGroups_[dstIdx].push_back(std::move(c));
+    }
+  }
+  for (size_t gi = 0; gi < fSz; ++gi) {
+    size_t dstIdx = (mSz - fSz) + gi;
+    for (auto c : fSnap.pendingAsyncGroups[gi]) {
+      c.pathCond = cond.lnot().land(c.pathCond);
+      if (!c.pathCond.isFalse())
+        pendingAsyncGroups_[dstIdx].push_back(std::move(c));
     }
   }
 }

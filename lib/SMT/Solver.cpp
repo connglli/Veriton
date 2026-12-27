@@ -145,6 +145,7 @@ std::string z3VersionString() {
 }
 
 Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
+  pinnedInputs.push_back(e);
   Z3_context c = ctx.raw();
 
   auto getOrMakeUF = [&](Z3_decl_kind dk, const std::vector<Z3_ast> &args,

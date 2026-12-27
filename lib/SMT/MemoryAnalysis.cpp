@@ -2,6 +2,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -141,14 +142,26 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
       if (!isa<triton::PointerType>(getElemType(fi.getArgumentTypes()[i])))
         continue;
       if (DictionaryAttr attrs = fi.getArgAttrDict(i)) {
-        if (auto da = attrs.getAs<IntegerAttr>("tt.divisibility")) {
-          int64_t dk = da.getInt();
+        auto handleDivVal = [&](int64_t dk) {
           if (dk > 1) {
             uint64_t u = static_cast<uint64_t>(dk);
             if ((u & (u - 1)) != 0 || u >= (1ULL << 30))
               ptrEscapes = true;
             else
               maxPtrDiv = std::max(maxPtrDiv, u);
+          }
+        };
+        if (Attribute da = attrs.get("tt.divisibility")) {
+          if (auto ia = dyn_cast<IntegerAttr>(da)) {
+            handleDivVal(ia.getInt());
+          } else if (auto dense = dyn_cast<DenseElementsAttr>(da)) {
+            for (const llvm::APInt &v : dense.getValues<llvm::APInt>())
+              handleDivVal(v.getSExtValue());
+          } else if (auto arr = dyn_cast<DenseI32ArrayAttr>(da)) {
+            for (int32_t v : arr.asArrayRef())
+              handleDivVal(v);
+          } else {
+            ptrEscapes = true;
           }
         }
       }
@@ -280,6 +293,8 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
         ptrEscapes = true;
       } else if (isa<triton::PtrToIntOp>(op)) {
         ptrEscapes = true;
+      } else if (isa<math::CopySignOp>(op)) {
+        needsFPRawBits = true;
       } else if (isa<arith::BitcastOp, triton::BitcastOp>(op)) {
         Type srcEt = getElemType(op->getOperand(0).getType());
         Type dstEt = getElemType(op->getResult(0).getType());

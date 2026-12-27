@@ -228,6 +228,10 @@ template <> struct OpSMT<triton::GetNumProgramsOp> {
 
 template <> struct OpSMT<triton::ExternElementwiseOp> {
   static bool toSMT(triton::ExternElementwiseOp o, ExecContext &ec) {
+    if (!o.getPure()) {
+      ec.st.errorMsg = "Unsupported impure tt.extern_elementwise";
+      return false;
+    }
     Z3Ctx &ctx = ec.ctx();
     std::vector<const TensorVal *> srcs;
     std::vector<Z3Sort> dom;
@@ -249,15 +253,25 @@ template <> struct OpSMT<triton::ExternElementwiseOp> {
       return false;
     }
     auto uf = ec.st.shared().getUF(o.getSymbol().str(), dom, *rng);
-    TensorVal out{getShapeVec(rty), dstEt, {}};
-    for (size_t i = 0; i < srcs[0]->numel(); ++i) {
+    auto outShape = getShapeVec(rty);
+    size_t n = numelFromShape(outShape);
+    TensorVal out{outShape, dstEt, {}};
+    out.elems.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
       std::vector<Z3Expr> args;
+      args.reserve(srcs.size());
       Z3Expr np = ctx.boolVal(true);
       for (const auto *tv : srcs) {
-        args.push_back(tv->elems[i].val);
+        Z3Expr argVal = tv->elems[i].val;
+        if (isFP8E4M3FN(tv->elemType))
+          argVal = ctx.ite(fp8E4M3FNIsNaN(ctx, argVal), ctx.bvVal(0x7F, 8), argVal);
+        args.push_back(argVal);
         np = np.land(tv->elems[i].np);
       }
-      out.elems.push_back(Elem{ctx.mkApp(uf, args), np});
+      Z3Expr res = ctx.mkApp(uf, args);
+      if (isFP8E4M3FN(dstEt))
+        res = ctx.ite(fp8E4M3FNIsNaN(ctx, res), ctx.bvVal(0x7F, 8), res);
+      out.elems.push_back(Elem{res, np});
     }
     ec.setRes(*o, 0, std::move(out));
     return true;

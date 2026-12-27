@@ -396,6 +396,7 @@ std::string z3VersionString();
 struct FPAbstractor {
   Z3Ctx &ctx;
   std::vector<std::pair<std::string, Z3_func_decl>> ufTable;
+  std::vector<Z3Expr> pinnedInputs;
   std::unordered_map<Z3_ast, Z3Expr> memo;
   bool abstractedAny = false;
 

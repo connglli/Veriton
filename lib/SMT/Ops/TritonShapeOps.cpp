@@ -125,13 +125,18 @@ template <> struct OpSMT<triton::GatherOp> {
       coordsFromFlat(df, dstShape, dc);
       const Elem &ei = idx.elems[df];
       unsigned ibw = ei.val.bvSize();
-      Z3Expr inRng = ei.val.bvsge(ctx.bvVal(0, ibw)).land(ei.val.bvslt(ctx.bvVal(axisLen, ibw)));
+      unsigned cmpBW = std::max(ibw, 64u);
+      Z3Expr idxW = (ibw < cmpBW) ? ei.val.sext(cmpBW - ibw) : ei.val;
+      Z3Expr inRng = idxW.bvsge(ctx.bvVal(0, cmpBW))
+                         .land(idxW.bvslt(ctx.bvVal(static_cast<uint64_t>(axisLen), cmpBW)));
       Elem cur{defaultScalarVal(ctx, src.elemType, ec.st.mem.ptrBits()), ctx.boolVal(false)};
       for (int64_t k = axisLen - 1; k >= 0; --k) {
         dc[axis] = k;
-        cur = iteElem(ctx, ei.val.eq(ctx.bvVal(k, ibw)), src.elems[flatFromCoords(dc, src.shape)], cur);
+        cur = iteElem(ctx, idxW.eq(ctx.bvVal(static_cast<uint64_t>(k), cmpBW)),
+                      src.elems[flatFromCoords(dc, src.shape)], cur);
       }
-      out.elems.push_back(Elem{cur.val, ei.np.land(inRng).land(cur.np)});
+      cur.np = ei.np.land(inRng).land(cur.np);
+      out.elems.push_back(std::move(cur));
     }
     ec.setRes(*o, 0, std::move(out));
     return true;
@@ -175,7 +180,10 @@ template <> struct OpSMT<triton::HistogramOp> {
     for (int64_t b = 0; b < nbins; ++b) {
       Z3Expr cnt = ctx.bvVal(0, bw);
       for (const auto &l : uniqueLanes) {
-        Z3Expr hit = l.m.land(l.src.val.eq(ctx.bvVal(b, l.src.val.bvSize())));
+        unsigned sbw = l.src.val.bvSize();
+        if (sbw < 64 && static_cast<uint64_t>(b) >= (1ULL << sbw))
+          continue;
+        Z3Expr hit = l.m.land(l.src.val.eq(ctx.bvVal(static_cast<uint64_t>(b), sbw)));
         cnt = cnt.bvadd(ctx.ite(hit, ctx.bvVal(l.mult, bw), ctx.bvVal(0, bw)));
       }
       out.elems.push_back(Elem{cnt, sharedNp});
