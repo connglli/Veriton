@@ -10,6 +10,8 @@ using namespace mlir;
 namespace veriton {
 
 bool isSupportedEvalType(Type ty) {
+  if (auto tdTy = dyn_cast<triton::TensorDescType>(ty))
+    return isSupportedEvalType(tdTy.getSignlessBlockType().getElementType());
   if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(ty))
     return false;
   Type ety = getElemType(ty);
@@ -277,10 +279,11 @@ std::vector<std::string> getSupportedEvalOps() {
       "scf.condition", "scf.for", "scf.if", "scf.while", "scf.yield",
       "tt.addptr", "tt.assert", "tt.atomic_cas", "tt.atomic_load",
       "tt.atomic_rmw", "tt.atomic_store", "tt.bitcast", "tt.broadcast",
-      "tt.cat", "tt.clampf", "tt.dot", "tt.expand_dims", "tt.extern_elementwise",
-      "tt.fp_to_fp", "tt.gather", "tt.get_num_programs", "tt.get_program_id",
-      "tt.histogram", "tt.int_to_ptr", "tt.join", "tt.load", "tt.make_range",
-      "tt.mulhiui", "tt.precise_divf", "tt.precise_sqrt", "tt.ptr_to_int",
+      "tt.cat", "tt.clampf", "tt.descriptor_gather", "tt.descriptor_load",
+      "tt.descriptor_scatter", "tt.descriptor_store", "tt.dot", "tt.expand_dims",
+      "tt.extern_elementwise", "tt.fp_to_fp", "tt.gather", "tt.get_num_programs",
+      "tt.get_program_id", "tt.histogram", "tt.int_to_ptr", "tt.join", "tt.load",
+      "tt.make_range", "tt.make_tensor_descriptor", "tt.mulhiui", "tt.precise_divf", "tt.precise_sqrt", "tt.ptr_to_int",
       "tt.reduce", "tt.reduce.return", "tt.reshape", "tt.return", "tt.scan",
       "tt.scan.return", "tt.splat", "tt.split", "tt.store", "tt.trans",
       "tt.unsplat",

@@ -279,6 +279,40 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
           return;
         }
         mergeGcd(mlirScalarByteWidth(mdTy.getElementType()));
+      } else if (auto o = dyn_cast<triton::MakeTensorDescOp>(op)) {
+        ptrEscapes = true;
+      } else if (auto o = dyn_cast<triton::DescriptorLoadOp>(op)) {
+        hasGlobalMemOp = true;
+        ptrEscapes = true;
+        Type ety = getElemType(o.getType());
+        if (isa<triton::PointerType>(ety)) {
+          unsafeGranPtrOrigin = true;
+          return;
+        }
+        mergeGcd(mlirScalarByteWidth(ety));
+      } else if (auto o = dyn_cast<triton::DescriptorStoreOp>(op)) {
+        hasGlobalMemOp = true;
+        ptrEscapes = true;
+        Type ety = getElemType(o.getSrc().getType());
+        if (isa<FloatType>(ety))
+          needsFPRawBits = true;
+        mergeGcd(mlirScalarByteWidth(ety));
+      } else if (auto o = dyn_cast<triton::DescriptorGatherOp>(op)) {
+        hasGlobalMemOp = true;
+        ptrEscapes = true;
+        Type ety = getElemType(o.getType());
+        if (isa<triton::PointerType>(ety)) {
+          unsafeGranPtrOrigin = true;
+          return;
+        }
+        mergeGcd(mlirScalarByteWidth(ety));
+      } else if (auto o = dyn_cast<triton::DescriptorScatterOp>(op)) {
+        hasGlobalMemOp = true;
+        ptrEscapes = true;
+        Type ety = getElemType(o.getSrc().getType());
+        if (isa<FloatType>(ety))
+          needsFPRawBits = true;
+        mergeGcd(mlirScalarByteWidth(ety));
       } else if (auto o = dyn_cast<triton::amdgpu::MakeBufferDescOp>(op)) {
         ptrEscapes = true;
       } else if (auto o = dyn_cast<triton::amdgpu::BufferLoadOp>(op)) {
@@ -371,6 +405,12 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
   auto argTys = fi0.getArgumentTypes();
   for (unsigned i = 0; i < argTys.size(); ++i) {
     Type ty = argTys[i];
+    if (isa<triton::TensorDescType>(ty)) {
+      allScalarHaveDiv = false;
+      unsafeGranPtrOrigin = true;
+      ptrEscapes = true;
+      continue;
+    }
     if (auto st = dyn_cast<ShapedType>(ty)) {
       if (isa<triton::PointerType>(st.getElementType())) {
         anyTensorPtrArg = true;

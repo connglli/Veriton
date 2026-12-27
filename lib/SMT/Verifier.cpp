@@ -146,6 +146,34 @@ static std::optional<SymVal> makeSymbolicArg(
     Z3Ctx &ctx, unsigned idx, Type ty, DictionaryAttr argAttrs,
     bool allowPoisonInput, unsigned ptrBits, bool trackFPRawBits,
     std::vector<Z3Expr> &preconds, std::string &errOut) {
+  if (auto tdTy = dyn_cast<triton::TensorDescType>(ty)) {
+    Type ety = tdTy.getSignlessBlockType().getElementType();
+    if (!mlirScalarToZ3Sort(ctx, ety, ptrBits)) {
+      errOut = "Unsupported tensor descriptor element type";
+      return std::nullopt;
+    }
+    std::string pfx = "arg" + std::to_string(idx);
+    TensorDescVal td;
+    Z3Expr baseNp = allowPoisonInput ? ctx.constVar(pfx + "_base_np", ctx.boolSort())
+                                     : ctx.boolVal(true);
+    td.base = Elem{ctx.constVar(pfx + "_base", ctx.bvSort(ptrBits)), baseNp};
+    auto bsh = tdTy.getShape();
+    td.blockShape.assign(bsh.begin(), bsh.end());
+    td.elemType = ety;
+    td.shape.reserve(bsh.size());
+    td.strides.reserve(bsh.size());
+    for (size_t d = 0; d < bsh.size(); ++d) {
+      std::string ds = std::to_string(d);
+      Z3Expr sNp = allowPoisonInput ? ctx.constVar(pfx + "_sh" + ds + "_np", ctx.boolSort())
+                                    : ctx.boolVal(true);
+      Z3Expr stNp = allowPoisonInput ? ctx.constVar(pfx + "_st" + ds + "_np", ctx.boolSort())
+                                     : ctx.boolVal(true);
+      td.shape.push_back(Elem{ctx.constVar(pfx + "_sh" + ds, ctx.bvSort(32)), sNp});
+      td.strides.push_back(Elem{ctx.constVar(pfx + "_st" + ds, ctx.bvSort(64)), stNp});
+    }
+    td.padNaN = ctx.constVar(pfx + "_pad_nan", ctx.boolSort());
+    return SymVal{std::move(td)};
+  }
   if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(ty)) {
     errOut = "Unsupported function argument type";
     return std::nullopt;
@@ -245,8 +273,24 @@ static std::map<std::string, std::string> extractCex(
     return s + "]";
   };
   for (size_t i = 0; i < symArgs.size(); ++i) {
-    if (std::holds_alternative<TensorVal>(symArgs[i]))
+    if (std::holds_alternative<TensorVal>(symArgs[i])) {
       cex["%arg" + std::to_string(i)] = fmtTV(std::get<TensorVal>(symArgs[i]), /*preserveNaNBits=*/true);
+    } else if (std::holds_alternative<TensorDescVal>(symArgs[i])) {
+      const auto &td = std::get<TensorDescVal>(symArgs[i]);
+      std::string s = "{base=" + fmtElem(m, td.base) + ", shape=[";
+      for (size_t d = 0; d < td.shape.size(); ++d) {
+        if (d) s += ", ";
+        s += fmtElem(m, td.shape[d]);
+      }
+      s += "], strides=[";
+      for (size_t d = 0; d < td.strides.size(); ++d) {
+        if (d) s += ", ";
+        s += fmtElem(m, td.strides[d]);
+      }
+      s += "], pad=";
+      s += m.eval(td.padNaN).isTrue() ? "nan}" : "zero}";
+      cex["%arg" + std::to_string(i)] = std::move(s);
+    }
   }
   for (size_t i = 0; i < srcRets.size() && i < tgtRets.size(); ++i) {
     if (std::holds_alternative<TensorVal>(srcRets[i]) &&

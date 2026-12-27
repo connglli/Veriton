@@ -28,7 +28,7 @@ struct TensorVal {
   bool isScalar() const { return shape.empty(); }
 };
 
-using SymVal = std::variant<TensorVal, MemDescVal, AsyncTokenVal, BufferDescVal>;
+using SymVal = std::variant<TensorVal, MemDescVal, AsyncTokenVal, BufferDescVal, TensorDescVal>;
 
 struct SymStateSnapshot {
   MemorySnapshot mem;

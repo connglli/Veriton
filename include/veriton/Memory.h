@@ -83,6 +83,15 @@ struct BufferDescVal {
   mlir::Type elemType;
 };
 
+struct TensorDescVal {
+  Elem base;
+  std::vector<Elem> shape;   // i32 parent tensor dimensions
+  std::vector<Elem> strides; // i64 element strides
+  llvm::SmallVector<int64_t, 4> blockShape;
+  mlir::Type elemType;
+  Z3Expr padNaN; // Bool: true => PAD_NAN, false => PAD_ZERO
+};
+
 struct SharedBuffer {
   int bufId = -1;
   llvm::SmallVector<int64_t, 4> shape;

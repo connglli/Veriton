@@ -72,6 +72,21 @@ static bool sameSymVal(const SymVal &a, const SymVal &b) {
     const auto &bb = std::get<BufferDescVal>(b);
     return sameElem(ba.base, bb.base) && sameElem(ba.numRecords, bb.numRecords);
   }
+  if (std::holds_alternative<TensorDescVal>(a)) {
+    const auto &da = std::get<TensorDescVal>(a);
+    const auto &db = std::get<TensorDescVal>(b);
+    if (!sameElem(da.base, db.base) || da.shape.size() != db.shape.size() ||
+        da.strides.size() != db.strides.size() || da.blockShape != db.blockShape ||
+        da.padNaN.raw() != db.padNaN.raw())
+      return false;
+    for (size_t i = 0; i < da.shape.size(); ++i)
+      if (!sameElem(da.shape[i], db.shape[i]))
+        return false;
+    for (size_t i = 0; i < da.strides.size(); ++i)
+      if (!sameElem(da.strides[i], db.strides[i]))
+        return false;
+    return true;
+  }
   return true; // AsyncTokenVal
 }
 
@@ -224,6 +239,26 @@ std::optional<SymVal> SymbolicExecutor::iteSymVal(const Z3Expr &c,
     return SymVal{BufferDescVal{iteElem(st_.ctx(), c, ba.base, bb.base),
                                 iteElem(st_.ctx(), c, ba.numRecords, bb.numRecords),
                                 ba.elemType}};
+  }
+  if (std::holds_alternative<TensorDescVal>(a) && std::holds_alternative<TensorDescVal>(b)) {
+    const auto &da = std::get<TensorDescVal>(a);
+    const auto &db = std::get<TensorDescVal>(b);
+    if (da.shape.size() != db.shape.size() || da.strides.size() != db.strides.size()) {
+      st_.errorMsg = "Cannot merge incompatible TensorDesc values across control flow";
+      return std::nullopt;
+    }
+    TensorDescVal out;
+    out.base = iteElem(st_.ctx(), c, da.base, db.base);
+    out.shape.reserve(da.shape.size());
+    for (size_t i = 0; i < da.shape.size(); ++i)
+      out.shape.push_back(iteElem(st_.ctx(), c, da.shape[i], db.shape[i]));
+    out.strides.reserve(da.strides.size());
+    for (size_t i = 0; i < da.strides.size(); ++i)
+      out.strides.push_back(iteElem(st_.ctx(), c, da.strides[i], db.strides[i]));
+    out.blockShape = da.blockShape;
+    out.elemType = da.elemType;
+    out.padNaN = st_.ctx().ite(c, da.padNaN, db.padNaN);
+    return SymVal{std::move(out)};
   }
   return a;
 }

@@ -76,6 +76,25 @@ static bool buildArgs(FunctionOpInterface fi,
       llvm::outs() << "EVAL_UNSUPPORTED: unsupported arg type\n";
       return false;
     }
+    if (auto tdTy = dyn_cast<triton::TensorDescType>(ty)) {
+      veriton::CTensorDesc td;
+      auto bsh = tdTy.getShape();
+      td.blockShape.assign(bsh.begin(), bsh.end());
+      td.elemTy = tdTy.getSignlessBlockType().getElementType();
+      td.base = veriton::CElem{false, 0x10000ULL + static_cast<uint64_t>(i) * 0x10000ULL};
+      uint64_t stride = 1;
+      td.shape.resize(bsh.size());
+      td.strides.resize(bsh.size());
+      for (int d = static_cast<int>(bsh.size()) - 1; d >= 0; --d) {
+        uint64_t dimSz = static_cast<uint64_t>(bsh[d]) * 2;
+        td.shape[d] = veriton::CElem{false, dimSz};
+        td.strides[d] = veriton::CElem{false, stride};
+        stride *= dimSz;
+      }
+      td.padNaN = false;
+      args.push_back(std::move(td));
+      continue;
+    }
     if (argMap.count(i)) {
       args.push_back(veriton::parseArgTensor(argMap.at(i), ty));
     } else {

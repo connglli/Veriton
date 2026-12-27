@@ -112,6 +112,26 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc,
     std::vector<CVal> args;
     args.reserve(argTys.size());
     for (unsigned i = 0; i < argTys.size(); ++i) {
+      if (auto tdTy = dyn_cast<triton::TensorDescType>(argTys[i])) {
+        CTensorDesc td;
+        auto bsh = tdTy.getShape();
+        td.blockShape.assign(bsh.begin(), bsh.end());
+        td.elemTy = tdTy.getSignlessBlockType().getElementType();
+        td.base = CElem{false, 0x10000ULL + static_cast<uint64_t>(i) * 0x10000ULL +
+                                   static_cast<uint64_t>(probe) * 0x1000ULL};
+        uint64_t stride = 1;
+        td.shape.resize(bsh.size());
+        td.strides.resize(bsh.size());
+        for (int d = static_cast<int>(bsh.size()) - 1; d >= 0; --d) {
+          uint64_t dimSz = static_cast<uint64_t>(bsh[d]) + probe;
+          td.shape[d] = CElem{false, dimSz};
+          td.strides[d] = CElem{false, stride};
+          stride *= std::max<uint64_t>(dimSz, 1);
+        }
+        td.padNaN = (probe == 2);
+        args.push_back(std::move(td));
+        continue;
+      }
       auto sh = getShapeVec(argTys[i]);
       Type ety = getElemType(argTys[i]);
       size_t n = numelFromShape(sh);

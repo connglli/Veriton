@@ -51,9 +51,18 @@ struct CBufferDesc {
   mlir::Type elemTy;
 };
 
+struct CTensorDesc {
+  CElem base;
+  std::vector<CElem> shape;
+  std::vector<CElem> strides;
+  llvm::SmallVector<int64_t, 4> blockShape;
+  mlir::Type elemTy;
+  bool padNaN = false;
+};
+
 struct CToken {};
 
-using CVal = std::variant<CTensor, CMemDesc, CBufferDesc, CToken>;
+using CVal = std::variant<CTensor, CMemDesc, CBufferDesc, CToken, CTensorDesc>;
 
 struct CSharedBuf {
   llvm::SmallVector<int64_t, 4> shape;
