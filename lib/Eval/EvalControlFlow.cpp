@@ -179,6 +179,13 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
       if (st_.ub || st_.boundHit)
         return true;
       cur = std::move(nxt);
+      uint64_t maxU = maskU(~0ULL, bw);
+      bool ivOv = isU ? (iv > maxU - stU)
+                      : (toS(iv, bw) > toS(maxU >> 1, bw) - toS(stU, bw));
+      if (ivOv) {
+        st_.setUB("scf.for IV increment overflow");
+        return true;
+      }
       iv = maskU(iv + stU, bw);
     }
     for (unsigned i = 0; i < o.getNumResults(); ++i)

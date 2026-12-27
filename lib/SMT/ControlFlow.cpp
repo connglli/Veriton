@@ -287,8 +287,8 @@ bool SymbolicExecutor::execStructuredControlFlow(
     Block &body = o.getRegion().front();
     Type ivTy = o.getInductionVar().getType();
 
-    // Fast exact unrolling when bounds are static constants (simulating exact
-    // modular IV wrap-around up to maxUnroll steps).
+    // Fast exact unrolling when bounds are static constants (enforcing MLIR
+    // SCFOps.td positive-step and LB + n*Step no-overflow UB up to maxUnroll).
     Z3Expr lbS = lbE.val.simplify(), ubS = ubE.val.simplify(), stS = stE.val.simplify();
     uint64_t lbU = 0, ubU = 0, stU = 0;
     if (lbS.bvSize() <= 64 && lbS.isBVNumeral(lbU) && ubS.isBVNumeral(ubU) &&
@@ -303,7 +303,10 @@ bool SymbolicExecutor::execStructuredControlFlow(
       auto inBounds = [&](uint64_t iv) -> bool {
         return isUnsigned ? (iv < (ubU & mask)) : (toSigned(iv) < toSigned(ubU & mask));
       };
+      uint64_t stepM = stU & mask;
+      int64_t maxSigned = static_cast<int64_t>(mask >> 1);
       uint64_t curIvU = lbU & mask;
+      bool ivOverflowed = false;
       for (unsigned iter = 0; iter < st_.maxUnroll && inBounds(curIvU); ++iter) {
         llvm::DenseMap<Value, SymVal> subEnv = env;
         SymVal ivSym = TensorVal{{}, ivTy, {Elem{ctx.bvVal(curIvU, bw), ctx.boolVal(true)}}};
@@ -319,9 +322,16 @@ bool SymbolicExecutor::execStructuredControlFlow(
         if (!execBlockOps(body, subEnv, loopPath, nextArgs, recorded))
           return false;
         curArgs = std::move(nextArgs);
-        curIvU = (curIvU + stU) & mask;
+        bool ivOv = isUnsigned ? (curIvU > mask - stepM)
+                               : (toSigned(curIvU) > maxSigned - toSigned(stepM));
+        if (ivOv) {
+          st_.addUB(loopPath);
+          ivOverflowed = true;
+          break;
+        }
+        curIvU = (curIvU + stepM) & mask;
       }
-      if (inBounds(curIvU))
+      if (!ivOverflowed && inBounds(curIvU))
         st_.addHitUnrollBound(loopPath);
       for (unsigned i = 0; i < o.getNumResults(); ++i)
         setRes(i, curArgs[i]);
@@ -358,8 +368,10 @@ bool SymbolicExecutor::execStructuredControlFlow(
         if (!m) return false;
         curArgs[i] = std::move(*m);
       }
+      Z3Expr ivNoOv = curIv.val.bvaddNoOverflow(stE.val, !isUnsigned);
+      st_.addUB(iterPath.land(ivNoOv.lnot()));
       curIv = Elem{curIv.val.bvadd(stE.val), curIv.np.land(stE.np)};
-      alive = stepCond;
+      alive = stepCond.land(ivNoOv);
     }
     Z3Expr stillIn = alive.land(isUnsigned ? curIv.val.bvult(ubE.val) : curIv.val.bvslt(ubE.val));
     st_.addHitUnrollBound(loopPath.land(stillIn));
