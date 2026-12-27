@@ -1,6 +1,6 @@
 # Veriton Technical Reference
 
-This document details the exact IR coverage, semantic model, and limitations of **`veriton-tv`** (Z3 SMT translation validator), **`veriton-exec`** (Z3 SMT symbolic single-function executor), and **`veriton-eval`** (zero-Z3 concrete MLIR evaluator).
+This document details the IR coverage, semantic model, architecture, SMT solver optimizations, and limitations of **`veriton-tv`** (Z3 SMT translation validator), **`veriton-exec`** (Z3 SMT symbolic single-function executor), and **`veriton-eval`** (zero-Z3 concrete MLIR evaluator).
 
 ---
 
@@ -8,16 +8,19 @@ This document details the exact IR coverage, semantic model, and limitations of 
 
 ### Refinement (`src => tgt`)
 `veriton-tv` proves Alive2-style refinement across all non-poison inputs and initial global memory bytes (or symbolic poison inputs/memory when `--allow-poison-input` is set):
-1. **Undefined Behavior (UB)**: If `src` does not trigger UB, `tgt` must not trigger UB (including strengthening parameter `tt.divisibility` preconditions on `tgt`).
-2. **Return Values**: Poison refinement is checked before value equality: for every element where `src` is non-poison, `tgt` must be non-poison and bit-equal (IEEE-754 bitwise equality for floats, with all NaN encodings treated as equivalent and `fastmath<nsz>` zero-sign flexibility honored).
-3. **Global Memory**: For every byte address accessed by either side where `src` holds a non-poison byte, `tgt` must hold a non-poison equal byte (preserving exact NaN payload bits across `tt.load`, `tt.store`, and `bitcast`). `veriton-eval` additionally flags any global address read or written by `tgt` that was never accessed by `src` (speculative OOB access).
+1. **Undefined Behavior (UB)**: If `src` does not trigger UB, `tgt` must not trigger UB (including strengthening scalar or tensor `tt.divisibility`, `tt.contiguity`, or `tt.constancy` parameter hints on `tgt`).
+2. **Return Values**: Poison refinement is checked before value equality: for every element where `src` is non-poison, `tgt` must be non-poison and bit-equal (IEEE-754 bitwise equality for floats, with all NaN encodings treated as equivalent on returns and `fastmath<nsz>` zero-sign flexibility honored). Multi-lane counterexamples report the exact first mismatching tensor coordinate (`mismatch_lane`).
+3. **Global Memory** (disableable with `--no-check-memory`): For every byte address accessed by either side where `src` holds a non-poison byte, `tgt` must hold a non-poison equal byte. Exact NaN payload bits are preserved through `tt.load`, `tt.store`, `bitcast`, `arith.negf`, and `math.absf`, while arithmetic FP ops canonicalize NaN outputs (matching GPU/LLVM semantics). `veriton-eval` additionally flags any global address read or written by `tgt` that was never accessed by `src` (speculative OOB access).
+4. **Volatile Accesses**: Volatile `tt.load` (`isVolatile = true`) returns fresh per-sequence symbolic values (preventing load forwarding/CSE across distinct volatile reads) and enforces ordered volatile access trace refinement (`active`, `addr`, `nbytes`) between `src` and `tgt`.
 
 ### Poison & Undefined Behavior
-- **Poison**: `ub.poison`, `arith.addi`/`subi`/`muli`/`shli`/`trunci` with `nsw`/`nuw` overflow, `arith.extui`/`uitofp` with `nneg`, `arith.divsi`/`divui`/`shrsi`/`shrui` with `exact`, shift amount `>= bitwidth`, `nnan`/`ninf` fast-math violations across `arith`/`math` FP ops, `fptosi`/`fptoui` whose RTZ-truncated value falls outside the target integer range, masked-off `tt.load` without `other`, out-of-bounds `tt.gather`, and uninitialized SMEM/TMEM reads.
-- **Immediate UB**: `divsi`/`remsi`/`ceildivsi`/`floordivsi` with divisor `0`, `poison`, or `INT_MIN / -1`; `divui`/`remui`/`ceildivui` with divisor `0` or `poison`; branching (`scf.if`, `scf.for`, `scf.while`, `cf.cond_br`) on poison; poison pointer/mask/predicate on memory or MMA ops; failed `tt.assert` or `llvm.intr.assume`; out-of-bounds global memory reads/writes (`validRead`/`validWrite`); SMEM/TMEM **use-after-free** and **double-free** (`ttg.local_dealloc`); and reading/writing/deallocating SMEM while an uncommitted or unwaited `ttg.async_copy_global_to_local` targets the buffer.
+- **Poison**: `ub.poison`, `arith.addi`/`subi`/`muli`/`shli`/`trunci` with `nsw`/`nuw` overflow, `arith.extui`/`uitofp` with `nneg`, `arith.divsi`/`divui`/`shrsi`/`shrui` with `exact`, shift amount `>= bitwidth`, `nnan`/`ninf` fast-math violations across `arith`/`math` FP ops (including `arith.cmpf`, `math.fma`, `math.sqrt`, rounding ops, `math.copysign`, and `arith.extf`/`truncf`), `fptosi`/`fptoui` whose RTZ-truncated value falls outside the target integer range, masked-off `tt.load`/`tt.atomic_load`/`tt.atomic_rmw` without `other`, out-of-bounds `tt.gather`, and uninitialized SMEM/TMEM reads.
+- **Immediate UB**: `divsi`/`remsi`/`ceildivsi`/`floordivsi` with divisor `0`, `poison`, or `INT_MIN / -1` (exact for arbitrary bitwidths including `> 64`-bit integers); `divui`/`remui`/`ceildivui` with divisor `0` or `poison`; branching (`scf.if`, `scf.for`, `scf.while`, `cf.cond_br`) on poison; poison pointer/mask/predicate/descriptor-index on memory, atomic, descriptor, or MMA ops; failed `tt.assert` or `llvm.intr.assume`; out-of-bounds global memory reads/writes (`validRead`/`validWrite`); SMEM/TMEM **use-after-free** and **double-free** (`ttg.local_dealloc`); and reading/writing/deallocating SMEM while an uncommitted or unwaited `ttg.async_copy_global_to_local` targets the buffer.
 
-### Bounded Loop Unrolling
-`scf.for`, `scf.while`, and multi-block CFGs are unrolled up to `--unroll=N`. Both `veriton-tv` and `veriton-eval` track a `#sink`-safe unroll-bound guard (`hitUnrollBound`), constraining Z3 strictly to executions that terminate within `N` iterations on *both* `src` and `tgt` so truncated loops never produce false positives. Constant-bound `scf.for` loops unroll directly without symbolic guard overhead.
+### Bounded Loop Unrolling & Calls
+- `scf.for`, `scf.while`, and multi-block CFGs are unrolled up to `--unroll=N`, with independent `--src-unroll` / `--tgt-unroll` overrides for verifying loop unrolling/peeling/splitting transformations.
+- Both `veriton-tv` and `veriton-eval` track a `#sink`-safe unroll-bound guard (`hitUnrollBound`), constraining Z3 strictly to executions that terminate within the unroll bound on *both* `src` and `tgt` so truncated loops never produce false positives. Constant-bound `scf.for` loops unroll directly without symbolic guard overhead.
+- Intra-module `tt.call` and `func.call` execute callees up to a bounded recursion depth (`8`) with transitive global-memory analysis across callees.
 
 ### Symbolic Single-Function Execution (`veriton-exec`)
 Given a single function (optionally constrained with `--arg=<idx>=<val>`), `veriton-exec` shares `veriton-tv`'s Z3 symbolic semantics and checks:
@@ -26,13 +29,7 @@ Given a single function (optionally constrained with `--arg=<idx>=<val>`), `veri
 - Whether any defined execution returns `poison` (printing a concrete counterexample; failing if `--check-poison` is set).
 
 ### `AxisInfo` Verification (`--check-axis-info`)
-Runs Triton's `ModuleAxisInfoAnalysis` on the module and checks every integer, index, and pointer SSA value against its claimed:
-- `constantValue`
-- `contiguity` (scaled by pointee byte width for pointers)
-- `divisibility` (in **bytes** for pointers, matching Triton's `AxisInfo` contract)
-- `constancy`
-
-Scalar function argument `tt.divisibility` attributes and `0 <= pid < num_progs` are assumed as preconditions.
+Snapshots original parameter attributes (before Triton's interprocedural analysis mutates callee attributes in place), runs `ModuleAxisInfoAnalysis`, and checks every integer, index, and pointer SSA value against its claimed `constantValue`, `contiguity` (scaled by pointee byte width for pointers), `divisibility` (in **bytes** for pointers), and `constancy`.
 
 ---
 
@@ -40,30 +37,47 @@ Scalar function argument `tt.divisibility` attributes and `0 <= pid < num_progs`
 
 | Category | Supported |
 |---|---|
-| Integers | Signless integers `i1` .. `i64`, `index` (64-bit) |
+| Integers | Signless integers `i1` .. `i256+` in Z3 (`i1` .. `i64` in `veriton-eval`), `index` (64-bit) |
 | Floats | `f16`, `bf16`, `f32`, `f64`, `f8E5M2` (exact IEEE-754 via Z3 FP / `llvm::APFloat`) |
-| Pointers | `!tt.ptr<T>` (64-bit byte-addressed) |
+| Pointers | `!tt.ptr<T>` (64-bit byte-addressed, compacted automatically when non-escaping) |
 | Tensors | Ranked static `tensor<D0x...xT>` with any TritonGPU encoding (layout-agnostic logical element semantics) |
-| Descriptors & Tokens | `!ttg.memdesc<...>` (allocated inside functions via `local_alloc`/`tmem_alloc`), `!ttg.async.token`, `!amdg.buffer_desc<T>` |
+| Descriptors & Tokens | `!tt.tensordesc<...>` (both constructed via `make_tensor_descriptor` and as function parameters), `!ttg.memdesc<...>` (allocated inside functions via `local_alloc`/`tmem_alloc`), `!ttg.async.token`, `!amdg.buffer_desc<T>` |
 
 ---
 
-## 3. Supported Operations (Parity Across `veriton-tv`, `veriton-exec`, and `veriton-eval`)
+## 3. Supported Operations (149 Ops, Exact Parity Across `veriton-tv`, `veriton-exec`, and `veriton-eval`)
+
+The live op list is derived automatically from `SMTOpRegistry` and `EvalOpRegistry` (`veriton-tv --list-ops` / `veriton-eval --list-ops`):
 
 | Dialect | Operations |
 |---|---|
 | **`arith`** | `constant`, `addi`, `subi`, `muli` (`nsw`/`nuw`), `divsi` (`exact`), `remsi`, `divui` (`exact`), `remui`, `ceildivui`, `ceildivsi`, `floordivsi`, `andi`, `ori`, `xori`, `shli` (`nsw`/`nuw`), `shrsi` (`exact`), `shrui` (`exact`), `minsi`, `maxsi`, `minui`, `maxui`, `addf`, `subf`, `mulf`, `divf`, `remf` (C `fmod`), `negf`, `minimumf`, `maximumf`, `minnumf`, `maxnumf` (`nnan`/`ninf`/`nsz`), `cmpi`, `cmpf`, `select`, `extui` (`nneg`), `extsi`, `trunci` (`nsw`/`nuw`), `index_cast`, `index_castui`, `bitcast`, `extf`, `truncf`, `sitofp`, `uitofp` (`nneg`), `fptosi`, `fptoui` |
-| **`math`** | `absi`, `absf`, `fma`, `sqrt`, `floor`, `ceil`, `trunc`, `round`, `roundeven`, `copysign`, `ctlz`, `cttz`, `ctpop`; transcendentals `exp`, `exp2`, `log`, `log2`, `sin`, `cos`, `rsqrt`, `erf`, `tanh` (modeled as pure uninterpreted functions in `veriton-tv`, native `std::` IEEE calls in `veriton-eval`) |
+| **`math`** | `absi`, `absf`, `fma` (all IEEE rounding modes + fast-math flags), `sqrt`, `floor`, `ceil`, `trunc`, `round`, `roundeven`, `copysign`, `ctlz`, `cttz`, `ctpop`; transcendentals `exp`, `exp2`, `log`, `log2`, `sin`, `cos`, `rsqrt`, `erf`, `tanh` (pure uninterpreted functions in SMT, native IEEE in `veriton-eval`) |
 | **`ub` / `llvm`** | `ub.poison`, `llvm.intr.assume` |
-| **`scf` / `cf` / `func`** | `scf.if`, `scf.for` (signed and `unsigned`), `scf.while`, `scf.yield`, `scf.condition`, `cf.br`, `cf.cond_br`, `func.func`, `func.return` |
-| **`tt` (Triton)** | `func`, `return`, `int_to_ptr`, `ptr_to_int`, `addptr`, `bitcast`, `fp_to_fp` (RNE/RTZ), `mulhiui`, `precise_divf`, `precise_sqrt`, `clampf` (`NONE`/`ALL`), `make_range`, `splat`, `unsplat`, `expand_dims`, `broadcast`, `reshape`, `trans`, `join`, `split`, `cat`, `gather`, `histogram`, `dot` (IEEE), `reduce`, `scan` (forward & reverse), `load`, `store`, `atomic_store`, `atomic_rmw` (`add`, `fadd`, `and`, `or`, `xor`, `xchg`, `max`, `min`, `umax`, `umin`), `get_program_id`, `get_num_programs`, `assert`, `extern_elementwise` |
-| **`ttg` / `gluon`** | `ttg.convert_layout`, `gluon.convert_layout`, `builtin.unrealized_conversion_cast`, `local_alloc`, `local_dealloc` (liveness + UAF/double-free), `local_load`, `local_store`, `memdesc_index`, `memdesc_subslice`, `memdesc_trans`, `async_copy_global_to_local`, `async_commit_group`, `async_wait`, `barrier` |
+| **`scf` / `cf` / `func`** | `scf.if`, `scf.for` (signed and `unsigned`), `scf.while`, `scf.execute_region`, `scf.yield`, `scf.condition`, `cf.br`, `cf.cond_br`, `func.func`, `func.call`, `func.return` |
+| **`tt` (Triton)** | `func`, `call`, `return`, `annotate`, `int_to_ptr`, `ptr_to_int`, `addptr`, `bitcast`, `fp_to_fp` (RNE/RTZ), `clmul`, `mulhiui`, `precise_divf`, `precise_sqrt`, `clampf` (`NONE`/`ALL`), `make_range`, `splat`, `unsplat`, `expand_dims`, `broadcast`, `reshape`, `trans`, `join`, `split`, `cat`, `gather`, `histogram`, `dot` (IEEE), `reduce`, `reduce.return`, `scan` (forward & reverse), `scan.return`, `load` (regular & `isVolatile`), `store`, `atomic_load`, `atomic_store`, `atomic_rmw` (`add`, `fadd`, `and`, `or`, `xor`, `xchg`, `max`, `min`, `umax`, `umin`), `atomic_cas`, `make_tensor_descriptor` (`PAD_ZERO` / `PAD_NAN`), `descriptor_load`, `descriptor_store`, `descriptor_gather`, `descriptor_scatter`, `get_program_id`, `get_num_programs`, `assert`, `extern_elementwise` |
+| **`ttg` / `gluon`** | `ttg.convert_layout`, `gluon.convert_layout`, `builtin.unrealized_conversion_cast`, `local_alloc`, `local_dealloc` (liveness + UAF/double-free), `local_load`, `local_store`, `memdesc_index`, `memdesc_subslice`, `memdesc_trans`, `memdesc_reshape`, `async_copy_global_to_local`, `async_commit_group`, `async_wait`, `barrier` |
 | **`ttng` (NVIDIA Blackwell)** | `tmem_alloc`, `tmem_load` (including optional `redOp` `MIN`/`MAX` with `abs`/`NaN`), `tmem_store` (predicated), `tmem_subslice`, `tc_gen5_mma` (predicated, `useD`, signed/unsigned int & FP), `tmem_wait` |
 | **`amdg` (AMDGPU)** | `make_buffer_desc`, `buffer_load`, `buffer_store` (32-bit modular byte offset + 64-bit unsigned `<= num_records` check with `2^31 - 2` default bound and OOB-to-0 / drop-store semantics) |
 
 ---
 
-## 4. Unsupported Features & Known Limitations
+## 4. Architecture & SMT Optimizations
+
+- **Modular layout**:
+  - `include/veriton/` — public headers (`Common.h`, `Z3Wrap.h`, `Memory.h`, `Semantics.h`, `Verifier.h`, `Eval.h`).
+  - `lib/Common/` — shared zero-Z3 MLIR parsing, pass pipeline runner, and CLI/JSON helpers.
+  - `lib/SMT/` — Z3 wrapper with smart BV/bool folding & known-bits analysis (`Z3Wrap.cpp`), adaptive tactic solver (`Solver.cpp`), multi-space memory model (`Memory.cpp`, `SharedMemory.cpp`), CFG/SCF executor (`ControlFlow.cpp`), per-op `OpSMT<OpT>::toSMT` implementations in `lib/SMT/Ops/*.cpp` registered via `SMTOpRegistry` (`OpRegistry.h`), and verification orchestrator (`Verifier.cpp`).
+  - `lib/Eval/` — strictly zero-Z3 concrete evaluator (`EvalState.cpp`, `EvalControlFlow.cpp`, `ConcretePrecheck.cpp`, and per-op `OpEval<OpT>::eval` in `lib/Eval/Ops/*.cpp` registered via `EvalOpRegistry`).
+  - `tools/` — thin CLI entry points (`veriton-tv.cpp`, `veriton-exec.cpp`, `veriton-eval.cpp`).
+- **SMT encoding & solver techniques**:
+  - **AST-level folding & known-bits analysis** (`Z3Wrap.cpp`): constant folding, identity elimination, `extract`/`concat` slicing, `bvadd` reassociation, and bounded bit-level known-bits simplification (`bvand`/`bvor`/`bvxor`/`bvadd`/`bvmul`/shifts/extracts).
+  - **Adaptive global memory abstraction** (`Memory.cpp`): power-of-two slot granularity (`1`/`2`/`4`/`8` bytes), compact non-escaping pointer bitwidths (`12`–`48` bits), lazy FP raw-bits tracking, syntactic store-to-load forwarding, and bounded pure-BV read-over-write unrolling avoiding Z3 array theory whenever store chains are small.
+  - **Tactic & query dispatch** (`Solver.cpp`, `Verifier.cpp`): single scope-0 `Z3Solver` reused via `reset()` (avoiding incremental-mode fallback), sound-for-UNSAT uninterpreted-function FP abstraction (`FPAbstractor`) before exact `QF_FPBV` bit-blasting, large-goal `smt`-first dispatch (`size > 2000`) + single-lane SAT probe for wide tensors, and optional zero-Z3 concrete refutation (`--concrete-precheck`).
+
+---
+
+## 5. Unsupported Features & Known Limitations
 
 To avoid false positives, Veriton reports `UNKNOWN` or `VERITON_ERROR` / `EVAL_UNSUPPORTED` on the following:
 
@@ -74,12 +88,13 @@ To avoid false positives, Veriton reports `UNKNOWN` or `VERITON_ERROR` / `EVAL_U
   - `tt.reshape` with `allow_reorder = true`
   - Non-uniform `ttng.tc_gen5_mma` with `M * N * K > 2048` (uniform/splat rows & cols use exact CSE with zero approximation regardless of size)
 - **Unsupported types & operands**:
-  - Function parameters of type `!ttg.memdesc<...>`, `!tt.tensordesc<...>`, or `!amdg.buffer_desc<...>`
+  - Function parameters of type `!ttg.memdesc<...>` or `!amdg.buffer_desc<...>`
   - Floating-point formats `f8E4M3FN`, `f8E4M3FNUZ`, `f8E8M0FNU`, `f4E2M1FN`, and dynamic-shaped tensors
   - `!ttg.async.token` linearity/ordering invariants are not enforced on TMEM ops
+  - `ttg.memdesc_reshape` on transposed or subsliced views
 - **Unsupported dialects & ops**:
-  - TMA / tensor descriptor ops (`tt.make_tensor_descriptor`, `tt.descriptor_load`/`store`, `ttng.async_tma_*`)
+  - Asynchronous TMA copies (`ttng.async_tma_*`), `tt.descriptor_reduce`, `ttg.memdesc_reinterpret`, `ttg.global_scratch_alloc`
   - Warp-group MMA (`ttng.warp_group_dot`, `ttng.tc_gen5_mma_scaled`), `ttg.fp4_to_fp`, `tt.dot_scaled`
-  - Interprocedural `tt.call` / `func.call` execution (in `--check-axis-info`, each defined function is checked individually)
+  - Calls to external/undefined functions (`tt.call` / `func.call` require an in-module definition)
   - Lowered LLVM/NVVM/ROCDL dialect ops (except `llvm.intr.assume`)
-- **Unbounded loops**: Counterexamples requiring more than `--unroll=N` iterations are excluded; increase `--unroll` when testing deeper loops.
+- **Unbounded loops & deep recursion**: Counterexamples requiring more than `--unroll=N` loop iterations or recursion depth `> 8` are excluded; increase `--unroll` when testing deeper loops.
