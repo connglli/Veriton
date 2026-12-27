@@ -73,6 +73,7 @@ struct MemDescVal {
   std::vector<SymIdx> prefixIndices;
   std::vector<SymIdx> subviewOffsets;
   std::vector<int32_t> perm; // non-empty if transposed
+  std::optional<Z3Expr> np;  // absent => always non-poison; false => poison view
 };
 
 struct AsyncTokenVal {};

@@ -43,6 +43,7 @@ struct CMemDesc {
   std::vector<int64_t> prefix;
   std::vector<int64_t> offsets;
   std::vector<int32_t> perm;
+  bool poison = false;
 };
 
 struct CBufferDesc {

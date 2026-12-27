@@ -97,6 +97,13 @@ std::optional<SymVal> SymbolicExecutor::iteSymVal(const Z3Expr &c,
         out.prefixIndices[i] = mergeIdx(ma.prefixIndices[i], mb.prefixIndices[i]);
       for (size_t i = 0; i < ma.subviewOffsets.size(); ++i)
         out.subviewOffsets[i] = mergeIdx(ma.subviewOffsets[i], mb.subviewOffsets[i]);
+      if (ma.np || mb.np) {
+        Z3Expr aNp = ma.np ? *ma.np : st_.ctx().boolVal(true);
+        Z3Expr bNp = mb.np ? *mb.np : st_.ctx().boolVal(true);
+        Z3Expr mNp = st_.ctx().ite(c, aNp, bNp);
+        if (mNp.isTrue()) out.np.reset();
+        else out.np = mNp;
+      }
       return SymVal{std::move(out)};
     }
     st_.errorMsg = "Cannot merge distinct MemDescVals across branch";

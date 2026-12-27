@@ -42,6 +42,7 @@ template <> struct OpEval<triton::gpu::LocalAllocOp> {
 template <> struct OpEval<triton::gpu::LocalDeallocOp> {
   static bool eval(triton::gpu::LocalDeallocOp o, EvalContext &ec) {
     const auto &md = std::get<CMemDesc>(ec.env[o.getSrc()]);
+    if (md.poison) { ec.st.setUB("local_dealloc poison memdesc"); return true; }
     if (ec.st.hasPendingWrite(md.bufId) || !ec.st.smem[md.bufId].alive) {
       ec.st.setUB("local_dealloc race or double-free");
       return true;
@@ -61,6 +62,7 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMWaitOp> {
 template <> struct OpEval<triton::gpu::LocalLoadOp> {
   static bool eval(triton::gpu::LocalLoadOp o, EvalContext &ec) {
     const auto &md = std::get<CMemDesc>(ec.env[o.getSrc()]);
+    if (md.poison) { ec.st.setUB("local_load poison memdesc"); return true; }
     auto idxs = resolveMD(md);
     if (!idxs) { ec.st.err = "Invalid memdesc view rank"; return false; }
     if (ec.st.hasPendingWrite(md.bufId, *idxs) || !ec.st.smem[md.bufId].alive) {
@@ -82,6 +84,7 @@ template <> struct OpEval<triton::gpu::LocalStoreOp> {
   static bool eval(triton::gpu::LocalStoreOp o, EvalContext &ec) {
     const auto &vt = std::get<CTensor>(ec.env[o.getSrc()]);
     const auto &md = std::get<CMemDesc>(ec.env[o.getDst()]);
+    if (md.poison) { ec.st.setUB("local_store poison memdesc"); return true; }
     auto idxs = resolveMD(md);
     if (!idxs) { ec.st.err = "Invalid memdesc view rank"; return false; }
     if (ec.st.hasPendingWrite(md.bufId, *idxs) || !ec.st.smem[md.bufId].alive) {
@@ -106,8 +109,8 @@ template <> struct OpEval<triton::gpu::MemDescIndexOp> {
       return false;
     }
     CElem ie = std::get<CTensor>(ec.env[o.getIndex()]).elems[0];
-    if (ie.poison) { ec.st.setUB("memdesc_index poison"); return true; }
     CMemDesc out = md;
+    out.poison = md.poison || ie.poison;
     out.shape = getShapeVec(o.getType());
     out.prefix.push_back(static_cast<int64_t>(ie.bits));
     ec.setR(*o, 0, std::move(out));
@@ -191,6 +194,7 @@ template <> struct OpEval<triton::gpu::AsyncCopyGlobalToLocalOp> {
   static bool eval(triton::gpu::AsyncCopyGlobalToLocalOp o, EvalContext &ec) {
     const auto &pt = std::get<CTensor>(ec.env[o.getSrc()]);
     const auto &md = std::get<CMemDesc>(ec.env[o.getResult()]);
+    if (md.poison) { ec.st.setUB("async_copy poison memdesc"); return true; }
     if (!ec.st.smem[md.bufId].alive) { ec.st.setUB("async_copy UAF"); return true; }
     const CTensor *mt = o.getMask() ? &std::get<CTensor>(ec.env[o.getMask()]) : nullptr;
     const CTensor *ot = o.getOther() ? &std::get<CTensor>(ec.env[o.getOther()]) : nullptr;
@@ -288,6 +292,7 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMSubSliceOp> {
 template <> struct OpEval<triton::nvidia_gpu::TMEMLoadOp> {
   static bool eval(triton::nvidia_gpu::TMEMLoadOp o, EvalContext &ec) {
     const auto &md = std::get<CMemDesc>(ec.env[o.getSrc()]);
+    if (md.poison) { ec.st.setUB("tmem_load poison memdesc"); return true; }
     if (!ec.st.smem[md.bufId].alive) { ec.st.setUB("tmem_load UAF"); return true; }
     auto idxs = resolveMD(md);
     if (!idxs) { ec.st.err = "Invalid tmem_load view rank"; return false; }
@@ -346,6 +351,7 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMStoreOp> {
     CElem pe = std::get<CTensor>(ec.env[o.getPred()]).elems[0];
     if (pe.poison) { ec.st.setUB("tmem_store poison pred"); return true; }
     if (pe.bits & 1) {
+      if (md.poison) { ec.st.setUB("tmem_store poison memdesc"); return true; }
       if (!ec.st.smem[md.bufId].alive) { ec.st.setUB("tmem_store UAF"); return true; }
       auto idxs = resolveMD(md);
       if (!idxs) { ec.st.err = "Invalid tmem_store view rank"; return false; }
@@ -372,6 +378,10 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
     if (pe.poison) { ec.st.setUB("tc_gen5_mma poison pred"); return true; }
     if (pe.bits & 1) {
       if (ue.poison) { ec.st.setUB("tc_gen5_mma poison useD"); return true; }
+      if (mdA.poison || mdB.poison || mdD.poison) {
+        ec.st.setUB("tc_gen5_mma poison memdesc");
+        return true;
+      }
       if (!ec.st.smem[mdA.bufId].alive || !ec.st.smem[mdB.bufId].alive || !ec.st.smem[mdD.bufId].alive) {
         ec.st.setUB("tc_gen5_mma UAF");
         return true;

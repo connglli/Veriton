@@ -57,6 +57,8 @@ template <> struct OpSMT<triton::gpu::LocalAllocOp> {
 template <> struct OpSMT<triton::gpu::LocalDeallocOp> {
   static bool toSMT(triton::gpu::LocalDeallocOp o, ExecContext &ec) {
     const auto &md = std::get<MemDescVal>(ec.env[o.getSrc()]);
+    if (md.np)
+      ec.st.addUB(ec.pathCond.land(md.np->lnot()));
     ec.st.mem.deallocBuffer(md.bufId, ec.pathCond, ec.st.ub, /*checkAsyncHazard=*/true);
     return true;
   }
@@ -73,6 +75,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMWaitOp> {
 template <> struct OpSMT<triton::gpu::LocalLoadOp> {
   static bool toSMT(triton::gpu::LocalLoadOp o, ExecContext &ec) {
     const auto &md = std::get<MemDescVal>(ec.env[o.getSrc()]);
+    if (md.np)
+      ec.st.addUB(ec.pathCond.land(md.np->lnot()));
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
     if (!idxs)
       return false;
@@ -86,6 +90,8 @@ template <> struct OpSMT<triton::gpu::LocalStoreOp> {
   static bool toSMT(triton::gpu::LocalStoreOp o, ExecContext &ec) {
     const auto &valT = std::get<TensorVal>(ec.env[o.getSrc()]);
     const auto &md = std::get<MemDescVal>(ec.env[o.getDst()]);
+    if (md.np)
+      ec.st.addUB(ec.pathCond.land(md.np->lnot()));
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
     if (!idxs)
       return false;
@@ -102,8 +108,9 @@ template <> struct OpSMT<triton::gpu::MemDescIndexOp> {
       return false;
     }
     const Elem &ie = std::get<TensorVal>(ec.env[o.getIndex()]).elems[0];
-    ec.st.addUB(ec.pathCond.land(ie.np.lnot()));
     MemDescVal out = md;
+    if (!ie.np.isTrue())
+      out.np = md.np ? md.np->land(ie.np) : ie.np;
     out.shape = getShapeVec(o.getType());
     Z3Expr iv = ie.val;
     bool nonWrap = (iv.bvSize() <= 32);
@@ -197,6 +204,8 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
     Z3Ctx &ctx = ec.ctx();
     const auto &ptrT = std::get<TensorVal>(ec.env[o.getSrc()]);
     const auto &md = std::get<MemDescVal>(ec.env[o.getResult()]);
+    if (md.np)
+      ec.st.addUB(ec.pathCond.land(md.np->lnot()));
     const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
     const TensorVal *otherT = o.getOther() ? &std::get<TensorVal>(ec.env[o.getOther()]) : nullptr;
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
@@ -296,6 +305,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
   static bool toSMT(triton::nvidia_gpu::TMEMLoadOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
     const auto &md = std::get<MemDescVal>(ec.env[o.getSrc()]);
+    if (md.np)
+      ec.st.addUB(ec.pathCond.land(md.np->lnot()));
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
     if (!idxs)
       return false;
@@ -379,6 +390,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMStoreOp> {
     const Elem &pe = std::get<TensorVal>(ec.env[o.getPred()]).elems[0];
     ec.st.addUB(ec.pathCond.land(pe.np.lnot()));
     Z3Expr active = ec.pathCond.land(pe.val.eq(ctx.bvVal(1, 1)));
+    if (md.np)
+      ec.st.addUB(active.land(md.np->lnot()));
     auto idxs = ec.st.mem.resolveViewIndices(md, ec.st.errorMsg);
     if (!idxs)
       return false;
@@ -400,6 +413,9 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     ec.st.addUB(ec.pathCond.land(predE.np.lnot()));
     Z3Expr active = ec.pathCond.land(predE.val.eq(ctx.bvVal(1, 1)));
     ec.st.addUB(active.land(useDE.np.lnot()));
+    if (mdA.np) ec.st.addUB(active.land(mdA.np->lnot()));
+    if (mdB.np) ec.st.addUB(active.land(mdB.np->lnot()));
+    if (mdD.np) ec.st.addUB(active.land(mdD.np->lnot()));
     Z3Expr useDBool = useDE.val.eq(ctx.bvVal(1, 1));
 
     auto idxA = ec.st.mem.resolveViewIndices(mdA, ec.st.errorMsg);
