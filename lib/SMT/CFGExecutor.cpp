@@ -85,10 +85,8 @@ struct IncomingEdge {
 
 } // namespace
 
-bool SymbolicExecutor::execCFG(Region &region, Block *entry,
-                               llvm::DenseMap<Value, SymVal> initEnv,
-                               const Z3Expr &initPathCond,
-                               std::vector<SymVal> &outRets,
+bool SymbolicExecutor::execCFG(Region &region, Block *entry, llvm::DenseMap<Value, SymVal> initEnv,
+                               const Z3Expr &initPathCond, std::vector<SymVal> &outRets,
                                std::vector<RecordedVal> *recorded) {
   Z3Ctx &ctx = st_.ctx();
 
@@ -118,8 +116,7 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
     topoIdx[topo[i]] = i;
 
   unsigned symMaxPasses =
-      (numBackedges == 0) ? 0u
-                          : ((numBackedges == 1) ? st_.maxUnroll : (st_.maxUnroll * 2 + 2));
+      (numBackedges == 0) ? 0u : ((numBackedges == 1) ? st_.maxUnroll : (st_.maxUnroll * 2 + 2));
   unsigned constMaxPasses = (numBackedges == 0) ? 0u : (st_.maxUnroll * 4 + 8);
   unsigned maxPasses = std::max(symMaxPasses, constMaxPasses);
 
@@ -128,18 +125,14 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
   std::vector<std::vector<IncomingEdge>> nextIncoming(numBlks);
   std::vector<IncomingEdge> returnEdges;
 
-  curIncoming[0].push_back(
-      IncomingEdge{initPathCond, st_.mem.snapshot(), std::move(initEnv), {}});
+  curIncoming[0].push_back(IncomingEdge{initPathCond, st_.mem.snapshot(), std::move(initEnv), {}});
 
   Z3Expr globalUB = st_.ub;
   Z3Expr globalHitUnroll = st_.hitUnrollBound;
 
-  auto mergeEdgeList = [&](std::vector<IncomingEdge> &edges,
-                           Z3Expr &outCond,
-                           MemorySnapshot &outMem,
-                           llvm::DenseMap<Value, SymVal> &outEnv,
-                           std::vector<SymVal> &outArgs,
-                           bool mergeEnv) -> bool {
+  auto mergeEdgeList = [&](std::vector<IncomingEdge> &edges, Z3Expr &outCond,
+                           MemorySnapshot &outMem, llvm::DenseMap<Value, SymVal> &outEnv,
+                           std::vector<SymVal> &outArgs, bool mergeEnv) -> bool {
     if (edges.size() == 1) {
       outCond = edges[0].cond;
       outMem = std::move(edges[0].mem);
@@ -270,8 +263,7 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
             rets.push_back(env[v]);
           globalUB = globalUB.lor(st_.ub);
           globalHitUnroll = globalHitUnroll.lor(st_.hitUnrollBound);
-          returnEdges.push_back(
-              IncomingEdge{reachCond, st_.mem.snapshot(), {}, std::move(rets)});
+          returnEdges.push_back(IncomingEdge{reachCond, st_.mem.snapshot(), {}, std::move(rets)});
           terminated = true;
           break;
         }
@@ -293,10 +285,9 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry,
           Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
           Z3Expr liveCond = reachCond.land(condDef);
           MemorySnapshot snap = st_.mem.snapshot();
-          pushSuccEdge(cbr.getTrueDest(), cbr.getTrueDestOperands(),
-                       liveCond.land(cBool), snap);
-          pushSuccEdge(cbr.getFalseDest(), cbr.getFalseDestOperands(),
-                       liveCond.land(cBool.lnot()), snap);
+          pushSuccEdge(cbr.getTrueDest(), cbr.getTrueDestOperands(), liveCond.land(cBool), snap);
+          pushSuccEdge(cbr.getFalseDest(), cbr.getFalseDestOperands(), liveCond.land(cBool.lnot()),
+                       snap);
           terminated = true;
           break;
         }

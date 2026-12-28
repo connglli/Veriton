@@ -94,9 +94,8 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     const auto &savedAttrs = origArgAttrs[&topOp];
     for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
       DictionaryAttr aa = (i < savedAttrs.size()) ? savedAttrs[i] : DictionaryAttr();
-      auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], aa,
-                               opts.allowPoisonInput, shared.mem.ptrBits,
-                               shared.mem.trackFPRawBits, preconds, errMsg);
+      auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], aa, opts.allowPoisonInput,
+                               shared.mem.ptrBits, shared.mem.trackFPRawBits, preconds, errMsg);
       if (!v)
         return {VerifyStatus::Error, errMsg, "", {}, checked, elapsed()};
       symArgs.push_back(std::move(*v));
@@ -109,7 +108,8 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       return {VerifyStatus::Error, st.errorMsg, "", {}, checked, elapsed()};
     if (!st.approxs.empty()) {
       std::string msg = "Approximations used:";
-      for (const auto &a : st.approxs) msg += " " + a;
+      for (const auto &a : st.approxs)
+        msg += " " + a;
       return {VerifyStatus::Unknown, msg, "", {}, checked, elapsed()};
     }
 
@@ -180,18 +180,22 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
             size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
             uint64_t delta = static_cast<uint64_t>(cd - baseCd) * ptrStride;
             Z3Expr expected = tv.elems[baseF].val.bvadd(ctx.bvVal(delta, bw));
-            viols.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(expected)));
+            viols.push_back(
+                tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(expected)));
           }
 
           if (div > 1 && (cd % cont) == 0) {
             uint64_t modVal = static_cast<uint64_t>(div);
-            viols.push_back(tv.elems[f].np.land(isDivisibleBy(ctx, tv.elems[f].val, modVal).lnot()));
+            viols.push_back(
+                tv.elems[f].np.land(isDivisibleBy(ctx, tv.elems[f].val, modVal).lnot()));
           }
 
           if (cons > 1 && (cd % cons) != 0) {
             int64_t baseCd = cd - (cd % cons);
             size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
-            viols.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(tv.elems[baseF].val)));
+            viols.push_back(tv.elems[baseF]
+                                .np.land(tv.elems[f].np)
+                                .land(tv.elems[f].val.ne(tv.elems[baseF].val)));
           }
         }
       }
@@ -225,7 +229,10 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         cex["concrete_value"] = fmtTV(m, tv, false, opts.cexFull, 16);
         return {VerifyStatus::Incorrect,
                 "Unsound AxisInfo claimed: " + aiStr,
-                opStr, std::move(cex), checked, elapsed()};
+                opStr,
+                std::move(cex),
+                checked,
+                elapsed()};
       }
       if (res == Z3_L_UNDEF) {
         std::string opStr;
@@ -236,7 +243,10 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
           val.print(os);
         return {VerifyStatus::Unknown,
                 "Solver unknown on AxisInfo: " + solver.reasonUnknown(),
-                opStr, {}, checked, elapsed()};
+                opStr,
+                {},
+                checked,
+                elapsed()};
       }
     }
   }
@@ -244,7 +254,8 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
   if (!opts.funcFilter.empty() && !matchedAny)
     return {VerifyStatus::Error, "No matching defined functions found", "", {}, checked, elapsed()};
 
-  return {VerifyStatus::Correct, "All checked AxisInfo facts are sound!", "", {}, checked, elapsed()};
+  return {
+      VerifyStatus::Correct, "All checked AxisInfo facts are sound!", "", {}, checked, elapsed()};
 }
 
 } // namespace veriton

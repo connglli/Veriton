@@ -16,8 +16,7 @@ namespace veriton {
 //   template <> struct OpSMT<mlir::arith::AddIOp> {
 //     static bool toSMT(mlir::arith::AddIOp op, ExecContext &ec);
 //   };
-template <typename OpT>
-struct OpSMT;
+template <typename OpT> struct OpSMT;
 
 using SMTHandler = bool (*)(mlir::Operation &op, ExecContext &ec);
 
@@ -25,8 +24,7 @@ class SMTOpRegistry {
 public:
   static const SMTOpRegistry &instance();
 
-  template <typename OpT>
-  void add() {
+  template <typename OpT> void add() {
     llvm::StringRef name = OpT::getOperationName();
     assert(!handlers_.count(name) && "Duplicate SMT op registration");
     handlers_[name] = [](mlir::Operation &op, ExecContext &ec) {
@@ -42,10 +40,7 @@ public:
 
   // Register a terminator or structural op handled directly by the block/CFG
   // executor so supportedOps() is derived automatically without manual lists.
-  template <typename OpT>
-  void addTerminator() {
-    terminators_.insert(OpT::getOperationName());
-  }
+  template <typename OpT> void addTerminator() { terminators_.insert(OpT::getOperationName()); }
 
   // O(1) hash dispatch by MLIR op name. Returns std::nullopt if unregistered.
   std::optional<bool> dispatch(mlir::Operation &op, ExecContext &ec) const {

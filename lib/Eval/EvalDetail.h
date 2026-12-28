@@ -21,17 +21,22 @@ inline int64_t toS(uint64_t v, unsigned bw) {
   if (bw >= 64)
     return static_cast<int64_t>(v);
   uint64_t sb = 1ULL << (bw - 1);
-  return (v & sb) ? static_cast<int64_t>(v | (~0ULL << bw))
-                  : static_cast<int64_t>(v);
+  return (v & sb) ? static_cast<int64_t>(v | (~0ULL << bw)) : static_cast<int64_t>(v);
 }
 
 inline const llvm::fltSemantics &fpSem(mlir::Type ty) {
-  if (mlir::isa<mlir::Float16Type>(ty)) return llvm::APFloat::IEEEhalf();
-  if (mlir::isa<mlir::BFloat16Type>(ty)) return llvm::APFloat::BFloat();
-  if (mlir::isa<mlir::Float32Type>(ty)) return llvm::APFloat::IEEEsingle();
-  if (mlir::isa<mlir::Float64Type>(ty)) return llvm::APFloat::IEEEdouble();
-  if (mlir::isa<mlir::Float8E5M2Type>(ty)) return llvm::APFloat::Float8E5M2();
-  if (mlir::isa<mlir::Float8E4M3FNType>(ty)) return llvm::APFloat::Float8E4M3FN();
+  if (mlir::isa<mlir::Float16Type>(ty))
+    return llvm::APFloat::IEEEhalf();
+  if (mlir::isa<mlir::BFloat16Type>(ty))
+    return llvm::APFloat::BFloat();
+  if (mlir::isa<mlir::Float32Type>(ty))
+    return llvm::APFloat::IEEEsingle();
+  if (mlir::isa<mlir::Float64Type>(ty))
+    return llvm::APFloat::IEEEdouble();
+  if (mlir::isa<mlir::Float8E5M2Type>(ty))
+    return llvm::APFloat::Float8E5M2();
+  if (mlir::isa<mlir::Float8E4M3FNType>(ty))
+    return llvm::APFloat::Float8E4M3FN();
   return llvm::APFloat::IEEEsingle();
 }
 
@@ -39,9 +44,7 @@ inline llvm::APFloat toAPF(uint64_t bits, mlir::Type ty) {
   return llvm::APFloat(fpSem(ty), llvm::APInt(mlirScalarBitWidth(ty), bits));
 }
 
-inline uint64_t fromAPF(const llvm::APFloat &f) {
-  return f.bitcastToAPInt().getZExtValue();
-}
+inline uint64_t fromAPF(const llvm::APFloat &f) { return f.bitcastToAPInt().getZExtValue(); }
 
 inline uint64_t fromAPFCanon(const llvm::APFloat &f) {
   if (f.isNaN())
@@ -59,10 +62,8 @@ inline bool fmfViol(mlir::arith::FastMathFlags fmf, const llvm::APFloat &f) {
 
 inline bool hasApproxFMF(mlir::arith::FastMathFlags fmf) {
   return mlir::arith::bitEnumContainsAny(
-      fmf, mlir::arith::FastMathFlags::reassoc |
-               mlir::arith::FastMathFlags::arcp |
-               mlir::arith::FastMathFlags::contract |
-               mlir::arith::FastMathFlags::afn);
+      fmf, mlir::arith::FastMathFlags::reassoc | mlir::arith::FastMathFlags::arcp |
+               mlir::arith::FastMathFlags::contract | mlir::arith::FastMathFlags::afn);
 }
 
 std::optional<std::vector<int64_t>> resolveMD(const CMemDesc &md);
@@ -84,8 +85,7 @@ struct EvalContext {
   }
 
   bool execBlock(mlir::Block &blk, llvm::DenseMap<mlir::Value, CVal> &subEnv,
-                 std::vector<CVal> &yielded,
-                 std::vector<std::pair<mlir::Value, CVal>> *r) const {
+                 std::vector<CVal> &yielded, std::vector<std::pair<mlir::Value, CVal>> *r) const {
     return exec.execBlock(blk, subEnv, yielded, r);
   }
 
@@ -155,9 +155,8 @@ struct EvalContext {
         continue;
       }
       bool az = hasNsz ? fr.isZero()
-                       : (fr.isZero() &&
-                          ((kind == FPBinKind::Mul && (aAZ || bAZ)) ||
-                           (kind == FPBinKind::Div && aAZ)));
+                       : (fr.isZero() && ((kind == FPBinKind::Mul && (aAZ || bAZ)) ||
+                                          (kind == FPBinKind::Div && aAZ)));
       out.elems.push_back({false, fromAPFCanon(fr), az});
     }
     setR(op, 0, std::move(out));

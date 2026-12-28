@@ -3,12 +3,12 @@
 // Zero-exception, zero-RTTI RAII C++20 wrapper over Z3's C API (<z3.h>),
 // ABI-compatible with LLVM/MLIR/Triton (-fno-exceptions -fno-rtti).
 
-#include <z3.h>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <z3.h>
 
 namespace veriton {
 
@@ -29,9 +29,7 @@ public:
     if (sort_)
       Z3_inc_ref(ctx_, Z3_sort_to_ast(ctx_, sort_));
   }
-  Z3Sort(Z3Sort &&o) noexcept : ctx_(o.ctx_), sort_(o.sort_) {
-    o.sort_ = nullptr;
-  }
+  Z3Sort(Z3Sort &&o) noexcept : ctx_(o.ctx_), sort_(o.sort_) { o.sort_ = nullptr; }
   Z3Sort &operator=(const Z3Sort &o) {
     if (this != &o) {
       if (sort_)
@@ -87,9 +85,7 @@ public:
     if (ast_)
       Z3_inc_ref(ctx_, ast_);
   }
-  Z3Expr(Z3Expr &&o) noexcept : ctx_(o.ctx_), ast_(o.ast_) {
-    o.ast_ = nullptr;
-  }
+  Z3Expr(Z3Expr &&o) noexcept : ctx_(o.ctx_), ast_(o.ast_) { o.ast_ = nullptr; }
   Z3Expr &operator=(const Z3Expr &o) {
     if (this != &o) {
       if (ast_)
@@ -311,8 +307,12 @@ public:
   Z3Expr rna() const { return Z3Expr(ctx_, Z3_mk_fpa_rna(ctx_)); }
 
   Z3Expr fpNaN(const Z3Sort &s) const { return Z3Expr(ctx_, Z3_mk_fpa_nan(ctx_, s.raw())); }
-  Z3Expr fpZero(const Z3Sort &s, bool neg) const { return Z3Expr(ctx_, Z3_mk_fpa_zero(ctx_, s.raw(), neg)); }
-  Z3Expr fpInf(const Z3Sort &s, bool neg) const { return Z3Expr(ctx_, Z3_mk_fpa_inf(ctx_, s.raw(), neg)); }
+  Z3Expr fpZero(const Z3Sort &s, bool neg) const {
+    return Z3Expr(ctx_, Z3_mk_fpa_zero(ctx_, s.raw(), neg));
+  }
+  Z3Expr fpInf(const Z3Sort &s, bool neg) const {
+    return Z3Expr(ctx_, Z3_mk_fpa_inf(ctx_, s.raw(), neg));
+  }
   Z3Expr fpFromBV(const Z3Expr &bv, const Z3Sort &s) const {
     return Z3Expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, bv.raw(), s.raw()));
   }
@@ -356,7 +356,8 @@ public:
     return Z3Expr(ctx_, Z3_mk_fpa_numeral_double(ctx_, v, s.raw()));
   }
 
-  Z3_func_decl mkFuncDecl(const std::string &name, const std::vector<Z3Sort> &dom, const Z3Sort &rng) const;
+  Z3_func_decl mkFuncDecl(const std::string &name, const std::vector<Z3Sort> &dom,
+                          const Z3Sort &rng) const;
   Z3Expr mkApp(Z3_func_decl f, const std::vector<Z3Expr> &args) const;
 
 private:

@@ -1,12 +1,12 @@
 #pragma once
 
-#include "veriton/Common.h"
-#include "veriton/Memory.h"
-#include "veriton/Z3Wrap.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
+#include "veriton/Common.h"
+#include "veriton/Memory.h"
+#include "veriton/Z3Wrap.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -69,7 +69,8 @@ public:
   Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy, const Z3Expr &active) {
     return mem.loadBytes(addr, nbytes, elemTy, active, ub);
   }
-  Elem loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy, const Z3Expr &active) {
+  Elem loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,
+                         const Z3Expr &active) {
     return mem.loadVolatileBytes(addr, nbytes, elemTy, active, ub);
   }
   void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy, const Z3Expr &active) {
@@ -80,7 +81,8 @@ public:
 
   SymStateSnapshot snapshot() const;
   void restore(const SymStateSnapshot &s);
-  void mergeFromIf(const Z3Expr &cond, const SymStateSnapshot &tSnap, const SymStateSnapshot &fSnap);
+  void mergeFromIf(const Z3Expr &cond, const SymStateSnapshot &tSnap,
+                   const SymStateSnapshot &fSnap);
 
   MemoryState mem;
   Z3Expr ub;
@@ -104,33 +106,22 @@ class SymbolicExecutor {
 public:
   explicit SymbolicExecutor(SymState &st) : st_(st) {}
 
-  bool execFunction(mlir::Operation *funcOp,
-                    const std::vector<SymVal> &argVals,
-                    std::vector<SymVal> &outRets,
-                    std::vector<RecordedVal> *recorded = nullptr);
+  bool execFunction(mlir::Operation *funcOp, const std::vector<SymVal> &argVals,
+                    std::vector<SymVal> &outRets, std::vector<RecordedVal> *recorded = nullptr);
 
 private:
-  bool execBlockOps(mlir::Block &blk,
-                    llvm::DenseMap<mlir::Value, SymVal> &env,
-                    const Z3Expr &pathCond,
-                    std::vector<SymVal> &yielded,
+  bool execBlockOps(mlir::Block &blk, llvm::DenseMap<mlir::Value, SymVal> &env,
+                    const Z3Expr &pathCond, std::vector<SymVal> &yielded,
                     std::vector<RecordedVal> *recorded);
 
-  bool execCFG(mlir::Region &region,
-               mlir::Block *entry,
-               llvm::DenseMap<mlir::Value, SymVal> initEnv,
-               const Z3Expr &initPathCond,
-               std::vector<SymVal> &outRets,
-               std::vector<RecordedVal> *recorded);
+  bool execCFG(mlir::Region &region, mlir::Block *entry,
+               llvm::DenseMap<mlir::Value, SymVal> initEnv, const Z3Expr &initPathCond,
+               std::vector<SymVal> &outRets, std::vector<RecordedVal> *recorded);
 
-  bool execStructuredControlFlow(mlir::Operation &op,
-                                 llvm::DenseMap<mlir::Value, SymVal> &env,
-                                 const Z3Expr &pathCond,
-                                 std::vector<RecordedVal> *recorded);
+  bool execStructuredControlFlow(mlir::Operation &op, llvm::DenseMap<mlir::Value, SymVal> &env,
+                                 const Z3Expr &pathCond, std::vector<RecordedVal> *recorded);
 
-  bool execOp(mlir::Operation &op,
-              llvm::DenseMap<mlir::Value, SymVal> &env,
-              const Z3Expr &pathCond,
+  bool execOp(mlir::Operation &op, llvm::DenseMap<mlir::Value, SymVal> &env, const Z3Expr &pathCond,
               std::vector<RecordedVal> *recorded);
 
   std::optional<SymVal> iteSymVal(const Z3Expr &c, const SymVal &a, const SymVal &b);

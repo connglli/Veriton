@@ -15,8 +15,7 @@ inline bool sameElem(const Elem &a, const Elem &b) {
 inline bool sameSymIdx(const SymIdx &a, const SymIdx &b) {
   if (a.isStatic != b.isStatic)
     return false;
-  return a.isStatic ? (a.staticVal == b.staticVal)
-                    : (a.symVal.raw() == b.symVal.raw());
+  return a.isStatic ? (a.staticVal == b.staticVal) : (a.symVal.raw() == b.symVal.raw());
 }
 
 inline bool sameSymVal(const SymVal &a, const SymVal &b) {
@@ -36,8 +35,7 @@ inline bool sameSymVal(const SymVal &a, const SymVal &b) {
     const auto &ma = std::get<MemDescVal>(a);
     const auto &mb = std::get<MemDescVal>(b);
     if (ma.bufId != mb.bufId || ma.shape != mb.shape || ma.baseShape != mb.baseShape ||
-        ma.perm != mb.perm ||
-        ma.prefixIndices.size() != mb.prefixIndices.size() ||
+        ma.perm != mb.perm || ma.prefixIndices.size() != mb.prefixIndices.size() ||
         ma.subviewOffsets.size() != mb.subviewOffsets.size())
       return false;
     for (size_t i = 0; i < ma.prefixIndices.size(); ++i)

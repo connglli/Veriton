@@ -15,9 +15,7 @@
 
 namespace veriton {
 
-inline bool isFP8E4M3FN(mlir::Type ty) {
-  return mlir::isa<mlir::Float8E4M3FNType>(ty);
-}
+inline bool isFP8E4M3FN(mlir::Type ty) { return mlir::isa<mlir::Float8E4M3FNType>(ty); }
 
 inline Z3Expr fp8E4M3FNIsNaN(Z3Ctx &ctx, const Z3Expr &bv8) {
   return bv8.extract(6, 0).eq(ctx.bvVal(0x7F, 7));
@@ -62,14 +60,12 @@ inline Z3Expr fp8E4M3FNToF16(Z3Ctx &ctx, const Z3Expr &bv8) {
   Z3Expr normExp = e.zext(1).bvadd(ctx.bvVal(8, 5));
   Z3Expr normBits = s.concat(normExp).concat(m).concat(ctx.bvVal(0, 7));
 
-  Z3Expr subMag = ctx.ite(
-      m.extract(2, 2).eq(ctx.bvVal(1, 1)),
-      ctx.bvVal(8, 5).concat(m.extract(1, 0)).concat(ctx.bvVal(0, 8)),
-      ctx.ite(m.extract(1, 1).eq(ctx.bvVal(1, 1)),
-              ctx.bvVal(7, 5).concat(m.extract(0, 0)).concat(ctx.bvVal(0, 9)),
-              ctx.ite(m.extract(0, 0).eq(ctx.bvVal(1, 1)),
-                      ctx.bvVal(0x1800, 15),
-                      ctx.bvVal(0, 15))));
+  Z3Expr subMag = ctx.ite(m.extract(2, 2).eq(ctx.bvVal(1, 1)),
+                          ctx.bvVal(8, 5).concat(m.extract(1, 0)).concat(ctx.bvVal(0, 8)),
+                          ctx.ite(m.extract(1, 1).eq(ctx.bvVal(1, 1)),
+                                  ctx.bvVal(7, 5).concat(m.extract(0, 0)).concat(ctx.bvVal(0, 9)),
+                                  ctx.ite(m.extract(0, 0).eq(ctx.bvVal(1, 1)),
+                                          ctx.bvVal(0x1800, 15), ctx.bvVal(0, 15))));
   Z3Expr subBits = s.concat(subMag);
 
   Z3Expr finFP = ctx.fpFromBV(ctx.ite(isSub, subBits, normBits), f16);
@@ -121,10 +117,18 @@ inline Z3Expr fpToFP8E4M3FN(Z3Ctx &ctx, const Z3Expr &rm, const Z3Expr &x,
   Z3Expr satMax = signBit.concat(ctx.bvVal(0x7E, 7));
   Z3Expr overRes = nanRes;
   switch (ovMode) {
-  case FP8OverflowMode::NaN: overRes = nanRes; break;
-  case FP8OverflowMode::SatBoth: overRes = satMax; break;
-  case FP8OverflowMode::SatPosOnly: overRes = ctx.ite(x.fpIsNeg(), nanRes, satMax); break;
-  case FP8OverflowMode::SatNegOnly: overRes = ctx.ite(x.fpIsNeg(), satMax, nanRes); break;
+  case FP8OverflowMode::NaN:
+    overRes = nanRes;
+    break;
+  case FP8OverflowMode::SatBoth:
+    overRes = satMax;
+    break;
+  case FP8OverflowMode::SatPosOnly:
+    overRes = ctx.ite(x.fpIsNeg(), nanRes, satMax);
+    break;
+  case FP8OverflowMode::SatNegOnly:
+    overRes = ctx.ite(x.fpIsNeg(), satMax, nanRes);
+    break;
   }
 
   Z3Expr finRes = ctx.ite(isSmall, subRes, ctx.ite(overflow, overRes, normRes));

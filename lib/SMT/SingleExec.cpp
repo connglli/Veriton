@@ -18,12 +18,18 @@ using namespace verifier_detail;
 namespace {
 
 static const llvm::fltSemantics *getFloatSem(Type ety) {
-  if (isa<Float16Type>(ety)) return &llvm::APFloat::IEEEhalf();
-  if (isa<BFloat16Type>(ety)) return &llvm::APFloat::BFloat();
-  if (isa<Float32Type>(ety)) return &llvm::APFloat::IEEEsingle();
-  if (isa<Float64Type>(ety)) return &llvm::APFloat::IEEEdouble();
-  if (isa<Float8E5M2Type>(ety)) return &llvm::APFloat::Float8E5M2();
-  if (isa<Float8E4M3FNType>(ety)) return &llvm::APFloat::Float8E4M3FN();
+  if (isa<Float16Type>(ety))
+    return &llvm::APFloat::IEEEhalf();
+  if (isa<BFloat16Type>(ety))
+    return &llvm::APFloat::BFloat();
+  if (isa<Float32Type>(ety))
+    return &llvm::APFloat::IEEEsingle();
+  if (isa<Float64Type>(ety))
+    return &llvm::APFloat::IEEEdouble();
+  if (isa<Float8E5M2Type>(ety))
+    return &llvm::APFloat::Float8E5M2();
+  if (isa<Float8E4M3FNType>(ety))
+    return &llvm::APFloat::Float8E4M3FN();
   return nullptr;
 }
 
@@ -73,16 +79,22 @@ static std::optional<PinnedAtom> parsePinnedAtom(Z3Ctx &ctx, const std::string &
       return makeFPFromBits(bits, true);
     }
     if (s.rfind("(_ +zero", 0) == 0)
-      return makeFPFromBits(llvm::APFloat::getZero(*sem, false).bitcastToAPInt().getZExtValue(), true);
+      return makeFPFromBits(llvm::APFloat::getZero(*sem, false).bitcastToAPInt().getZExtValue(),
+                            true);
     if (s.rfind("(_ -zero", 0) == 0)
-      return makeFPFromBits(llvm::APFloat::getZero(*sem, true).bitcastToAPInt().getZExtValue(), true);
+      return makeFPFromBits(llvm::APFloat::getZero(*sem, true).bitcastToAPInt().getZExtValue(),
+                            true);
     if (s.rfind("(_ +oo", 0) == 0) {
-      if (isFP8E4M3FN(ety)) return std::nullopt;
-      return makeFPFromBits(llvm::APFloat::getInf(*sem, false).bitcastToAPInt().getZExtValue(), true);
+      if (isFP8E4M3FN(ety))
+        return std::nullopt;
+      return makeFPFromBits(llvm::APFloat::getInf(*sem, false).bitcastToAPInt().getZExtValue(),
+                            true);
     }
     if (s.rfind("(_ -oo", 0) == 0) {
-      if (isFP8E4M3FN(ety)) return std::nullopt;
-      return makeFPFromBits(llvm::APFloat::getInf(*sem, true).bitcastToAPInt().getZExtValue(), true);
+      if (isFP8E4M3FN(ety))
+        return std::nullopt;
+      return makeFPFromBits(llvm::APFloat::getInf(*sem, true).bitcastToAPInt().getZExtValue(),
+                            true);
     }
     if (s.rfind("(_ NaN", 0) == 0 || s == "nan" || s == "NaN")
       return makeFPFromBits(llvm::APFloat::getNaN(*sem).bitcastToAPInt().getZExtValue(), false);
@@ -111,12 +123,16 @@ static std::optional<PinnedAtom> parsePinnedAtom(Z3Ctx &ctx, const std::string &
       return makeFPFromBits((sv << (eb + mb)) | (ev << mb) | mv, true);
     }
     if (s == "+inf" || s == "inf") {
-      if (isFP8E4M3FN(ety)) return std::nullopt;
-      return makeFPFromBits(llvm::APFloat::getInf(*sem, false).bitcastToAPInt().getZExtValue(), true);
+      if (isFP8E4M3FN(ety))
+        return std::nullopt;
+      return makeFPFromBits(llvm::APFloat::getInf(*sem, false).bitcastToAPInt().getZExtValue(),
+                            true);
     }
     if (s == "-inf") {
-      if (isFP8E4M3FN(ety)) return std::nullopt;
-      return makeFPFromBits(llvm::APFloat::getInf(*sem, true).bitcastToAPInt().getZExtValue(), true);
+      if (isFP8E4M3FN(ety))
+        return std::nullopt;
+      return makeFPFromBits(llvm::APFloat::getInf(*sem, true).bitcastToAPInt().getZExtValue(),
+                            true);
     }
     llvm::APFloat f(*sem);
     auto res = f.convertFromString(s, llvm::APFloat::rmNearestTiesToEven);
@@ -142,7 +158,8 @@ static std::optional<PinnedAtom> parsePinnedAtom(Z3Ctx &ctx, const std::string &
       ap = ap.zextOrTrunc(bw);
     } else {
       bool neg = sr.starts_with("-");
-      llvm::StringRef magStr = neg ? sr.drop_front(1) : (sr.starts_with("+") ? sr.drop_front(1) : sr);
+      llvm::StringRef magStr =
+          neg ? sr.drop_front(1) : (sr.starts_with("+") ? sr.drop_front(1) : sr);
       if (magStr.empty())
         return std::nullopt;
       unsigned parseBits = std::max(bw + 1, 65u);
@@ -158,8 +175,8 @@ static std::optional<PinnedAtom> parsePinnedAtom(Z3Ctx &ctx, const std::string &
   return std::nullopt;
 }
 
-static std::optional<std::vector<PinnedAtom>> parsePinnedTensor(
-    Z3Ctx &ctx, const std::string &raw, const TensorVal &tv) {
+static std::optional<std::vector<PinnedAtom>> parsePinnedTensor(Z3Ctx &ctx, const std::string &raw,
+                                                                const TensorVal &tv) {
   size_t n = tv.numel();
   size_t a = raw.find_first_not_of(" \t\r\n");
   if (a == std::string::npos)
@@ -191,8 +208,10 @@ static std::optional<std::vector<PinnedAtom>> parsePinnedTensor(
       return true;
     };
     for (char ch : inner) {
-      if (ch == '(') ++dep;
-      else if (ch == ')') --dep;
+      if (ch == '(')
+        ++dep;
+      else if (ch == ')')
+        --dep;
       if (ch == ',' && dep == 0) {
         if (!flushTok())
           return std::nullopt;
@@ -213,15 +232,15 @@ static std::optional<std::vector<PinnedAtom>> parsePinnedTensor(
   return std::vector<PinnedAtom>(n, *atom);
 }
 
-static std::map<std::string, std::string> extractSingleExecModel(
-    const Z3Model &m,
-    const std::vector<SymVal> &symArgs,
-    const std::vector<SymVal> &rets,
-    bool fullTensors = false) {
+static std::map<std::string, std::string> extractSingleExecModel(const Z3Model &m,
+                                                                 const std::vector<SymVal> &symArgs,
+                                                                 const std::vector<SymVal> &rets,
+                                                                 bool fullTensors = false) {
   std::map<std::string, std::string> out;
   for (size_t i = 0; i < symArgs.size(); ++i) {
     if (std::holds_alternative<TensorVal>(symArgs[i]))
-      out["%arg" + std::to_string(i)] = fmtTV(m, std::get<TensorVal>(symArgs[i]), true, fullTensors);
+      out["%arg" + std::to_string(i)] =
+          fmtTV(m, std::get<TensorVal>(symArgs[i]), true, fullTensors);
     else if (std::holds_alternative<TensorDescVal>(symArgs[i]))
       out["%arg" + std::to_string(i)] = fmtTD(m, std::get<TensorDescVal>(symArgs[i]));
     else if (std::holds_alternative<BufferDescVal>(symArgs[i]))
@@ -262,7 +281,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
       hasPinnedPtrArg = true;
 
   Z3Ctx ctx;
-  GlobalMemConfig memCfg = analyzeGlobalMem({funcOp}, opts.allowPoisonInput, opts.maxUnroll, hasPinnedPtrArg);
+  GlobalMemConfig memCfg =
+      analyzeGlobalMem({funcOp}, opts.allowPoisonInput, opts.maxUnroll, hasPinnedPtrArg);
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
   collectUsedGridPreconds({funcOp}, shared, preconds);
@@ -270,9 +290,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   std::vector<SymVal> symArgs;
   std::string errMsg;
   for (unsigned i = 0; i < argTys.size(); ++i) {
-    auto v = makeSymbolicArg(ctx, i, argTys[i], fi.getArgAttrDict(i),
-                             opts.allowPoisonInput, shared.mem.ptrBits,
-                             shared.mem.trackFPRawBits, preconds, errMsg);
+    auto v = makeSymbolicArg(ctx, i, argTys[i], fi.getArgAttrDict(i), opts.allowPoisonInput,
+                             shared.mem.ptrBits, shared.mem.trackFPRawBits, preconds, errMsg);
     if (!v) {
       res.outcome = ExecOutcome::Error;
       res.reason = errMsg;
@@ -308,10 +327,10 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
           preconds.push_back(e.np.lnot());
         } else {
           preconds.push_back(e.np);
-          Z3Expr eq = isFP8E4M3FN(tv.elemType)
-                          ? (pa.exactBits ? e.val.eq(pa.val) : fp8E4M3FNEqual(ctx, e.val, pa.val))
-                          : (isa<FloatType>(tv.elemType) ? fpEqual(e.val, pa.val)
-                                                         : e.val.eq(pa.val));
+          Z3Expr eq =
+              isFP8E4M3FN(tv.elemType)
+                  ? (pa.exactBits ? e.val.eq(pa.val) : fp8E4M3FNEqual(ctx, e.val, pa.val))
+                  : (isa<FloatType>(tv.elemType) ? fpEqual(e.val, pa.val) : e.val.eq(pa.val));
           preconds.push_back(eq);
           if (pa.exactBits && pa.rawBV && e.rawBits)
             preconds.push_back(e.rawBits->eq(*pa.rawBV));
@@ -333,7 +352,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   if (!st.approxs.empty()) {
     res.outcome = ExecOutcome::Unknown;
     res.reason = "Approximations used:";
-    for (const auto &a : st.approxs) res.reason += " " + a;
+    for (const auto &a : st.approxs)
+      res.reason += " " + a;
     res.elapsedSec = elapsed();
     return res;
   }
@@ -394,8 +414,10 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
       } else if (std::holds_alternative<TensorDescVal>(rv)) {
         const auto &td = std::get<TensorDescVal>(rv);
         poisonConds.push_back(td.base.np.lnot());
-        for (const auto &e : td.shape) poisonConds.push_back(e.np.lnot());
-        for (const auto &e : td.strides) poisonConds.push_back(e.np.lnot());
+        for (const auto &e : td.shape)
+          poisonConds.push_back(e.np.lnot());
+        for (const auto &e : td.strides)
+          poisonConds.push_back(e.np.lnot());
       } else if (std::holds_alternative<BufferDescVal>(rv)) {
         const auto &bd = std::get<BufferDescVal>(rv);
         poisonConds.push_back(bd.base.np.lnot());
@@ -411,7 +433,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
       Z3_lbool rP = solver.check();
       if (rP == Z3_L_TRUE) {
         res.poisonReturnReachable = true;
-        res.poisonCounterexample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
+        res.poisonCounterexample =
+            extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
       }
       if (rP == Z3_L_UNDEF) {
         res.outcome = ExecOutcome::Unknown;

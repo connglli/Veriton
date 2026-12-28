@@ -18,7 +18,10 @@ static bool evalFPRound(Operation &op, EvalContext &ec, arith::FastMathFlags fmf
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
   CTensor out{a.shape, a.elemTy, {}};
   for (const auto &e : a.elems) {
-    if (e.poison) { out.elems.push_back({true, 0}); continue; }
+    if (e.poison) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     llvm::APFloat orig = toAPF(e.bits, a.elemTy), f = orig;
     f.roundToIntegral(rm);
     if (fmfViol(fmf, orig) || fmfViol(fmf, f))
@@ -39,7 +42,10 @@ static bool evalUnaryDoubleMath(Operation &op, EvalContext &ec, double (*fn)(dou
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
   CTensor out{a.shape, dstEt, {}};
   for (const auto &e : a.elems) {
-    if (e.poison) { out.elems.push_back({true, 0}); continue; }
+    if (e.poison) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     llvm::APFloat orig = toAPF(e.bits, a.elemTy), fa = orig;
     bool loses = false;
     fa.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven, &loses);
@@ -62,7 +68,10 @@ template <> struct OpEval<math::AbsIOp> {
     unsigned bw = mlirScalarBitWidth(a.elemTy);
     CTensor out{a.shape, a.elemTy, {}};
     for (const auto &e : a.elems) {
-      if (e.poison) { out.elems.push_back({true, 0}); continue; }
+      if (e.poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       int64_t s = toS(e.bits, bw);
       uint64_t u = maskU(e.bits, bw);
       out.elems.push_back({false, maskU(s < 0 ? (0ULL - u) : u, bw)});
@@ -81,7 +90,10 @@ template <> struct OpEval<math::AbsFOp> {
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     CTensor out{a.shape, a.elemTy, {}};
     for (const auto &e : a.elems) {
-      if (e.poison) { out.elems.push_back({true, 0}); continue; }
+      if (e.poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       llvm::APFloat fa = toAPF(e.bits, a.elemTy), fr = llvm::abs(fa);
       out.elems.push_back((fmfViol(fmf, fa) || fmfViol(fmf, fr))
                               ? CElem{true, 0}
@@ -104,16 +116,29 @@ template <> struct OpEval<math::FmaOp> {
     auto rm = llvm::APFloat::rmNearestTiesToEven;
     if (auto rmode = o.getRoundingmode()) {
       switch (*rmode) {
-      case arith::RoundingMode::toward_zero: rm = llvm::APFloat::rmTowardZero; break;
-      case arith::RoundingMode::downward: rm = llvm::APFloat::rmTowardNegative; break;
-      case arith::RoundingMode::upward: rm = llvm::APFloat::rmTowardPositive; break;
-      case arith::RoundingMode::to_nearest_away: rm = llvm::APFloat::rmNearestTiesToAway; break;
-      default: rm = llvm::APFloat::rmNearestTiesToEven; break;
+      case arith::RoundingMode::toward_zero:
+        rm = llvm::APFloat::rmTowardZero;
+        break;
+      case arith::RoundingMode::downward:
+        rm = llvm::APFloat::rmTowardNegative;
+        break;
+      case arith::RoundingMode::upward:
+        rm = llvm::APFloat::rmTowardPositive;
+        break;
+      case arith::RoundingMode::to_nearest_away:
+        rm = llvm::APFloat::rmNearestTiesToAway;
+        break;
+      default:
+        rm = llvm::APFloat::rmNearestTiesToEven;
+        break;
       }
     }
     CTensor out{a.shape, a.elemTy, {}};
     for (size_t i = 0; i < a.elems.size(); ++i) {
-      if (a.elems[i].poison || b.elems[i].poison || c.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
+      if (a.elems[i].poison || b.elems[i].poison || c.elems[i].poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
       llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
       llvm::APFloat fc = toAPF(c.elems[i].bits, a.elemTy);
@@ -139,7 +164,10 @@ template <> struct OpEval<math::SqrtOp> {
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     CTensor out{a.shape, dstEt, {}};
     for (const auto &e : a.elems) {
-      if (e.poison) { out.elems.push_back({true, 0}); continue; }
+      if (e.poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       llvm::APFloat orig = toAPF(e.bits, a.elemTy), fr(0.0);
       if (isa<Float32Type>(dstEt) && isa<Float32Type>(a.elemTy)) {
         fr = llvm::APFloat(std::sqrt(orig.convertToFloat()));
@@ -161,19 +189,29 @@ template <> struct OpEval<math::SqrtOp> {
 };
 
 template <> struct OpEval<math::FloorOp> {
-  static bool eval(math::FloorOp o, EvalContext &ec) { return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmTowardNegative); }
+  static bool eval(math::FloorOp o, EvalContext &ec) {
+    return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmTowardNegative);
+  }
 };
 template <> struct OpEval<math::CeilOp> {
-  static bool eval(math::CeilOp o, EvalContext &ec) { return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmTowardPositive); }
+  static bool eval(math::CeilOp o, EvalContext &ec) {
+    return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmTowardPositive);
+  }
 };
 template <> struct OpEval<math::TruncOp> {
-  static bool eval(math::TruncOp o, EvalContext &ec) { return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmTowardZero); }
+  static bool eval(math::TruncOp o, EvalContext &ec) {
+    return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmTowardZero);
+  }
 };
 template <> struct OpEval<math::RoundOp> {
-  static bool eval(math::RoundOp o, EvalContext &ec) { return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmNearestTiesToAway); }
+  static bool eval(math::RoundOp o, EvalContext &ec) {
+    return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmNearestTiesToAway);
+  }
 };
 template <> struct OpEval<math::RoundEvenOp> {
-  static bool eval(math::RoundEvenOp o, EvalContext &ec) { return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmNearestTiesToEven); }
+  static bool eval(math::RoundEvenOp o, EvalContext &ec) {
+    return evalFPRound(*o, ec, o.getFastmath(), llvm::APFloat::rmNearestTiesToEven);
+  }
 };
 
 template <> struct OpEval<math::CopySignOp> {
@@ -188,8 +226,12 @@ template <> struct OpEval<math::CopySignOp> {
     for (size_t i = 0; i < a.elems.size(); ++i) {
       if (hasNsz || b.elems[i].anyZero)
         ec.st.approxHit = true;
-      if (a.elems[i].poison || b.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
-      llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy), fb = toAPF(b.elems[i].bits, a.elemTy), fr = fa;
+      if (a.elems[i].poison || b.elems[i].poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
+      llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy), fb = toAPF(b.elems[i].bits, a.elemTy),
+                    fr = fa;
       fr.copySign(fb);
       if (fmfViol(fmf, fa) || fmfViol(fmf, fb) || fmfViol(fmf, fr))
         out.elems.push_back({true, 0});
@@ -207,7 +249,8 @@ template <> struct OpEval<math::CtPopOp> {
     unsigned bw = mlirScalarBitWidth(a.elemTy);
     CTensor out{a.shape, a.elemTy, {}};
     for (const auto &e : a.elems)
-      out.elems.push_back(e.poison ? CElem{true, 0} : CElem{false, maskU(llvm::APInt(bw, e.bits).popcount(), bw)});
+      out.elems.push_back(e.poison ? CElem{true, 0}
+                                   : CElem{false, maskU(llvm::APInt(bw, e.bits).popcount(), bw)});
     ec.setR(*o, 0, std::move(out));
     return true;
   }
@@ -219,7 +262,9 @@ template <> struct OpEval<math::CountLeadingZerosOp> {
     unsigned bw = mlirScalarBitWidth(a.elemTy);
     CTensor out{a.shape, a.elemTy, {}};
     for (const auto &e : a.elems)
-      out.elems.push_back(e.poison ? CElem{true, 0} : CElem{false, maskU(llvm::APInt(bw, e.bits).countl_zero(), bw)});
+      out.elems.push_back(e.poison
+                              ? CElem{true, 0}
+                              : CElem{false, maskU(llvm::APInt(bw, e.bits).countl_zero(), bw)});
     ec.setR(*o, 0, std::move(out));
     return true;
   }
@@ -231,40 +276,59 @@ template <> struct OpEval<math::CountTrailingZerosOp> {
     unsigned bw = mlirScalarBitWidth(a.elemTy);
     CTensor out{a.shape, a.elemTy, {}};
     for (const auto &e : a.elems)
-      out.elems.push_back(e.poison ? CElem{true, 0} : CElem{false, maskU(llvm::APInt(bw, e.bits).countr_zero(), bw)});
+      out.elems.push_back(e.poison
+                              ? CElem{true, 0}
+                              : CElem{false, maskU(llvm::APInt(bw, e.bits).countr_zero(), bw)});
     ec.setR(*o, 0, std::move(out));
     return true;
   }
 };
 
 template <> struct OpEval<math::ExpOp> {
-  static bool eval(math::ExpOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::exp, o.getFastmath()); }
+  static bool eval(math::ExpOp o, EvalContext &ec) {
+    return evalUnaryDoubleMath(*o, ec, std::exp, o.getFastmath());
+  }
 };
 template <> struct OpEval<math::Exp2Op> {
-  static bool eval(math::Exp2Op o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::exp2, o.getFastmath()); }
+  static bool eval(math::Exp2Op o, EvalContext &ec) {
+    return evalUnaryDoubleMath(*o, ec, std::exp2, o.getFastmath());
+  }
 };
 template <> struct OpEval<math::LogOp> {
-  static bool eval(math::LogOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::log, o.getFastmath()); }
+  static bool eval(math::LogOp o, EvalContext &ec) {
+    return evalUnaryDoubleMath(*o, ec, std::log, o.getFastmath());
+  }
 };
 template <> struct OpEval<math::Log2Op> {
-  static bool eval(math::Log2Op o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::log2, o.getFastmath()); }
+  static bool eval(math::Log2Op o, EvalContext &ec) {
+    return evalUnaryDoubleMath(*o, ec, std::log2, o.getFastmath());
+  }
 };
 template <> struct OpEval<math::SinOp> {
-  static bool eval(math::SinOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::sin, o.getFastmath()); }
+  static bool eval(math::SinOp o, EvalContext &ec) {
+    return evalUnaryDoubleMath(*o, ec, std::sin, o.getFastmath());
+  }
 };
 template <> struct OpEval<math::CosOp> {
-  static bool eval(math::CosOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::cos, o.getFastmath()); }
+  static bool eval(math::CosOp o, EvalContext &ec) {
+    return evalUnaryDoubleMath(*o, ec, std::cos, o.getFastmath());
+  }
 };
 template <> struct OpEval<math::RsqrtOp> {
   static bool eval(math::RsqrtOp o, EvalContext &ec) {
-    return evalUnaryDoubleMath(*o, ec, [](double d) { return 1.0 / std::sqrt(d); }, o.getFastmath());
+    return evalUnaryDoubleMath(
+        *o, ec, [](double d) { return 1.0 / std::sqrt(d); }, o.getFastmath());
   }
 };
 template <> struct OpEval<math::ErfOp> {
-  static bool eval(math::ErfOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::erf, o.getFastmath()); }
+  static bool eval(math::ErfOp o, EvalContext &ec) {
+    return evalUnaryDoubleMath(*o, ec, std::erf, o.getFastmath());
+  }
 };
 template <> struct OpEval<math::TanhOp> {
-  static bool eval(math::TanhOp o, EvalContext &ec) { return evalUnaryDoubleMath(*o, ec, std::tanh, o.getFastmath()); }
+  static bool eval(math::TanhOp o, EvalContext &ec) {
+    return evalUnaryDoubleMath(*o, ec, std::tanh, o.getFastmath());
+  }
 };
 
 void registerMathEvalOps(EvalOpRegistry &reg) {

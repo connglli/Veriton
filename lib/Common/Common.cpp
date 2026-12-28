@@ -24,11 +24,21 @@ std::string jsonEscape(llvm::StringRef s) {
   out.reserve(s.size() + 8);
   for (char c : s) {
     switch (c) {
-    case '"': out += "\\\""; break;
-    case '\\': out += "\\\\"; break;
-    case '\n': out += "\\n"; break;
-    case '\r': out += "\\r"; break;
-    case '\t': out += "\\t"; break;
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
     default:
       if (static_cast<unsigned char>(c) < 0x20) {
         char buf[8];
@@ -43,8 +53,7 @@ std::string jsonEscape(llvm::StringRef s) {
   return out;
 }
 
-OwningOpRef<ModuleOp> parseMLIRFile(MLIRContext &ctx, llvm::StringRef path,
-                                    std::string &errOut) {
+OwningOpRef<ModuleOp> parseMLIRFile(MLIRContext &ctx, llvm::StringRef path, std::string &errOut) {
   auto bufOrErr = llvm::MemoryBuffer::getFileOrSTDIN(path);
   if (!bufOrErr) {
     errOut = "Cannot open " + path.str() + ": " + bufOrErr.getError().message();
@@ -68,8 +77,8 @@ Operation *findFuncByName(ModuleOp mod, llvm::StringRef name) {
   return nullptr;
 }
 
-std::vector<std::pair<std::string, Operation *>>
-listDefinedFuncs(ModuleOp mod, llvm::StringRef filter) {
+std::vector<std::pair<std::string, Operation *>> listDefinedFuncs(ModuleOp mod,
+                                                                  llvm::StringRef filter) {
   std::vector<std::pair<std::string, Operation *>> out;
   for (Operation &op : mod.getBody()->getOperations()) {
     auto sym = dyn_cast<SymbolOpInterface>(op);
@@ -83,8 +92,8 @@ listDefinedFuncs(ModuleOp mod, llvm::StringRef filter) {
   return out;
 }
 
-bool runPassPipeline(MLIRContext &ctx, ModuleOp mod, llvm::StringRef pipeline,
-                     std::string &errOut, bool &verifierFailed) {
+bool runPassPipeline(MLIRContext &ctx, ModuleOp mod, llvm::StringRef pipeline, std::string &errOut,
+                     bool &verifierFailed) {
   verifierFailed = false;
   PassManager pm(&ctx);
   std::string pipe = pipeline.str();
@@ -96,7 +105,8 @@ bool runPassPipeline(MLIRContext &ctx, ModuleOp mod, llvm::StringRef pipeline,
     int depth = 0;
     bool wrapsAll = true;
     for (size_t i = prefix.size() - 1; i < pipe.size(); ++i) {
-      if (pipe[i] == '(') ++depth;
+      if (pipe[i] == '(')
+        ++depth;
       else if (pipe[i] == ')') {
         --depth;
         if (depth == 0 && i + 1 != pipe.size()) {
@@ -158,8 +168,7 @@ bool parseDouble(llvm::StringRef s, double &out) {
   return true;
 }
 
-bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs,
-                         std::map<unsigned, std::string> &out,
+bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs, std::map<unsigned, std::string> &out,
                          std::string &errOut) {
   for (const std::string &a : rawArgs) {
     auto pos = a.find('=');
@@ -200,8 +209,7 @@ size_t numelFromShape(llvm::ArrayRef<int64_t> shape) {
   return n;
 }
 
-bool numelFromShapeChecked(llvm::ArrayRef<int64_t> shape, size_t &out,
-                           size_t limit) {
+bool numelFromShapeChecked(llvm::ArrayRef<int64_t> shape, size_t &out, size_t limit) {
   size_t n = 1;
   for (int64_t d : shape) {
     if (d < 0)
@@ -229,8 +237,7 @@ void coordsFromFlat(size_t flat, llvm::ArrayRef<int64_t> shape,
   }
 }
 
-size_t flatFromCoords(llvm::ArrayRef<int64_t> coords,
-                      llvm::ArrayRef<int64_t> shape) {
+size_t flatFromCoords(llvm::ArrayRef<int64_t> coords, llvm::ArrayRef<int64_t> shape) {
   size_t idx = 0;
   size_t stride = 1;
   for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
@@ -271,8 +278,8 @@ bool typesStructurallyCompatible(Type a, Type b) {
   }
   if (auto pa = dyn_cast<triton::PointerType>(a)) {
     auto pb = dyn_cast<triton::PointerType>(b);
-    return pb && mlirScalarByteWidth(pa.getPointeeType()) ==
-                     mlirScalarByteWidth(pb.getPointeeType());
+    return pb &&
+           mlirScalarByteWidth(pa.getPointeeType()) == mlirScalarByteWidth(pb.getPointeeType());
   }
   return false;
 }

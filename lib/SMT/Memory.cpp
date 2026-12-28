@@ -94,13 +94,10 @@ Elem iteElem(Z3Ctx &ctx, const Z3Expr &c, const Elem &a, const Elem &b) {
 //===----------------------------------------------------------------------===//
 
 GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
-    : ctx(c),
-      granularity(cfg.granularity ? cfg.granularity : 1u),
+    : ctx(c), granularity(cfg.granularity ? cfg.granularity : 1u),
       granShift(static_cast<unsigned>(std::countr_zero(granularity))),
-      ptrBits(cfg.ptrBits ? cfg.ptrBits : 64u),
-      allowPoisonInput(cfg.allowPoisonInput),
-      initMemNpAllTrue(!cfg.allowPoisonInput),
-      trackFPRawBits(cfg.trackFPRawBits) {
+      ptrBits(cfg.ptrBits ? cfg.ptrBits : 64u), allowPoisonInput(cfg.allowPoisonInput),
+      initMemNpAllTrue(!cfg.allowPoisonInput), trackFPRawBits(cfg.trackFPRawBits) {
   assert((granularity & (granularity - 1)) == 0 && granularity <= 8);
   assert(ptrBits > granShift && ptrBits <= 64);
   unsigned slotBits = ptrBits - granShift;
@@ -108,9 +105,8 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
   auto valSort = ctx.bvSort(8 * granularity);
   auto bSort = ctx.boolSort();
   initMem = ctx.constVar("init_mem", ctx.arraySort(slotSort, valSort));
-  initMemNp = cfg.allowPoisonInput
-                  ? ctx.constVar("init_mem_np", ctx.arraySort(slotSort, bSort))
-                  : ctx.constArray(slotSort, ctx.boolVal(true));
+  initMemNp = cfg.allowPoisonInput ? ctx.constVar("init_mem_np", ctx.arraySort(slotSort, bSort))
+                                   : ctx.constArray(slotSort, ctx.boolVal(true));
   validRead = ctx.constVar("valid_read", ctx.arraySort(slotSort, bSort));
   validWrite = ctx.constVar("valid_write", ctx.arraySort(slotSort, bSort));
 }
@@ -143,8 +139,7 @@ Elem GlobalMemEnv::getVolatileRead(size_t seqIdx, Type elemTy) {
 }
 
 MemoryState::MemoryState(GlobalMemEnv &env)
-    : env_(env), mem_(env.initMem), memNp_(env.initMemNp),
-      memNpAllTrue_(env.initMemNpAllTrue) {}
+    : env_(env), mem_(env.initMem), memNp_(env.initMemNp), memNpAllTrue_(env.initMemNpAllTrue) {}
 
 void MemoryState::recordUB(Z3Ctx &c, Z3Expr &ubOut, const Z3Expr &cond) {
   if (cond.isFalse())
@@ -209,8 +204,8 @@ static SlotAddrInfo decomposeSlotAddr(const Z3Expr &slot, unsigned slotBits) {
 
 } // namespace
 
-Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
-                            const Z3Expr &active, Z3Expr &ubOut) {
+Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy, const Z3Expr &active,
+                            Z3Expr &ubOut) {
   unsigned G = env_.granularity;
   unsigned s = env_.granShift;
   unsigned pbw = env_.ptrBits;
@@ -254,10 +249,9 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
           break;
         }
         bool provablyDisjoint =
-            !sameSlot &&
-            ((q.isConstSlot && st.isConstSlot && q.constSlotVal != st.constSlotVal) ||
-             (!q.isConstSlot && !st.isConstSlot && q.baseAst == st.baseAst &&
-              q.constOff != st.constOff));
+            !sameSlot && ((q.isConstSlot && st.isConstSlot && q.constSlotVal != st.constSlotVal) ||
+                          (!q.isConstSlot && !st.isConstSlot && q.baseAst == st.baseAst &&
+                           q.constOff != st.constOff));
         if (provablyDisjoint)
           continue;
         if (mayAliasIdxs.size() >= kMaxMayAliasIntervening)
@@ -337,15 +331,14 @@ Elem MemoryState::loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, Type el
     for (const auto &ev : volatileEvents_)
       dynIdx = dynIdx.bvadd(ctx().ite(ev.active, ctx().bvVal(1, 32), ctx().bvVal(0, 32)));
     for (size_t k = maxIdx; k-- > 0;)
-      res = iteElem(ctx(), dynIdx.eq(ctx().bvVal(k, 32)),
-                    env_.getVolatileRead(k, elemTy), res);
+      res = iteElem(ctx(), dynIdx.eq(ctx().bvVal(k, 32)), env_.getVolatileRead(k, elemTy), res);
   }
   volatileEvents_.push_back(VolatileEvent{active, addr, nbytes});
   return res;
 }
 
-void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
-                             const Z3Expr &active, Z3Expr &ubOut) {
+void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy, const Z3Expr &active,
+                             Z3Expr &ubOut) {
   if (active.isFalse())
     return;
   unsigned nbytes = mlirScalarByteWidth(elemTy);
@@ -387,9 +380,8 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
   constexpr size_t kMaxRecentStores = 64;
   for (unsigned k = 0; k < nSlots; ++k) {
     Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
-    Z3Expr chunk = (nSlots == 1)
-                       ? rawBV
-                       : rawBV.extract(slotValBits * (k + 1) - 1, slotValBits * k);
+    Z3Expr chunk =
+        (nSlots == 1) ? rawBV : rawBV.extract(slotValBits * (k + 1) - 1, slotValBits * k);
     mem_ = mem_.store(slot, ctx().ite(active, chunk, mem_.select(slot)));
     if (updateNp)
       memNp_ = memNp_.store(slot, ctx().ite(active, e.np, memNp_.select(slot)));
@@ -398,9 +390,8 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy,
       recentStores_.erase(recentStores_.begin());
       memHistoryComplete_ = false;
     }
-    recentStores_.push_back(SlotStoreEntry{slot, si.baseAst, si.constOff,
-                                           si.isConstSlot, si.constSlotVal,
-                                           chunk, e.np, active});
+    recentStores_.push_back(SlotStoreEntry{slot, si.baseAst, si.constOff, si.isConstSlot,
+                                           si.constSlotVal, chunk, e.np, active});
   }
 }
 
@@ -430,15 +421,13 @@ MemoryRefinementQuery MemoryState::buildGlobalRefinementMismatch(const MemorySta
   // Pure-BV fast path: when neither execution read initial memory directly and
   // both hold a complete bounded write history, replay stores over a scalar
   // initial byte so Check 3 stays in pure QF_BV without Z3 Array reasoning.
-  if (memHistoryComplete_ && tgt.memHistoryComplete_ &&
-      !hasReadInitMem_ && !tgt.hasReadInitMem_ &&
+  if (memHistoryComplete_ && tgt.memHistoryComplete_ && !hasReadInitMem_ && !tgt.hasReadInitMem_ &&
       (recentStores_.size() + tgt.recentStores_.size() <= 32)) {
     Z3Expr initVal = ctx().constVar("mem_probe_init_val", ctx().bvSort(8 * env_.granularity));
-    Z3Expr initNp = env_.initMemNpAllTrue
-                        ? ctx().boolVal(true)
-                        : ctx().constVar("mem_probe_init_np", ctx().boolSort());
-    auto replay = [&](const std::vector<SlotStoreEntry> &stores, bool allTrueNp,
-                      Z3Expr &outVal, Z3Expr &outNp) {
+    Z3Expr initNp = env_.initMemNpAllTrue ? ctx().boolVal(true)
+                                          : ctx().constVar("mem_probe_init_np", ctx().boolSort());
+    auto replay = [&](const std::vector<SlotStoreEntry> &stores, bool allTrueNp, Z3Expr &outVal,
+                      Z3Expr &outNp) {
       outVal = initVal;
       outNp = allTrueNp ? ctx().boolVal(true) : initNp;
       for (const auto &st : stores) {
@@ -453,7 +442,8 @@ MemoryRefinementQuery MemoryState::buildGlobalRefinementMismatch(const MemorySta
     Z3Expr srcNp;
     replay(recentStores_, memNpAllTrue_, q.srcByte, srcNp);
     replay(tgt.recentStores_, tgt.memNpAllTrue_, q.tgtByte, q.tgtNp);
-    q.mismatchCond = ctx().mkOr(writtenConds).land(srcNp).land(q.tgtNp.lnot().lor(q.srcByte.ne(q.tgtByte)));
+    q.mismatchCond =
+        ctx().mkOr(writtenConds).land(srcNp).land(q.tgtNp.lnot().lor(q.srcByte.ne(q.tgtByte)));
     return q;
   }
 
@@ -461,7 +451,8 @@ MemoryRefinementQuery MemoryState::buildGlobalRefinementMismatch(const MemorySta
   q.tgtByte = tgt.mem_.select(probeSlot);
   Z3Expr srcNp = memNpAllTrue_ ? ctx().boolVal(true) : memNp_.select(probeSlot);
   q.tgtNp = tgt.memNpAllTrue_ ? ctx().boolVal(true) : tgt.memNp_.select(probeSlot);
-  q.mismatchCond = ctx().mkOr(writtenConds).land(srcNp).land(q.tgtNp.lnot().lor(q.srcByte.ne(q.tgtByte)));
+  q.mismatchCond =
+      ctx().mkOr(writtenConds).land(srcNp).land(q.tgtNp.lnot().lor(q.srcByte.ne(q.tgtByte)));
   return q;
 }
 
@@ -470,10 +461,16 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
     return ctx().boolVal(false);
   bool allTrue = true;
   for (const auto &ev : volatileEvents_)
-    if (!ev.active.isTrue()) { allTrue = false; break; }
+    if (!ev.active.isTrue()) {
+      allTrue = false;
+      break;
+    }
   if (allTrue) {
     for (const auto &ev : tgt.volatileEvents_)
-      if (!ev.active.isTrue()) { allTrue = false; break; }
+      if (!ev.active.isTrue()) {
+        allTrue = false;
+        break;
+      }
   }
   size_t maxN = std::max(volatileEvents_.size(), tgt.volatileEvents_.size());
   if (allTrue) {
@@ -487,9 +484,7 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
       } else {
         const auto &s = volatileEvents_[i];
         const auto &t = tgt.volatileEvents_[i];
-        Z3Expr detDiff = (s.nbytes != t.nbytes)
-                             ? s.active
-                             : s.active.land(s.addr.ne(t.addr));
+        Z3Expr detDiff = (s.nbytes != t.nbytes) ? s.active : s.active.land(s.addr.ne(t.addr));
         viols.push_back(detDiff);
       }
     }
@@ -498,9 +493,8 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
 
   // Compact active volatile accesses into dynamic-order trace slots so dead or
   // mutually-exclusive branch volatile loads do not desynchronize indices.
-  auto compactTrace = [&](const std::vector<VolatileEvent> &evs,
-                          Z3Expr &cntOut, std::vector<Z3Expr> &addrsOut,
-                          std::vector<Z3Expr> &bytesOut) {
+  auto compactTrace = [&](const std::vector<VolatileEvent> &evs, Z3Expr &cntOut,
+                          std::vector<Z3Expr> &addrsOut, std::vector<Z3Expr> &bytesOut) {
     cntOut = ctx().bvVal(0, 32);
     addrsOut.assign(maxN, ctx().bvVal(0, env_.ptrBits));
     bytesOut.assign(maxN, ctx().bvVal(0, 32));
@@ -531,8 +525,10 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
 // (SMEM/TMEM buffer and async copy methods live in SharedMemory.cpp.)
 
 MemorySnapshot MemoryState::snapshot() const {
-  return MemorySnapshot{mem_, memNp_, memNpAllTrue_, smem_, curAsyncGroup_,
-                        pendingAsyncGroups_, recentStores_, memHistoryComplete_};
+  return MemorySnapshot{mem_,           memNp_,
+                        memNpAllTrue_,  smem_,
+                        curAsyncGroup_, pendingAsyncGroups_,
+                        recentStores_,  memHistoryComplete_};
 }
 
 void MemoryState::restore(const MemorySnapshot &s) {

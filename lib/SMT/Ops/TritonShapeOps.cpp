@@ -10,7 +10,8 @@ template <> struct OpSMT<triton::SplatOp> {
   static bool toSMT(triton::SplatOp o, ExecContext &ec) {
     const auto &a = std::get<TensorVal>(ec.env[o.getSrc()]);
     auto shape = getShapeVec(o.getType());
-    ec.setRes(*o, 0, TensorVal{shape, a.elemType, std::vector<Elem>(numelFromShape(shape), a.elems[0])});
+    ec.setRes(*o, 0,
+              TensorVal{shape, a.elemType, std::vector<Elem>(numelFromShape(shape), a.elems[0])});
     return true;
   }
 };

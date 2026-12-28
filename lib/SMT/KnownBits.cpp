@@ -5,9 +5,8 @@
 
 namespace veriton {
 
-void computeKnownBits(Z3_context c, Z3_ast ast, unsigned bw,
-                      uint64_t &knownZero, uint64_t &knownOne,
-                      unsigned depth) {
+void computeKnownBits(Z3_context c, Z3_ast ast, unsigned bw, uint64_t &knownZero,
+                      uint64_t &knownOne, unsigned depth) {
   knownZero = 0;
   knownOne = 0;
   if (bw == 0 || bw > 64 || depth > 6)
@@ -153,11 +152,13 @@ void computeKnownBits(Z3_context c, Z3_ast ast, unsigned bw,
     uint64_t maxB = maskBW(~zB, bw);
     __uint128_t maxSum = static_cast<__uint128_t>(maxA) + static_cast<__uint128_t>(maxB);
     if (bw < 64 && maxSum < (static_cast<__uint128_t>(1) << bw)) {
-      unsigned used = (maxSum == 0) ? 0u : static_cast<unsigned>(std::bit_width(static_cast<uint64_t>(maxSum)));
+      unsigned used =
+          (maxSum == 0) ? 0u : static_cast<unsigned>(std::bit_width(static_cast<uint64_t>(maxSum)));
       if (used < bw)
         knownZero |= (fullMask & ~maskBW(~0ULL, used));
     } else if (bw == 64 && maxSum <= ~uint64_t(0)) {
-      unsigned used = (maxSum == 0) ? 0u : static_cast<unsigned>(std::bit_width(static_cast<uint64_t>(maxSum)));
+      unsigned used =
+          (maxSum == 0) ? 0u : static_cast<unsigned>(std::bit_width(static_cast<uint64_t>(maxSum)));
       if (used < 64)
         knownZero |= (~maskBW(~0ULL, used));
     }
@@ -174,8 +175,7 @@ void computeKnownBits(Z3_context c, Z3_ast ast, unsigned bw,
     uint64_t cv = 0;
     auto foldPow2 = [&](uint64_t zOther, uint64_t oOther, Z3_ast constArg) -> bool {
       if (Z3_get_ast_kind(c, constArg) == Z3_NUMERAL_AST &&
-          Z3_get_numeral_uint64(c, constArg, &cv) &&
-          cv > 0 && (cv & (cv - 1)) == 0) {
+          Z3_get_numeral_uint64(c, constArg, &cv) && cv > 0 && (cv & (cv - 1)) == 0) {
         unsigned tz = static_cast<unsigned>(std::countr_zero(cv));
         if (tz < bw) {
           knownZero = maskBW((zOther << tz) | maskBW(~0ULL, tz), bw);
@@ -187,8 +187,7 @@ void computeKnownBits(Z3_context c, Z3_ast ast, unsigned bw,
       }
       return false;
     };
-    if (foldPow2(zA, oA, Z3_get_app_arg(c, app, 1)) ||
-        foldPow2(zB, oB, Z3_get_app_arg(c, app, 0)))
+    if (foldPow2(zA, oA, Z3_get_app_arg(c, app, 1)) || foldPow2(zB, oB, Z3_get_app_arg(c, app, 0)))
       return;
     unsigned tzA = (zA == fullMask) ? bw : static_cast<unsigned>(std::countr_zero(~zA));
     unsigned tzB = (zB == fullMask) ? bw : static_cast<unsigned>(std::countr_zero(~zB));

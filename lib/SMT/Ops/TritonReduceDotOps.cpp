@@ -1,7 +1,7 @@
 #include "../OpRegistry.h"
 
-#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -15,14 +15,13 @@ namespace {
 static bool isMemoryFreeRegion(Region &r) {
   bool pure = true;
   r.walk([&](Operation *op) {
-    if (isa<triton::StoreOp, triton::AtomicStoreOp, triton::AtomicRMWOp,
-            triton::AtomicCASOp, triton::DescriptorStoreOp,
-            triton::DescriptorScatterOp, triton::amdgpu::BufferStoreOp,
-            triton::gpu::LocalAllocOp, triton::gpu::LocalDeallocOp,
-            triton::gpu::LocalStoreOp, triton::gpu::AsyncCopyGlobalToLocalOp,
-            triton::gpu::AsyncCommitGroupOp, triton::gpu::AsyncWaitOp,
-            triton::nvidia_gpu::TMEMAllocOp, triton::nvidia_gpu::TMEMStoreOp,
-            triton::nvidia_gpu::TCGen5MMAOp, triton::CallOp, func::CallOp>(op))
+    if (isa<triton::StoreOp, triton::AtomicStoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
+            triton::DescriptorStoreOp, triton::DescriptorScatterOp, triton::amdgpu::BufferStoreOp,
+            triton::gpu::LocalAllocOp, triton::gpu::LocalDeallocOp, triton::gpu::LocalStoreOp,
+            triton::gpu::AsyncCopyGlobalToLocalOp, triton::gpu::AsyncCommitGroupOp,
+            triton::gpu::AsyncWaitOp, triton::nvidia_gpu::TMEMAllocOp,
+            triton::nvidia_gpu::TMEMStoreOp, triton::nvidia_gpu::TCGen5MMAOp, triton::CallOp,
+            func::CallOp>(op))
       pure = false;
     if (auto lo = dyn_cast<triton::LoadOp>(op); lo && lo.getIsVolatile())
       pure = false;
@@ -44,9 +43,14 @@ template <> struct OpSMT<triton::DotOp> {
       ec.st.approxs.push_back("dot_non_ieee");
     int64_t batch = 1, M = 0, K = 0, N = 0;
     if (a.shape.size() == 2) {
-      M = a.shape[0]; K = a.shape[1]; N = b.shape[1];
+      M = a.shape[0];
+      K = a.shape[1];
+      N = b.shape[1];
     } else if (a.shape.size() == 3) {
-      batch = a.shape[0]; M = a.shape[1]; K = a.shape[2]; N = b.shape[2];
+      batch = a.shape[0];
+      M = a.shape[1];
+      K = a.shape[2];
+      N = b.shape[2];
     } else {
       ec.st.errorMsg = "Unsupported tt.dot rank";
       return false;
@@ -70,8 +74,10 @@ template <> struct OpSMT<triton::DotOp> {
             for (int64_t ki = 0; ki < K; ++ki) {
               const Elem &ea = a.elems[static_cast<size_t>(bi * M * K + mi * K + ki)];
               const Elem &eb = b.elems[static_cast<size_t>(bi * K * N + ki * N + ni)];
-              key.push_back(ea.val.raw()); key.push_back(ea.np.raw());
-              key.push_back(eb.val.raw()); key.push_back(eb.np.raw());
+              key.push_back(ea.val.raw());
+              key.push_back(ea.np.raw());
+              key.push_back(eb.val.raw());
+              key.push_back(eb.np.raw());
             }
             auto it = dotCache.find(key);
             if (it != dotCache.end()) {
@@ -89,10 +95,12 @@ template <> struct OpSMT<triton::DotOp> {
               if (cIsE4) {
                 Z3Expr va = isFP8E4M3FN(a.elemType)
                                 ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, f32)
-                                : fp8E4M3FNToSort(ctx, ctx.rne(), fpToFP8E4M3FN(ctx, ctx.rne(), ea.val), f32);
+                                : fp8E4M3FNToSort(ctx, ctx.rne(),
+                                                  fpToFP8E4M3FN(ctx, ctx.rne(), ea.val), f32);
                 Z3Expr vb = isFP8E4M3FN(b.elemType)
                                 ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, f32)
-                                : fp8E4M3FNToSort(ctx, ctx.rne(), fpToFP8E4M3FN(ctx, ctx.rne(), eb.val), f32);
+                                : fp8E4M3FNToSort(ctx, ctx.rne(),
+                                                  fpToFP8E4M3FN(ctx, ctx.rne(), eb.val), f32);
                 Z3Expr prod8 = fpToFP8E4M3FN(ctx, ctx.rne(), ctx.fpMul(ctx.rne(), va, vb));
                 Z3Expr sum8 = fpToFP8E4M3FN(ctx, ctx.rne(),
                                             ctx.fpAdd(ctx.rne(),
@@ -101,12 +109,14 @@ template <> struct OpSMT<triton::DotOp> {
                 acc = Elem{sum8, acc.np.land(ea.np).land(eb.np)};
               } else {
                 Z3Sort s = acc.val.sort();
-                Z3Expr va = isFP8E4M3FN(a.elemType)
-                                ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, s)
-                                : ((ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s));
-                Z3Expr vb = isFP8E4M3FN(b.elemType)
-                                ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, s)
-                                : ((eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s));
+                Z3Expr va =
+                    isFP8E4M3FN(a.elemType)
+                        ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, s)
+                        : ((ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s));
+                Z3Expr vb =
+                    isFP8E4M3FN(b.elemType)
+                        ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, s)
+                        : ((eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s));
                 acc = Elem{ctx.fpAdd(ctx.rne(), acc.val, ctx.fpMul(ctx.rne(), va, vb)),
                            acc.np.land(ea.np).land(eb.np)};
               }
@@ -185,7 +195,8 @@ template <> struct OpSMT<triton::ReduceOp> {
         llvm::DenseMap<Value, SymVal> subEnv = ec.env;
         for (size_t r = 0; r < nIn; ++r) {
           subEnv[comb.getArgument(r)] = accs[r];
-          subEnv[comb.getArgument(nIn + r)] = TensorVal{{}, srcs[r]->elemType, {srcs[r]->elems[fk]}};
+          subEnv[comb.getArgument(nIn + r)] =
+              TensorVal{{}, srcs[r]->elemType, {srcs[r]->elems[fk]}};
         }
         std::vector<SymVal> nextAccs;
         if (!ec.execBlock(comb, subEnv, ec.pathCond, nextAccs, ec.recorded))

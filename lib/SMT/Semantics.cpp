@@ -22,16 +22,14 @@ TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const Tenso
   return out;
 }
 
-SharedEnv::SharedEnv(Z3Ctx &c, const GlobalMemConfig &memCfg)
-    : ctx(c), mem(c, memCfg) {
+SharedEnv::SharedEnv(Z3Ctx &c, const GlobalMemConfig &memCfg) : ctx(c), mem(c, memCfg) {
   for (int i = 0; i < 3; ++i) {
     progId[i] = ctx.constVar("pid_" + std::to_string(i), ctx.bvSort(32));
     numProgs[i] = ctx.constVar("nprog_" + std::to_string(i), ctx.bvSort(32));
   }
 }
 
-Z3_func_decl SharedEnv::getUF(const std::string &name,
-                              const std::vector<Z3Sort> &dom,
+Z3_func_decl SharedEnv::getUF(const std::string &name, const std::vector<Z3Sort> &dom,
                               const Z3Sort &rng) {
   std::string key = name;
   for (const auto &d : dom) {
@@ -49,8 +47,7 @@ Z3_func_decl SharedEnv::getUF(const std::string &name,
 }
 
 SymState::SymState(SharedEnv &shared, unsigned maxUnroll, std::string prefix)
-    : mem(shared.mem),
-      ub(shared.ctx.boolVal(false)), hitUnrollBound(shared.ctx.boolVal(false)),
+    : mem(shared.mem), ub(shared.ctx.boolVal(false)), hitUnrollBound(shared.ctx.boolVal(false)),
       maxUnroll(maxUnroll), shared_(shared), prefix_(std::move(prefix)) {}
 
 void SymState::addUB(const Z3Expr &cond) {
@@ -111,10 +108,8 @@ std::vector<std::string> SMTOpRegistry::supportedOps() const {
   return ops;
 }
 
-bool SymbolicExecutor::execOp(Operation &op,
-                              llvm::DenseMap<Value, SymVal> &env,
-                              const Z3Expr &pathCond,
-                              std::vector<RecordedVal> *recorded) {
+bool SymbolicExecutor::execOp(Operation &op, llvm::DenseMap<Value, SymVal> &env,
+                              const Z3Expr &pathCond, std::vector<RecordedVal> *recorded) {
   auto checkOpTy = [&](Type ty) -> bool {
     if (auto st = dyn_cast<ShapedType>(ty)) {
       size_t n = 0;
@@ -125,8 +120,8 @@ bool SymbolicExecutor::execOp(Operation &op,
     }
     Type ety = getElemType(ty);
     if (isa<FloatType>(ety) &&
-        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
-             Float8E5M2Type, Float8E4M3FNType>(ety)) {
+        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type, Float8E4M3FNType>(
+            ety)) {
       st_.errorMsg = "Unsupported floating-point type";
       return false;
     }
@@ -145,8 +140,6 @@ bool SymbolicExecutor::execOp(Operation &op,
   return false;
 }
 
-std::vector<std::string> getSupportedSMTOps() {
-  return SMTOpRegistry::instance().supportedOps();
-}
+std::vector<std::string> getSupportedSMTOps() { return SMTOpRegistry::instance().supportedOps(); }
 
 } // namespace veriton

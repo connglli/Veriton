@@ -29,8 +29,7 @@ Z3Expr Z3Expr::lnot() const {
   return Z3Expr(ctx_, Z3_mk_not(ctx_, ast_));
 }
 
-static bool containsBoolOpTerm(Z3_context ctx, Z3_ast root, Z3_ast needle,
-                               Z3_decl_kind kind) {
+static bool containsBoolOpTerm(Z3_context ctx, Z3_ast root, Z3_ast needle, Z3_decl_kind kind) {
   unsigned budget = 16;
   Z3_ast cur = root;
   while (budget > 0 && Z3_get_ast_kind(ctx, cur) == Z3_APP_AST) {
@@ -144,8 +143,14 @@ Z3Expr Z3Expr::bvadd(const Z3Expr &o) const {
       return false;
     Z3Expr lhs(ctx_, Z3_get_app_arg(ctx_, app, 0));
     Z3Expr rhs(ctx_, Z3_get_app_arg(ctx_, app, 1));
-    if (rhs.isBVNumeral(cOut)) { base = lhs; return true; }
-    if (lhs.isBVNumeral(cOut)) { base = rhs; return true; }
+    if (rhs.isBVNumeral(cOut)) {
+      base = lhs;
+      return true;
+    }
+    if (lhs.isBVNumeral(cOut)) {
+      base = rhs;
+      return true;
+    }
     return false;
   };
   if (bw <= 64) {
@@ -395,8 +400,8 @@ Z3Expr Z3Expr::bvurem(const Z3Expr &o) const {
   return Z3Expr(ctx_, Z3_mk_bvurem(ctx_, ast_, o.ast_));
 }
 
-static std::optional<bool> tryFoldSignedCmp(Z3_context c, Z3_ast a, Z3_ast b,
-                                            unsigned bw, bool isLt, bool isEq) {
+static std::optional<bool> tryFoldSignedCmp(Z3_context c, Z3_ast a, Z3_ast b, unsigned bw,
+                                            bool isLt, bool isEq) {
   if (bw == 0 || bw > 64)
     return std::nullopt;
   uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
@@ -419,19 +424,27 @@ static std::optional<bool> tryFoldSignedCmp(Z3_context c, Z3_ast a, Z3_ast b,
   }
   if (isLt) {
     if (isEq) { // a <=s b
-      if (maxA <= minB) return true;
-      if (minA > maxB) return false;
+      if (maxA <= minB)
+        return true;
+      if (minA > maxB)
+        return false;
     } else { // a <s b
-      if (maxA < minB) return true;
-      if (minA >= maxB) return false;
+      if (maxA < minB)
+        return true;
+      if (minA >= maxB)
+        return false;
     }
   } else {
     if (isEq) { // a >=s b
-      if (minA >= maxB) return true;
-      if (maxA < minB) return false;
+      if (minA >= maxB)
+        return true;
+      if (maxA < minB)
+        return false;
     } else { // a >s b
-      if (minA > maxB) return true;
-      if (maxA <= minB) return false;
+      if (minA > maxB)
+        return true;
+      if (maxA <= minB)
+        return false;
     }
   }
   return std::nullopt;

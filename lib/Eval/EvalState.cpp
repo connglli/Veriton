@@ -28,13 +28,13 @@ bool isSupportedEvalType(Type ty) {
   if (auto it = dyn_cast<IntegerType>(ety))
     return it.getWidth() <= 64;
   if (isa<FloatType>(ety))
-    return isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
-               Float8E5M2Type, Float8E4M3FNType>(ety);
+    return isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type,
+               Float8E4M3FNType>(ety);
   if (auto pt = dyn_cast<triton::PointerType>(ety)) {
     Type pty = pt.getPointeeType();
     if (isa<FloatType>(pty))
-      return isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
-                 Float8E5M2Type, Float8E4M3FNType>(pty);
+      return isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type,
+                 Float8E4M3FNType>(pty);
     return true;
   }
   return isa<IndexType>(ety);
@@ -118,11 +118,13 @@ static std::optional<CElem> parseAtom(std::string s, Type ty) {
     if (s.rfind("(_ -zero", 0) == 0)
       return CElem{false, fromAPF(llvm::APFloat::getZero(fpSem(ty), true))};
     if (s.rfind("(_ +oo", 0) == 0) {
-      if (isa<Float8E4M3FNType>(ty)) return std::nullopt;
+      if (isa<Float8E4M3FNType>(ty))
+        return std::nullopt;
       return CElem{false, fromAPF(llvm::APFloat::getInf(fpSem(ty), false))};
     }
     if (s.rfind("(_ -oo", 0) == 0) {
-      if (isa<Float8E4M3FNType>(ty)) return std::nullopt;
+      if (isa<Float8E4M3FNType>(ty))
+        return std::nullopt;
       return CElem{false, fromAPF(llvm::APFloat::getInf(fpSem(ty), true))};
     }
     if (s.rfind("(_ NaN", 0) == 0)
@@ -166,15 +168,15 @@ static std::optional<CElem> parseAtom(std::string s, Type ty) {
   return std::nullopt;
 }
 
-std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty,
-                                      std::string *errOut) {
+std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty, std::string *errOut) {
   auto sh = getShapeVec(ty);
   Type ety = getElemType(ty);
   size_t n = numelFromShape(sh);
   if (sh.empty()) {
     auto e = parseAtom(raw, ety);
     if (!e) {
-      if (errOut) *errOut = "Invalid scalar argument value: " + raw;
+      if (errOut)
+        *errOut = "Invalid scalar argument value: " + raw;
       return std::nullopt;
     }
     return CTensor{sh, ety, {*e}};
@@ -182,21 +184,24 @@ std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty,
   CTensor out{sh, ety, {}};
   size_t ta = raw.find_first_not_of(" \t\r\n");
   if (ta == std::string::npos) {
-    if (errOut) *errOut = "Empty tensor argument value";
+    if (errOut)
+      *errOut = "Empty tensor argument value";
     return std::nullopt;
   }
   size_t tb = raw.find_last_not_of(" \t\r\n");
   std::string inner = raw.substr(ta, tb - ta + 1);
   if (inner.front() == '[') {
     if (inner.size() < 2 || inner.back() != ']') {
-      if (errOut) *errOut = "Malformed tensor list (missing closing ']'): " + raw;
+      if (errOut)
+        *errOut = "Malformed tensor list (missing closing ']'): " + raw;
       return std::nullopt;
     }
     inner = inner.substr(1, inner.size() - 2);
   } else {
     auto e = parseAtom(inner, ety);
     if (!e) {
-      if (errOut) *errOut = "Invalid tensor argument value: " + raw;
+      if (errOut)
+        *errOut = "Invalid tensor argument value: " + raw;
       return std::nullopt;
     }
     out.elems.assign(n, *e);
@@ -212,15 +217,18 @@ std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty,
     }
     auto e = parseAtom(cur, ety);
     if (!e) {
-      if (errOut) *errOut = "Invalid tensor element value: " + cur;
+      if (errOut)
+        *errOut = "Invalid tensor element value: " + cur;
       return false;
     }
     out.elems.push_back(*e);
     return true;
   };
   for (char c : inner) {
-    if (c == '(') ++dep;
-    else if (c == ')') --dep;
+    if (c == '(')
+      ++dep;
+    else if (c == ')')
+      --dep;
     if (c == ',' && dep == 0) {
       if (!pushTok())
         return std::nullopt;
@@ -232,12 +240,14 @@ std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty,
   if (!cur.empty() && !pushTok())
     return std::nullopt;
   if (out.elems.empty()) {
-    if (errOut) *errOut = "Empty tensor list argument: " + raw;
+    if (errOut)
+      *errOut = "Empty tensor list argument: " + raw;
     return std::nullopt;
   }
   if (out.elems.size() > n || (!hasEllipsis && out.elems.size() != n)) {
-    if (errOut) *errOut = "Tensor argument length " + std::to_string(out.elems.size()) +
-                          " does not match expected " + std::to_string(n);
+    if (errOut)
+      *errOut = "Tensor argument length " + std::to_string(out.elems.size()) +
+                " does not match expected " + std::to_string(n);
     return std::nullopt;
   }
   while (out.elems.size() < n)
@@ -306,8 +316,7 @@ bool EvalState::hasPendingWrite(int bid) const {
   return false;
 }
 
-static bool flatIndicesOverlap(llvm::ArrayRef<int64_t> a,
-                               llvm::ArrayRef<int64_t> b) {
+static bool flatIndicesOverlap(llvm::ArrayRef<int64_t> a, llvm::ArrayRef<int64_t> b) {
   if (a.empty() || b.empty())
     return false;
   auto [aMinIt, aMaxIt] = std::minmax_element(a.begin(), a.end());
@@ -399,8 +408,6 @@ std::vector<std::string> EvalOpRegistry::supportedOps() const {
   return ops;
 }
 
-std::vector<std::string> getSupportedEvalOps() {
-  return EvalOpRegistry::instance().supportedOps();
-}
+std::vector<std::string> getSupportedEvalOps() { return EvalOpRegistry::instance().supportedOps(); }
 
 } // namespace veriton

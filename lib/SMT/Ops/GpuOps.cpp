@@ -145,8 +145,8 @@ template <> struct OpSMT<triton::gpu::MemDescSubsliceOp> {
       if (out.subviewOffsets[dstDim].isStatic)
         out.subviewOffsets[dstDim] = SymIdx::fromConst(out.subviewOffsets[dstDim].staticVal + off);
       else
-        out.subviewOffsets[dstDim] = SymIdx::fromSym(
-            out.subviewOffsets[dstDim].symVal.bvadd(ec.ctx().bvVal(off, 64)));
+        out.subviewOffsets[dstDim] =
+            SymIdx::fromSym(out.subviewOffsets[dstDim].symVal.bvadd(ec.ctx().bvVal(off, 64)));
     }
     ec.setRes(*o, 0, std::move(out));
     return true;
@@ -225,7 +225,8 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
       ec.st.addUB(active.land(ep.np.lnot()));
       Elem loaded = ec.st.loadBytes(ep.val, nbytes, md.elemType, active);
       if (maskT) {
-        Elem fb = otherT ? otherT->elems[i] : Elem{defaultScalarVal(ctx, md.elemType), ctx.boolVal(true)};
+        Elem fb =
+            otherT ? otherT->elems[i] : Elem{defaultScalarVal(ctx, md.elemType), ctx.boolVal(true)};
         vals.push_back(iteElem(ctx, m, loaded, fb));
       } else {
         vals.push_back(loaded);
@@ -295,7 +296,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMSubSliceOp> {
     if (out.subviewOffsets[dstDim].isStatic)
       out.subviewOffsets[dstDim] = SymIdx::fromConst(out.subviewOffsets[dstDim].staticVal + off);
     else
-      out.subviewOffsets[dstDim] = SymIdx::fromSym(out.subviewOffsets[dstDim].symVal.bvadd(ec.ctx().bvVal(off, 64)));
+      out.subviewOffsets[dstDim] =
+          SymIdx::fromSym(out.subviewOffsets[dstDim].symVal.bvadd(ec.ctx().bvVal(off, 64)));
     ec.setRes(*o, 0, std::move(out));
     return true;
   }
@@ -314,14 +316,16 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
     TensorVal out{getShapeVec(o.getResult().getType()), md.elemType, std::move(elems)};
     if (o.getRed()) {
       int64_t M = out.shape[0], N = out.shape[1];
-      bool isMin = (o.getRedOp() && *o.getRedOp() == triton::nvidia_gpu::TMEMLoadReduceModifier::MIN);
+      bool isMin =
+          (o.getRedOp() && *o.getRedOp() == triton::nvidia_gpu::TMEMLoadReduceModifier::MIN);
       bool doAbs = o.getAbs().value_or(false);
       bool propNaN = o.getNaN().value_or(false);
       TensorVal redOut{getShapeVec(o.getRed().getType()), md.elemType, {}};
       redOut.elems.reserve(static_cast<size_t>(M));
       std::unordered_map<std::vector<Z3_ast>, Elem, AstVecHash> rowCache;
       std::vector<Z3_ast> rowKey;
-      if (M > 1) rowKey.reserve(static_cast<size_t>(2 * N));
+      if (M > 1)
+        rowKey.reserve(static_cast<size_t>(2 * N));
       for (int64_t m = 0; m < M; ++m) {
         if (M > 1) {
           rowKey.clear();
@@ -357,8 +361,7 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
             Z3Expr pickCur = ctx.ite(zeroTie, tieWin, cmp);
             Z3Expr nv = propNaN
                             ? ctx.ite(acc.val.fpIsNaN().lor(cur.val.fpIsNaN()),
-                                      ctx.fpNaN(acc.val.sort()),
-                                      ctx.ite(pickCur, cur.val, acc.val))
+                                      ctx.fpNaN(acc.val.sort()), ctx.ite(pickCur, cur.val, acc.val))
                             : ctx.ite(acc.val.fpIsNaN(), cur.val,
                                       ctx.ite(cur.val.fpIsNaN(), acc.val,
                                               ctx.ite(pickCur, cur.val, acc.val)));
@@ -370,7 +373,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
         }
         if (redIsE4)
           acc = Elem{fpToFP8E4M3FN(ctx, ctx.rne(), acc.val), acc.np};
-        if (M > 1) rowCache.emplace(rowKey, acc);
+        if (M > 1)
+          rowCache.emplace(rowKey, acc);
         redOut.elems.push_back(acc);
       }
       ec.setVal(o.getRed(), std::move(redOut));
@@ -412,9 +416,12 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     const Elem &useDE = std::get<TensorVal>(ec.env[o.getUseD()]).elems[0];
     ec.st.addUB(ec.pathCond.land(predE.np.lnot()));
     Z3Expr active = ec.pathCond.land(predE.val.eq(ctx.bvVal(1, 1)));
-    if (mdA.np) ec.st.addUB(active.land(mdA.np->lnot()));
-    if (mdB.np) ec.st.addUB(active.land(mdB.np->lnot()));
-    if (mdD.np) ec.st.addUB(active.land(mdD.np->lnot()));
+    if (mdA.np)
+      ec.st.addUB(active.land(mdA.np->lnot()));
+    if (mdB.np)
+      ec.st.addUB(active.land(mdB.np->lnot()));
+    if (mdD.np)
+      ec.st.addUB(active.land(mdD.np->lnot()));
     Z3Expr useDBool = useDE.val.eq(ctx.bvVal(1, 1));
 
     auto idxA = ec.st.mem.resolveViewIndices(mdA, ec.st.errorMsg);
@@ -430,12 +437,14 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     int64_t M = mdA.shape[0], K = mdA.shape[1], N = mdB.shape[1];
     Type tyA = o.getAElementType();
     Type tyB = o.getBElementType();
-    if (!tyA) tyA = mdA.elemType;
-    if (!tyB) tyB = mdB.elemType;
+    if (!tyA)
+      tyA = mdA.elemType;
+    if (!tyB)
+      tyB = mdB.elemType;
     bool isFP = isa<FloatType>(mdD.elemType);
     if (isFP) {
-      if (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) ||
-          !mlirScalarToZ3Sort(ctx, tyA) || !mlirScalarToZ3Sort(ctx, tyB)) {
+      if (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) || !mlirScalarToZ3Sort(ctx, tyA) ||
+          !mlirScalarToZ3Sort(ctx, tyB)) {
         ec.st.errorMsg = "Unsupported tc_gen5_mma FP operand element type";
         return false;
       }
@@ -466,7 +475,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
       return true;
     }
 
-    auto convertFPInput = [&](const Elem &e, Type storageTy, Type semTy, const Z3Sort &dstSort) -> Z3Expr {
+    auto convertFPInput = [&](const Elem &e, Type storageTy, Type semTy,
+                              const Z3Sort &dstSort) -> Z3Expr {
       if (isFP8E4M3FN(semTy)) {
         Z3Expr bv = e.val.sort().isBV() ? e.val : elemToBV(ctx, e);
         return fp8E4M3FNToSort(ctx, ctx.rne(), bv, dstSort);
@@ -488,8 +498,9 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
           Z3Expr va = convertFPInput(ea, mdA.elemType, tyA, s);
           Z3Expr vb = convertFPInput(eb, mdB.elemType, tyB, s);
           Z3Expr prod = ctx.fpMul(ctx.rne(), va, vb);
-          acc = (k == 0) ? Elem{prod, ea.np.land(eb.np)}
-                         : Elem{ctx.fpAdd(ctx.rne(), acc.val, prod), acc.np.land(ea.np).land(eb.np)};
+          acc = (k == 0)
+                    ? Elem{prod, ea.np.land(eb.np)}
+                    : Elem{ctx.fpAdd(ctx.rne(), acc.val, prod), acc.np.land(ea.np).land(eb.np)};
         }
         return acc;
       }
@@ -498,12 +509,12 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
       for (int64_t k = 0; k < K; ++k) {
         const Elem &ea = elemsA[static_cast<size_t>(m * K + k)];
         const Elem &eb = elemsB[static_cast<size_t>(k * N + n)];
-        Z3Expr va = (ea.val.bvSize() < bw)
-                        ? (isUnsigned ? ea.val.zext(bw - ea.val.bvSize()) : ea.val.sext(bw - ea.val.bvSize()))
-                        : ea.val;
-        Z3Expr vb = (eb.val.bvSize() < bw)
-                        ? (isUnsigned ? eb.val.zext(bw - eb.val.bvSize()) : eb.val.sext(bw - eb.val.bvSize()))
-                        : eb.val;
+        Z3Expr va = (ea.val.bvSize() < bw) ? (isUnsigned ? ea.val.zext(bw - ea.val.bvSize())
+                                                         : ea.val.sext(bw - ea.val.bvSize()))
+                                           : ea.val;
+        Z3Expr vb = (eb.val.bvSize() < bw) ? (isUnsigned ? eb.val.zext(bw - eb.val.bvSize())
+                                                         : eb.val.sext(bw - eb.val.bvSize()))
+                                           : eb.val;
         acc = Elem{acc.val.bvadd(va.bvmul(vb)), acc.np.land(ea.np).land(eb.np)};
       }
       return acc;

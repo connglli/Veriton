@@ -1,5 +1,6 @@
 #include "veriton/Memory.h"
 
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -8,7 +9,6 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
-#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/APInt.h"
@@ -65,8 +65,8 @@ static std::optional<uint64_t> boundAddPtrOffsetAbs(Value v, unsigned hops = 0) 
       uint64_t me = static_cast<uint64_t>(std::llabs(e));
       return std::max(ms, me);
     }
-    if (isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp,
-            triton::ReshapeOp, triton::TransOp, triton::gpu::ConvertLayoutOp>(def))
+    if (isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp, triton::ReshapeOp,
+            triton::TransOp, triton::gpu::ConvertLayoutOp>(def))
       return boundAddPtrOffsetAbs(def->getOperand(0), hops + 1);
   }
   unsigned obw = mlirScalarBitWidth(getElemType(v.getType()));
@@ -77,10 +77,8 @@ static std::optional<uint64_t> boundAddPtrOffsetAbs(Value v, unsigned hops = 0) 
 
 } // namespace
 
-GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
-                                 bool allowPoisonInput,
-                                 unsigned maxUnroll,
-                                 bool hasPinnedPtrArg) {
+GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPoisonInput,
+                                 unsigned maxUnroll, bool hasPinnedPtrArg) {
   GlobalMemConfig cfg;
   cfg.allowPoisonInput = allowPoisonInput;
   cfg.granularity = 1;
@@ -108,14 +106,19 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
   llvm::SmallPtrSet<Operation *, 8> seenFuncs(funcs.begin(), funcs.end());
   for (size_t idx = 0; idx < allFuncs.size(); ++idx) {
     Operation *fn = allFuncs[idx];
-    if (!fn) continue;
+    if (!fn)
+      continue;
     ModuleOp mod = fn->getParentOfType<ModuleOp>();
-    if (!mod) continue;
+    if (!mod)
+      continue;
     fn->walk([&](Operation *op) {
       StringRef callee;
-      if (auto c = dyn_cast<triton::CallOp>(op)) callee = c.getCallee();
-      else if (auto c = dyn_cast<func::CallOp>(op)) callee = c.getCallee();
-      else return;
+      if (auto c = dyn_cast<triton::CallOp>(op))
+        callee = c.getCallee();
+      else if (auto c = dyn_cast<func::CallOp>(op))
+        callee = c.getCallee();
+      else
+        return;
       // Interprocedural calls (including repeated/recursive calls) may
       // accumulate pointer offsets across frames; keep full 64-bit pointers.
       ptrEscapes = true;
@@ -425,13 +428,11 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs,
   // 2b: Compact pointer bitwidth for non-escaping pointers.
   if (!ptrEscapes && totalPtrElems > 0 && totalPtrElems <= 64) {
     __uint128_t R = maxFuncDisp + 8;
-    __uint128_t req = std::max<__uint128_t>(
-        static_cast<__uint128_t>(4) * totalPtrElems * R +
-            static_cast<__uint128_t>(totalPtrElems) * maxPtrDiv,
-        static_cast<__uint128_t>(2) * R + 1);
-    unsigned minDivBits = static_cast<unsigned>(std::countr_zero(
-                              std::max<uint64_t>(maxPtrDiv, cfg.granularity))) +
-                          6;
+    __uint128_t req = std::max<__uint128_t>(static_cast<__uint128_t>(4) * totalPtrElems * R +
+                                                static_cast<__uint128_t>(totalPtrElems) * maxPtrDiv,
+                                            static_cast<__uint128_t>(2) * R + 1);
+    unsigned minDivBits =
+        static_cast<unsigned>(std::countr_zero(std::max<uint64_t>(maxPtrDiv, cfg.granularity))) + 6;
     unsigned K = std::max(12u, minDivBits);
     while (K < 48 && (static_cast<__uint128_t>(1) << (K - 2)) <= req)
       ++K;

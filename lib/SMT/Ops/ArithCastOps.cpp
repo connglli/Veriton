@@ -10,9 +10,8 @@ namespace veriton {
 
 namespace {
 
-static bool intWidthCastToSMT(Operation &op, ExecContext &ec, bool isUnsigned,
-                              bool nneg = false, bool truncNsw = false,
-                              bool truncNuw = false) {
+static bool intWidthCastToSMT(Operation &op, ExecContext &ec, bool isUnsigned, bool nneg = false,
+                              bool truncNsw = false, bool truncNuw = false) {
   Z3Ctx &ctx = ec.ctx();
   const auto &a = std::get<TensorVal>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
@@ -27,8 +26,10 @@ static bool intWidthCastToSMT(Operation &op, ExecContext &ec, bool isUnsigned,
       v = isUnsigned ? v.zext(dstBW - srcBW) : v.sext(dstBW - srcBW);
     } else if (dstBW < srcBW) {
       v = v.extract(dstBW - 1, 0);
-      if (truncNuw) np = np.land(v.zext(srcBW - dstBW).eq(e.val));
-      if (truncNsw) np = np.land(v.sext(srcBW - dstBW).eq(e.val));
+      if (truncNuw)
+        np = np.land(v.zext(srcBW - dstBW).eq(e.val));
+      if (truncNsw)
+        np = np.land(v.sext(srcBW - dstBW).eq(e.val));
     }
     return Elem{v, np};
   });
@@ -50,11 +51,24 @@ static bool fpWidthCastToSMT(Operation &op, ExecContext &ec, arith::FastMathFlag
   FP8OverflowMode ovMode = FP8OverflowMode::NaN;
   if (rmode) {
     switch (*rmode) {
-    case arith::RoundingMode::toward_zero: rm = ctx.rtz(); ovMode = FP8OverflowMode::SatBoth; break;
-    case arith::RoundingMode::downward: rm = ctx.rtn(); ovMode = FP8OverflowMode::SatPosOnly; break;
-    case arith::RoundingMode::upward: rm = ctx.rtp(); ovMode = FP8OverflowMode::SatNegOnly; break;
-    case arith::RoundingMode::to_nearest_away: rm = ctx.rna(); break;
-    default: rm = ctx.rne(); break;
+    case arith::RoundingMode::toward_zero:
+      rm = ctx.rtz();
+      ovMode = FP8OverflowMode::SatBoth;
+      break;
+    case arith::RoundingMode::downward:
+      rm = ctx.rtn();
+      ovMode = FP8OverflowMode::SatPosOnly;
+      break;
+    case arith::RoundingMode::upward:
+      rm = ctx.rtp();
+      ovMode = FP8OverflowMode::SatNegOnly;
+      break;
+    case arith::RoundingMode::to_nearest_away:
+      rm = ctx.rna();
+      break;
+    default:
+      rm = ctx.rne();
+      break;
     }
   }
   bool srcIsE4 = isFP8E4M3FN(a.elemType);
@@ -80,8 +94,9 @@ static bool fpWidthCastToSMT(Operation &op, ExecContext &ec, arith::FastMathFlag
     Z3Expr np = e.np;
     ec.checkFMF1(op, fmf, srcFP, resFP, np);
     std::optional<Z3Expr> az =
-        hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero())
-               : (e.anyZero ? std::optional<Z3Expr>(resFP.fpIsZero().land(*e.anyZero)) : std::nullopt);
+        hasNsz
+            ? std::optional<Z3Expr>(resFP.fpIsZero())
+            : (e.anyZero ? std::optional<Z3Expr>(resFP.fpIsZero().land(*e.anyZero)) : std::nullopt);
     return Elem{r, np, std::nullopt, az};
   });
   ec.setRes(op, 0, TensorVal{a.shape, dstEt, std::move(elems)});
@@ -119,27 +134,25 @@ static bool fpToIntToSMT(Operation &op, ExecContext &ec, bool isSigned) {
   unsigned dstBW = mlirScalarBitWidth(dstEt);
   bool srcIsE4 = isFP8E4M3FN(a.elemType);
   unsigned maxExp = (srcIsE4 || isa<Float16Type, Float8E5M2Type>(a.elemType)) ? 15u
-                  : isa<BFloat16Type, Float32Type>(a.elemType) ? 127u
-                  : 1023u;
-  unsigned sigBits = srcIsE4 ? 11u
-                   : isa<Float8E5M2Type>(a.elemType) ? 3u
-                   : isa<BFloat16Type>(a.elemType) ? 8u
-                   : isa<Float16Type>(a.elemType) ? 11u
-                   : isa<Float32Type>(a.elemType) ? 24u
-                   : 53u;
+                    : isa<BFloat16Type, Float32Type>(a.elemType)              ? 127u
+                                                                              : 1023u;
+  unsigned sigBits = srcIsE4                           ? 11u
+                     : isa<Float8E5M2Type>(a.elemType) ? 3u
+                     : isa<BFloat16Type>(a.elemType)   ? 8u
+                     : isa<Float16Type>(a.elemType)    ? 11u
+                     : isa<Float32Type>(a.elemType)    ? 24u
+                                                       : 53u;
   auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
     Z3Expr fv = srcIsE4 ? fp8E4M3FNToF16(ctx, e.val) : e.val;
     Z3Sort s = fv.sort();
-    Z3Expr v = isSigned ? ctx.fpToSBV(ctx.rtz(), fv, dstBW)
-                        : ctx.fpToUBV(ctx.rtz(), fv, dstBW);
+    Z3Expr v = isSigned ? ctx.fpToSBV(ctx.rtz(), fv, dstBW) : ctx.fpToUBV(ctx.rtz(), fv, dstBW);
     Z3Expr inRng = fv.fpIsNaN().lnot().land(fv.fpIsInf().lnot());
     if (isSigned) {
       unsigned expBits = dstBW - 1;
       if (expBits <= maxExp) {
         double p = std::ldexp(1.0, static_cast<int>(expBits));
-        Z3Expr loOk = (expBits < sigBits)
-                          ? fv.fpGt(ctx.fpFromDouble(-p - 1.0, s))
-                          : fv.fpGeq(ctx.fpFromDouble(-p, s));
+        Z3Expr loOk = (expBits < sigBits) ? fv.fpGt(ctx.fpFromDouble(-p - 1.0, s))
+                                          : fv.fpGeq(ctx.fpFromDouble(-p, s));
         inRng = inRng.land(loOk).land(fv.fpLt(ctx.fpFromDouble(p, s)));
       }
     } else {

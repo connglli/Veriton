@@ -11,22 +11,38 @@ namespace {
 static Z3Expr evalCmpF(Z3Ctx &ctx, arith::CmpFPredicate pred, const Z3Expr &a, const Z3Expr &b) {
   Z3Expr nan = a.fpIsNaN().lor(b.fpIsNaN());
   switch (pred) {
-  case arith::CmpFPredicate::AlwaysFalse: return ctx.boolVal(false);
-  case arith::CmpFPredicate::AlwaysTrue: return ctx.boolVal(true);
-  case arith::CmpFPredicate::ORD: return nan.lnot();
-  case arith::CmpFPredicate::UNO: return nan;
-  case arith::CmpFPredicate::OEQ: return a.fpEq(b);
-  case arith::CmpFPredicate::OGT: return a.fpGt(b);
-  case arith::CmpFPredicate::OGE: return a.fpGeq(b);
-  case arith::CmpFPredicate::OLT: return a.fpLt(b);
-  case arith::CmpFPredicate::OLE: return a.fpLeq(b);
-  case arith::CmpFPredicate::ONE: return nan.lnot().land(a.fpEq(b).lnot());
-  case arith::CmpFPredicate::UEQ: return nan.lor(a.fpEq(b));
-  case arith::CmpFPredicate::UGT: return nan.lor(a.fpGt(b));
-  case arith::CmpFPredicate::UGE: return nan.lor(a.fpGeq(b));
-  case arith::CmpFPredicate::ULT: return nan.lor(a.fpLt(b));
-  case arith::CmpFPredicate::ULE: return nan.lor(a.fpLeq(b));
-  case arith::CmpFPredicate::UNE: return nan.lor(a.fpEq(b).lnot());
+  case arith::CmpFPredicate::AlwaysFalse:
+    return ctx.boolVal(false);
+  case arith::CmpFPredicate::AlwaysTrue:
+    return ctx.boolVal(true);
+  case arith::CmpFPredicate::ORD:
+    return nan.lnot();
+  case arith::CmpFPredicate::UNO:
+    return nan;
+  case arith::CmpFPredicate::OEQ:
+    return a.fpEq(b);
+  case arith::CmpFPredicate::OGT:
+    return a.fpGt(b);
+  case arith::CmpFPredicate::OGE:
+    return a.fpGeq(b);
+  case arith::CmpFPredicate::OLT:
+    return a.fpLt(b);
+  case arith::CmpFPredicate::OLE:
+    return a.fpLeq(b);
+  case arith::CmpFPredicate::ONE:
+    return nan.lnot().land(a.fpEq(b).lnot());
+  case arith::CmpFPredicate::UEQ:
+    return nan.lor(a.fpEq(b));
+  case arith::CmpFPredicate::UGT:
+    return nan.lor(a.fpGt(b));
+  case arith::CmpFPredicate::UGE:
+    return nan.lor(a.fpGeq(b));
+  case arith::CmpFPredicate::ULT:
+    return nan.lor(a.fpLt(b));
+  case arith::CmpFPredicate::ULE:
+    return nan.lor(a.fpLeq(b));
+  case arith::CmpFPredicate::UNE:
+    return nan.lor(a.fpEq(b).lnot());
   }
   llvm_unreachable("unhandled CmpFPredicate");
 }
@@ -54,87 +70,98 @@ template <> struct OpSMT<arith::SubFOp> {
 template <> struct OpSMT<arith::MulFOp> {
   static bool toSMT(arith::MulFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPBinOp(*o, o.getFastmath(), [&](const Z3Expr &x, const Z3Expr &y) {
-      return ctx.fpMul(ctx.rne(), x, y);
-    }, ExecContext::FPBinKind::Mul);
+    return ec.runFPBinOp(
+        *o, o.getFastmath(),
+        [&](const Z3Expr &x, const Z3Expr &y) { return ctx.fpMul(ctx.rne(), x, y); },
+        ExecContext::FPBinKind::Mul);
   }
 };
 
 template <> struct OpSMT<arith::DivFOp> {
   static bool toSMT(arith::DivFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPBinOp(*o, o.getFastmath(), [&](const Z3Expr &x, const Z3Expr &y) {
-      return ctx.fpDiv(ctx.rne(), x, y);
-    }, ExecContext::FPBinKind::Div);
+    return ec.runFPBinOp(
+        *o, o.getFastmath(),
+        [&](const Z3Expr &x, const Z3Expr &y) { return ctx.fpDiv(ctx.rne(), x, y); },
+        ExecContext::FPBinKind::Div);
   }
 };
 
 template <> struct OpSMT<arith::RemFOp> {
   static bool toSMT(arith::RemFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPBinOp(*o, o.getFastmath(), [&](const Z3Expr &a, const Z3Expr &b) {
-      Z3Sort s = a.sort();
-      Z3Expr rhs = b.fpAbs();
-      Z3Expr rem = a.fpAbs().fpRem(rhs);
-      Z3Expr adj = ctx.ite(rem.fpIsNeg(), ctx.fpAdd(ctx.rne(), rem, rhs), rem);
-      Z3Expr aBV = a.fpToIEEEBV();
-      Z3Expr adjBV = adj.fpToIEEEBV();
-      unsigned bw = aBV.bvSize();
-      Z3Expr signedRes = ctx.fpFromBV(
-          aBV.extract(bw - 1, bw - 1).concat(adjBV.extract(bw - 2, 0)), s);
-      Z3Expr invalid = a.fpIsNaN().lor(b.fpIsNaN()).lor(a.fpIsInf()).lor(b.fpIsZero());
-      return ctx.ite(invalid, ctx.fpNaN(s), ctx.ite(b.fpIsInf(), a, signedRes));
-    }, ExecContext::FPBinKind::Rem);
+    return ec.runFPBinOp(
+        *o, o.getFastmath(),
+        [&](const Z3Expr &a, const Z3Expr &b) {
+          Z3Sort s = a.sort();
+          Z3Expr rhs = b.fpAbs();
+          Z3Expr rem = a.fpAbs().fpRem(rhs);
+          Z3Expr adj = ctx.ite(rem.fpIsNeg(), ctx.fpAdd(ctx.rne(), rem, rhs), rem);
+          Z3Expr aBV = a.fpToIEEEBV();
+          Z3Expr adjBV = adj.fpToIEEEBV();
+          unsigned bw = aBV.bvSize();
+          Z3Expr signedRes =
+              ctx.fpFromBV(aBV.extract(bw - 1, bw - 1).concat(adjBV.extract(bw - 2, 0)), s);
+          Z3Expr invalid = a.fpIsNaN().lor(b.fpIsNaN()).lor(a.fpIsInf()).lor(b.fpIsZero());
+          return ctx.ite(invalid, ctx.fpNaN(s), ctx.ite(b.fpIsInf(), a, signedRes));
+        },
+        ExecContext::FPBinKind::Rem);
   }
 };
 
 template <> struct OpSMT<arith::MinimumFOp> {
   static bool toSMT(arith::MinimumFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPMinMaxOp(*o, o.getFastmath(), /*isMin=*/true, [&](const Z3Expr &x, const Z3Expr &y) {
-      Z3Sort s = x.sort();
-      Z3Expr isNan = x.fpIsNaN().lor(y.fpIsNaN());
-      Z3Expr negZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsNeg().lor(y.fpIsNeg()));
-      return ctx.ite(isNan, ctx.fpNaN(s), ctx.ite(negZ, ctx.fpZero(s, true), ctx.ite(x.fpLt(y), x, y)));
-    });
+    return ec.runFPMinMaxOp(
+        *o, o.getFastmath(), /*isMin=*/true, [&](const Z3Expr &x, const Z3Expr &y) {
+          Z3Sort s = x.sort();
+          Z3Expr isNan = x.fpIsNaN().lor(y.fpIsNaN());
+          Z3Expr negZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsNeg().lor(y.fpIsNeg()));
+          return ctx.ite(isNan, ctx.fpNaN(s),
+                         ctx.ite(negZ, ctx.fpZero(s, true), ctx.ite(x.fpLt(y), x, y)));
+        });
   }
 };
 
 template <> struct OpSMT<arith::MaximumFOp> {
   static bool toSMT(arith::MaximumFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPMinMaxOp(*o, o.getFastmath(), /*isMin=*/false, [&](const Z3Expr &x, const Z3Expr &y) {
-      Z3Sort s = x.sort();
-      Z3Expr isNan = x.fpIsNaN().lor(y.fpIsNaN());
-      Z3Expr posZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsPos().lor(y.fpIsPos()));
-      return ctx.ite(isNan, ctx.fpNaN(s), ctx.ite(posZ, ctx.fpZero(s, false), ctx.ite(x.fpGt(y), x, y)));
-    });
+    return ec.runFPMinMaxOp(
+        *o, o.getFastmath(), /*isMin=*/false, [&](const Z3Expr &x, const Z3Expr &y) {
+          Z3Sort s = x.sort();
+          Z3Expr isNan = x.fpIsNaN().lor(y.fpIsNaN());
+          Z3Expr posZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsPos().lor(y.fpIsPos()));
+          return ctx.ite(isNan, ctx.fpNaN(s),
+                         ctx.ite(posZ, ctx.fpZero(s, false), ctx.ite(x.fpGt(y), x, y)));
+        });
   }
 };
 
 template <> struct OpSMT<arith::MinNumFOp> {
   static bool toSMT(arith::MinNumFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPMinMaxOp(*o, o.getFastmath(), /*isMin=*/true, [&](const Z3Expr &x, const Z3Expr &y) {
-      Z3Sort s = x.sort();
-      Z3Expr negZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsNeg().lor(y.fpIsNeg()));
-      return ctx.ite(x.fpIsNaN(), y,
-                     ctx.ite(y.fpIsNaN(), x,
-                             ctx.ite(negZ, ctx.fpZero(s, true), ctx.ite(x.fpLt(y), x, y))));
-    });
+    return ec.runFPMinMaxOp(
+        *o, o.getFastmath(), /*isMin=*/true, [&](const Z3Expr &x, const Z3Expr &y) {
+          Z3Sort s = x.sort();
+          Z3Expr negZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsNeg().lor(y.fpIsNeg()));
+          return ctx.ite(x.fpIsNaN(), y,
+                         ctx.ite(y.fpIsNaN(), x,
+                                 ctx.ite(negZ, ctx.fpZero(s, true), ctx.ite(x.fpLt(y), x, y))));
+        });
   }
 };
 
 template <> struct OpSMT<arith::MaxNumFOp> {
   static bool toSMT(arith::MaxNumFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPMinMaxOp(*o, o.getFastmath(), /*isMin=*/false, [&](const Z3Expr &x, const Z3Expr &y) {
-      Z3Sort s = x.sort();
-      Z3Expr posZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsPos().lor(y.fpIsPos()));
-      return ctx.ite(x.fpIsNaN(), y,
-                     ctx.ite(y.fpIsNaN(), x,
-                             ctx.ite(posZ, ctx.fpZero(s, false), ctx.ite(x.fpGt(y), x, y))));
-    });
+    return ec.runFPMinMaxOp(
+        *o, o.getFastmath(), /*isMin=*/false, [&](const Z3Expr &x, const Z3Expr &y) {
+          Z3Sort s = x.sort();
+          Z3Expr posZ = x.fpIsZero().land(y.fpIsZero()).land(x.fpIsPos().lor(y.fpIsPos()));
+          return ctx.ite(x.fpIsNaN(), y,
+                         ctx.ite(y.fpIsNaN(), x,
+                                 ctx.ite(posZ, ctx.fpZero(s, false), ctx.ite(x.fpGt(y), x, y))));
+        });
   }
 };
 
@@ -149,7 +176,8 @@ template <> struct OpSMT<arith::NegFOp> {
         Z3Expr r = e.val.bvxor(ctx.bvVal(0x80, 8));
         Z3Expr np = e.np;
         ec.checkFMF1(*o, fmf, fp8E4M3FNToF16(ctx, e.val), fp8E4M3FNToF16(ctx, r), np);
-        std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : e.anyZero;
+        std::optional<Z3Expr> az =
+            hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : e.anyZero;
         return Elem{r, np, std::nullopt, az};
       });
       ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});

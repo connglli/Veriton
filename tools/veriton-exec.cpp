@@ -2,8 +2,8 @@
 // Symbolically executes each function to check definedness, UB reachability, and return poison,
 // reporting concrete Z3 witnesses and counterexamples.
 
-#include "veriton/Common.h"
 #include "RegisterTritonDialects.h"
+#include "veriton/Common.h"
 #include "veriton/Verifier.h"
 
 #include "mlir/IR/BuiltinOps.h"
@@ -21,44 +21,45 @@ using namespace mlir;
 
 static llvm::cl::OptionCategory VeritonExecCategory("Veriton-Exec Options");
 
-static llvm::cl::opt<std::string> InputFile(
-    llvm::cl::Positional, llvm::cl::desc("<input .mlir file>"),
-    llvm::cl::init(""), llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<std::string> InputFile(llvm::cl::Positional,
+                                            llvm::cl::desc("<input .mlir file>"),
+                                            llvm::cl::init(""), llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::opt<std::string> FuncArg(
-    "func", llvm::cl::desc("Execute only the named function"),
-    llvm::cl::init(""), llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<std::string> FuncArg("func", llvm::cl::desc("Execute only the named function"),
+                                          llvm::cl::init(""), llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::list<std::string> ArgVals(
-    "arg", llvm::cl::desc("Pin input argument to concrete value: <idx>=<val>"),
-    llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::list<std::string>
+    ArgVals("arg", llvm::cl::desc("Pin input argument to concrete value: <idx>=<val>"),
+            llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::opt<unsigned> UnrollArg(
-    "unroll", llvm::cl::desc("Maximum loop unroll depth"),
-    llvm::cl::init(8), llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<unsigned> UnrollArg("unroll", llvm::cl::desc("Maximum loop unroll depth"),
+                                         llvm::cl::init(8), llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::opt<unsigned> TimeoutArg(
-    "timeout", llvm::cl::desc("Z3 solver timeout in ms"),
-    llvm::cl::init(15000), llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<unsigned> TimeoutArg("timeout", llvm::cl::desc("Z3 solver timeout in ms"),
+                                          llvm::cl::init(15000),
+                                          llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::opt<bool> AllowPoisonInput(
-    "allow-poison-input", llvm::cl::desc("Allow poison values on function inputs"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<bool>
+    AllowPoisonInput("allow-poison-input", llvm::cl::desc("Allow poison values on function inputs"),
+                     llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::opt<bool> CheckUB(
-    "check-ub", llvm::cl::desc("Exit with code 1 if UB is reachable on any input"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<bool>
+    CheckUB("check-ub", llvm::cl::desc("Exit with code 1 if UB is reachable on any input"),
+            llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::opt<bool> CheckPoison(
-    "check-poison", llvm::cl::desc("Exit with code 1 if any non-UB execution returns poison"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<bool>
+    CheckPoison("check-poison",
+                llvm::cl::desc("Exit with code 1 if any non-UB execution returns poison"),
+                llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::opt<bool> CexFull(
-    "cex-full", llvm::cl::desc("Print full tensor witnesses without truncating at 8 elements"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<bool>
+    CexFull("cex-full",
+            llvm::cl::desc("Print full tensor witnesses without truncating at 8 elements"),
+            llvm::cl::init(false), llvm::cl::cat(VeritonExecCategory));
 
 static void printModel(const std::string &header, const std::map<std::string, std::string> &m) {
-  if (m.empty()) return;
+  if (m.empty())
+    return;
   llvm::outs() << header << ":\n";
   for (const auto &[k, v] : m)
     llvm::outs() << "  " << k << " = " << v << "\n";
@@ -137,7 +138,8 @@ int main(int argc, char **argv) {
       llvm::outs() << "Status: UB reachable\n";
       printModel("UB counterexample", r.ubCounterexample);
       printModel("Sample defined execution", r.definedExample);
-      if (CheckUB) anyFail = true;
+      if (CheckUB)
+        anyFail = true;
       break;
     case veriton::ExecOutcome::AlwaysUB:
       llvm::outs() << "Status: Always UB\n";
@@ -157,7 +159,8 @@ int main(int argc, char **argv) {
       if (r.poisonReturnReachable) {
         llvm::outs() << "Return poison: reachable\n";
         printModel("Poison return counterexample", r.poisonCounterexample);
-        if (CheckPoison) anyFail = true;
+        if (CheckPoison)
+          anyFail = true;
       } else if (r.outcome != veriton::ExecOutcome::Unknown &&
                  r.outcome != veriton::ExecOutcome::Error) {
         llvm::outs() << "Return poison: unreachable\n";
@@ -165,6 +168,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (anyErr) return 2;
+  if (anyErr)
+    return 2;
   return anyFail ? 1 : 0;
 }

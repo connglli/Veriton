@@ -17,17 +17,18 @@ template <> struct OpSMT<triton::AnnotateOp> {
 template <> struct OpSMT<triton::ClMulOp> {
   static bool toSMT(triton::ClMulOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runIntBinOp(*o, [&](const Z3Expr &x, const Z3Expr &y, bool, bool, Z3Expr &, Z3Expr &) {
-      unsigned bw = x.bvSize();
-      Z3Expr zero = ctx.bvVal(0, bw);
-      Z3Expr acc = zero;
-      for (unsigned k = 0; k < bw; ++k) {
-        Z3Expr bit = y.extract(k, k).eq(ctx.bvVal(1, 1));
-        Z3Expr shifted = (k == 0) ? x : x.bvshl(ctx.bvVal(k, bw));
-        acc = acc.bvxor(ctx.ite(bit, shifted, zero));
-      }
-      return acc;
-    });
+    return ec.runIntBinOp(*o,
+                          [&](const Z3Expr &x, const Z3Expr &y, bool, bool, Z3Expr &, Z3Expr &) {
+                            unsigned bw = x.bvSize();
+                            Z3Expr zero = ctx.bvVal(0, bw);
+                            Z3Expr acc = zero;
+                            for (unsigned k = 0; k < bw; ++k) {
+                              Z3Expr bit = y.extract(k, k).eq(ctx.bvVal(1, 1));
+                              Z3Expr shifted = (k == 0) ? x : x.bvshl(ctx.bvVal(k, bw));
+                              acc = acc.bvxor(ctx.ite(bit, shifted, zero));
+                            }
+                            return acc;
+                          });
   }
 };
 
@@ -43,9 +44,10 @@ template <> struct OpSMT<triton::MulhiUIOp> {
 template <> struct OpSMT<triton::PreciseDivFOp> {
   static bool toSMT(triton::PreciseDivFOp o, ExecContext &ec) {
     Z3Ctx &ctx = ec.ctx();
-    return ec.runFPBinOp(*o, arith::FastMathFlags::none,
-                         [&](const Z3Expr &x, const Z3Expr &y) { return ctx.fpDiv(ctx.rne(), x, y); },
-                         ExecContext::FPBinKind::Div);
+    return ec.runFPBinOp(
+        *o, arith::FastMathFlags::none,
+        [&](const Z3Expr &x, const Z3Expr &y) { return ctx.fpDiv(ctx.rne(), x, y); },
+        ExecContext::FPBinKind::Div);
   }
 };
 
@@ -60,7 +62,8 @@ template <> struct OpSMT<triton::PreciseSqrtOp> {
         Z3Expr fv = fp8E4M3FNToSort(ctx, ctx.rne(), e.val, f32);
         Z3Expr r = fpToFP8E4M3FN(ctx, ctx.rne(), ctx.fpSqrt(ctx.rne(), fv));
         std::optional<Z3Expr> az =
-            e.anyZero ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r).land(*e.anyZero)) : std::nullopt;
+            e.anyZero ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r).land(*e.anyZero))
+                      : std::nullopt;
         return Elem{r, e.np, std::nullopt, az};
       }
       Z3Expr r = ctx.fpSqrt(ctx.rne(), e.val);
@@ -175,8 +178,8 @@ template <> struct OpSMT<triton::AddPtrOp> {
     unsigned pbw = ec.st.mem.ptrBits();
     auto elems = mapBinaryElems(ptrT.elems, offT.elems, [&](const Elem &ep, const Elem &eo) {
       unsigned obw = eo.val.bvSize();
-      Z3Expr oPtr = (obw < pbw) ? eo.val.sext(pbw - obw)
-                                : (obw > pbw ? eo.val.extract(pbw - 1, 0) : eo.val);
+      Z3Expr oPtr =
+          (obw < pbw) ? eo.val.sext(pbw - obw) : (obw > pbw ? eo.val.extract(pbw - 1, 0) : eo.val);
       return Elem{ep.val.bvadd(oPtr.bvmul(ctx.bvVal(elemBytes, pbw))), ep.np.land(eo.np)};
     });
     ec.setRes(*o, 0, TensorVal{ptrT.shape, ptrT.elemType, std::move(elems)});
@@ -192,33 +195,34 @@ template <> struct OpSMT<triton::ClampFOp> {
     const auto &hit = std::get<TensorVal>(ec.env[o.getMax()]);
     bool propNan = (o.getPropagateNan() == triton::PropagateNan::ALL);
     bool isE4 = isFP8E4M3FN(xt.elemType);
-    auto elems = mapTernaryElems(xt.elems, lot.elems, hit.elems, false,
-                                 [&](const Elem &ex, const Elem &elo, const Elem &ehi) {
-      if ((ex.anyZero && !ex.anyZero->isFalse()) ||
-          (elo.anyZero && !elo.anyZero->isFalse()) ||
-          (ehi.anyZero && !ehi.anyZero->isFalse()))
-        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
-      Z3Expr vx = isE4 ? fp8E4M3FNToF16(ctx, ex.val) : ex.val;
-      Z3Expr vlo = isE4 ? fp8E4M3FNToF16(ctx, elo.val) : elo.val;
-      Z3Expr vhi = isE4 ? fp8E4M3FNToF16(ctx, ehi.val) : ehi.val;
-      Z3Sort s = vx.sort();
-      auto fpMax = [&](const Z3Expr &a, const Z3Expr &b) {
-        Z3Expr posZ = a.fpIsZero().land(b.fpIsZero()).land(a.fpIsPos().lor(b.fpIsPos()));
-        Z3Expr ord = ctx.ite(posZ, ctx.fpZero(s, false), ctx.ite(a.fpGt(b), a, b));
-        if (propNan)
-          return ctx.ite(a.fpIsNaN().lor(b.fpIsNaN()), ctx.fpNaN(s), ord);
-        return ctx.ite(a.fpIsNaN(), b, ctx.ite(b.fpIsNaN(), a, ord));
-      };
-      auto fpMin = [&](const Z3Expr &a, const Z3Expr &b) {
-        Z3Expr negZ = a.fpIsZero().land(b.fpIsZero()).land(a.fpIsNeg().lor(b.fpIsNeg()));
-        Z3Expr ord = ctx.ite(negZ, ctx.fpZero(s, true), ctx.ite(a.fpLt(b), a, b));
-        if (propNan)
-          return ctx.ite(a.fpIsNaN().lor(b.fpIsNaN()), ctx.fpNaN(s), ord);
-        return ctx.ite(a.fpIsNaN(), b, ctx.ite(b.fpIsNaN(), a, ord));
-      };
-      Z3Expr res = fpMin(fpMax(vx, vlo), vhi);
-      return Elem{isE4 ? fpToFP8E4M3FN(ctx, ctx.rne(), res) : res, ex.np.land(elo.np).land(ehi.np)};
-    });
+    auto elems = mapTernaryElems(
+        xt.elems, lot.elems, hit.elems, false,
+        [&](const Elem &ex, const Elem &elo, const Elem &ehi) {
+          if ((ex.anyZero && !ex.anyZero->isFalse()) || (elo.anyZero && !elo.anyZero->isFalse()) ||
+              (ehi.anyZero && !ehi.anyZero->isFalse()))
+            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+          Z3Expr vx = isE4 ? fp8E4M3FNToF16(ctx, ex.val) : ex.val;
+          Z3Expr vlo = isE4 ? fp8E4M3FNToF16(ctx, elo.val) : elo.val;
+          Z3Expr vhi = isE4 ? fp8E4M3FNToF16(ctx, ehi.val) : ehi.val;
+          Z3Sort s = vx.sort();
+          auto fpMax = [&](const Z3Expr &a, const Z3Expr &b) {
+            Z3Expr posZ = a.fpIsZero().land(b.fpIsZero()).land(a.fpIsPos().lor(b.fpIsPos()));
+            Z3Expr ord = ctx.ite(posZ, ctx.fpZero(s, false), ctx.ite(a.fpGt(b), a, b));
+            if (propNan)
+              return ctx.ite(a.fpIsNaN().lor(b.fpIsNaN()), ctx.fpNaN(s), ord);
+            return ctx.ite(a.fpIsNaN(), b, ctx.ite(b.fpIsNaN(), a, ord));
+          };
+          auto fpMin = [&](const Z3Expr &a, const Z3Expr &b) {
+            Z3Expr negZ = a.fpIsZero().land(b.fpIsZero()).land(a.fpIsNeg().lor(b.fpIsNeg()));
+            Z3Expr ord = ctx.ite(negZ, ctx.fpZero(s, true), ctx.ite(a.fpLt(b), a, b));
+            if (propNan)
+              return ctx.ite(a.fpIsNaN().lor(b.fpIsNaN()), ctx.fpNaN(s), ord);
+            return ctx.ite(a.fpIsNaN(), b, ctx.ite(b.fpIsNaN(), a, ord));
+          };
+          Z3Expr res = fpMin(fpMax(vx, vlo), vhi);
+          return Elem{isE4 ? fpToFP8E4M3FN(ctx, ctx.rne(), res) : res,
+                      ex.np.land(elo.np).land(ehi.np)};
+        });
     ec.setRes(*o, 0, TensorVal{xt.shape, xt.elemType, std::move(elems)});
     return true;
   }
@@ -243,7 +247,9 @@ template <> struct OpSMT<triton::MakeRangeOp> {
 template <> struct OpSMT<triton::GetProgramIdOp> {
   static bool toSMT(triton::GetProgramIdOp o, ExecContext &ec) {
     unsigned ax = static_cast<unsigned>(o.getAxis());
-    ec.setRes(*o, 0, TensorVal{{}, o.getType(), {Elem{ec.st.shared().progId[ax], ec.ctx().boolVal(true)}}});
+    ec.setRes(
+        *o, 0,
+        TensorVal{{}, o.getType(), {Elem{ec.st.shared().progId[ax], ec.ctx().boolVal(true)}}});
     return true;
   }
 };
@@ -251,7 +257,9 @@ template <> struct OpSMT<triton::GetProgramIdOp> {
 template <> struct OpSMT<triton::GetNumProgramsOp> {
   static bool toSMT(triton::GetNumProgramsOp o, ExecContext &ec) {
     unsigned ax = static_cast<unsigned>(o.getAxis());
-    ec.setRes(*o, 0, TensorVal{{}, o.getType(), {Elem{ec.st.shared().numProgs[ax], ec.ctx().boolVal(true)}}});
+    ec.setRes(
+        *o, 0,
+        TensorVal{{}, o.getType(), {Elem{ec.st.shared().numProgs[ax], ec.ctx().boolVal(true)}}});
     return true;
   }
 };

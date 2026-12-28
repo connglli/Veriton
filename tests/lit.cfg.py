@@ -1,4 +1,5 @@
 """LLVM lit configuration for Veriton (portable, zero hardcoded machine paths)."""
+
 import os
 import shutil
 import subprocess
@@ -11,8 +12,8 @@ sys.path.insert(0, tests_dir)
 from veriton_lit import VeritonTestFormat
 
 build_dir = os.environ.get(
-    "VERITON_BUILD_DIR",
-    getattr(config, "veriton_build_dir", os.path.join(repo_root, "build")),
+  "VERITON_BUILD_DIR",
+  getattr(config, "veriton_build_dir", os.path.join(repo_root, "build")),
 )
 
 veriton_tv = os.path.join(build_dir, "veriton-tv")
@@ -20,15 +21,15 @@ veriton_exec = os.path.join(build_dir, "veriton-exec")
 veriton_eval = os.path.join(build_dir, "veriton-eval")
 triton_exec_bin = os.path.join(build_dir, "triton-exec")
 if not os.path.exists(triton_exec_bin):
-    triton_exec_bin = os.path.join(repo_root, "tools", "triton_exec.py")
+  triton_exec_bin = os.path.join(repo_root, "tools", "triton_exec.py")
 
 filecheck = os.environ.get("FILECHECK", getattr(config, "filecheck_exe", ""))
 if not filecheck:
-    filecheck = shutil.which("FileCheck") or ""
+  filecheck = shutil.which("FileCheck") or ""
 
 config.name = "Veriton"
 config.test_format = VeritonTestFormat(
-    veriton_tv=veriton_tv, veriton_exec=veriton_exec, veriton_eval=veriton_eval
+  veriton_tv=veriton_tv, veriton_exec=veriton_exec, veriton_eval=veriton_eval
 )
 config.suffixes = [".mlir", ".test"]
 config.excludes = ["lit.cfg.py", "veriton_lit.py", "run_tests.sh"]
@@ -40,25 +41,37 @@ config.substitutions.append(("%veriton-exec", veriton_exec))
 config.substitutions.append(("%veriton-eval", veriton_eval))
 config.substitutions.append(("%triton-exec", f"{sys.executable} {triton_exec_bin}"))
 if filecheck:
-    config.substitutions.append(("%FileCheck", filecheck))
-    config.available_features.add("filecheck")
+  config.substitutions.append(("%FileCheck", filecheck))
+  config.available_features.add("filecheck")
 
 # Probe optional Triton Python & CUDA GPU availability for oracle tests.
 try:
-    _triton_ok = subprocess.run(
-        [sys.executable, "-c", "import triton; assert hasattr(triton, 'compile')"],
-        cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-    ).returncode == 0
+  _triton_ok = (
+    subprocess.run(
+      [sys.executable, "-c", "import triton; assert hasattr(triton, 'compile')"],
+      cwd=repo_root,
+      stdout=subprocess.DEVNULL,
+      stderr=subprocess.DEVNULL,
+      timeout=5,
+    ).returncode
+    == 0
+  )
 except Exception:
-    _triton_ok = False
+  _triton_ok = False
 if _triton_ok:
-    config.available_features.add("triton-python")
-    try:
-        _gpu_ok = subprocess.run(
-            [sys.executable, triton_exec_bin, "--check-gpu"],
-            cwd=repo_root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-        ).returncode == 0
-    except Exception:
-        _gpu_ok = False
-    if _gpu_ok:
-        config.available_features.add("triton-gpu")
+  config.available_features.add("triton-python")
+  try:
+    _gpu_ok = (
+      subprocess.run(
+        [sys.executable, triton_exec_bin, "--check-gpu"],
+        cwd=repo_root,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=5,
+      ).returncode
+      == 0
+    )
+  except Exception:
+    _gpu_ok = False
+  if _gpu_ok:
+    config.available_features.add("triton-gpu")

@@ -22,8 +22,7 @@ std::string jsonEscape(llvm::StringRef s);
 // Shared zero-Z3 MLIR / CLI utilities (used by veriton-tv, veriton-exec, veriton-eval)
 //===----------------------------------------------------------------------===//
 
-mlir::OwningOpRef<mlir::ModuleOp> parseMLIRFile(mlir::MLIRContext &ctx,
-                                                llvm::StringRef path,
+mlir::OwningOpRef<mlir::ModuleOp> parseMLIRFile(mlir::MLIRContext &ctx, llvm::StringRef path,
                                                 std::string &errOut);
 
 mlir::Operation *findFuncByName(mlir::ModuleOp mod, llvm::StringRef name);
@@ -34,13 +33,11 @@ listDefinedFuncs(mlir::ModuleOp mod, llvm::StringRef filter = "");
 // Runs an MLIR pass pipeline on `mod` (stripping an outer `builtin.module(...)`
 // wrapper if present) and verifies the resulting module.
 // Returns true iff pipeline ran and MLIR verification succeeded.
-bool runPassPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mod,
-                     llvm::StringRef pipeline, std::string &errOut,
-                     bool &verifierFailed);
+bool runPassPipeline(mlir::MLIRContext &ctx, mlir::ModuleOp mod, llvm::StringRef pipeline,
+                     std::string &errOut, bool &verifierFailed);
 
 // Parses `--arg=<idx>=<val>` entries into a map.
-bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs,
-                         std::map<unsigned, std::string> &out,
+bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs, std::map<unsigned, std::string> &out,
                          std::string &errOut);
 
 // Exception-free numeric parsers (safe under -fno-exceptions).
@@ -61,8 +58,7 @@ bool numelFromShapeChecked(llvm::ArrayRef<int64_t> shape, size_t &out,
                            size_t limit = kMaxTensorElements);
 void coordsFromFlat(size_t flat, llvm::ArrayRef<int64_t> shape,
                     llvm::SmallVectorImpl<int64_t> &coords);
-size_t flatFromCoords(llvm::ArrayRef<int64_t> coords,
-                      llvm::ArrayRef<int64_t> shape);
+size_t flatFromCoords(llvm::ArrayRef<int64_t> coords, llvm::ArrayRef<int64_t> shape);
 unsigned mlirScalarBitWidth(mlir::Type ty);
 unsigned mlirScalarByteWidth(mlir::Type ty);
 

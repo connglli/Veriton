@@ -51,8 +51,8 @@ static TacticRef andThen(Z3_context c, const TacticRef &a, const TacticRef &b) {
   return TacticRef(c, Z3_tactic_and_then(c, a.t, b.t));
 }
 
-static TacticRef condTactic(Z3_context c, const ProbeRef &p,
-                            const TacticRef &t1, const TacticRef &t2) {
+static TacticRef condTactic(Z3_context c, const ProbeRef &p, const TacticRef &t1,
+                            const TacticRef &t2) {
   return TacticRef(c, Z3_tactic_cond(c, p.p, t1.t, t2.t));
 }
 
@@ -165,7 +165,8 @@ Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
     for (Z3_ast a : args)
       dom.push_back(Z3_get_sort(c, a));
     Z3_symbol sym = Z3_mk_string_symbol(c, ("uf_abs_" + std::to_string(ufTable.size())).c_str());
-    Z3_func_decl d = Z3_mk_func_decl(c, sym, static_cast<unsigned>(dom.size()), dom.data(), retSort);
+    Z3_func_decl d =
+        Z3_mk_func_decl(c, sym, static_cast<unsigned>(dom.size()), dom.data(), retSort);
     ufTable.emplace_back(std::move(key), d);
     return d;
   };
@@ -191,9 +192,8 @@ Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
         changed = true;
     }
 
-    bool isHeavyFP = (dk == Z3_OP_FPA_ADD || dk == Z3_OP_FPA_SUB ||
-                      dk == Z3_OP_FPA_MUL || dk == Z3_OP_FPA_DIV ||
-                      dk == Z3_OP_FPA_FMA || dk == Z3_OP_FPA_SQRT ||
+    bool isHeavyFP = (dk == Z3_OP_FPA_ADD || dk == Z3_OP_FPA_SUB || dk == Z3_OP_FPA_MUL ||
+                      dk == Z3_OP_FPA_DIV || dk == Z3_OP_FPA_FMA || dk == Z3_OP_FPA_SQRT ||
                       dk == Z3_OP_FPA_REM || dk == Z3_OP_FPA_ROUND_TO_INTEGRAL);
     Z3_ast out = a;
     if (isHeavyFP) {

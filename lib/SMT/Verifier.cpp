@@ -35,8 +35,7 @@ struct RetPairKeyHash {
 
 } // namespace
 
-VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
-                             const VerifyOptions &opts) {
+VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const VerifyOptions &opts) {
   auto t0 = std::chrono::steady_clock::now();
   auto elapsed = [&]() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -57,20 +56,19 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     return {VerifyStatus::Error, "Return count mismatch", {}, elapsed()};
   for (unsigned i = 0; i < srcArgTys.size(); ++i) {
     if (!typesStructurallyCompatible(srcArgTys[i], tgtArgTys[i]))
-      return {VerifyStatus::Error,
-              "Argument " + std::to_string(i) + " type mismatch", {}, elapsed()};
+      return {
+          VerifyStatus::Error, "Argument " + std::to_string(i) + " type mismatch", {}, elapsed()};
   }
   for (unsigned i = 0; i < srcResTys.size(); ++i) {
     if (!typesStructurallyCompatible(srcResTys[i], tgtResTys[i]))
-      return {VerifyStatus::Error,
-              "Return " + std::to_string(i) + " type mismatch", {}, elapsed()};
+      return {VerifyStatus::Error, "Return " + std::to_string(i) + " type mismatch", {}, elapsed()};
   }
 
   Z3Ctx ctx;
   unsigned srcUnroll = opts.srcUnroll ? opts.srcUnroll : opts.maxUnroll;
   unsigned tgtUnroll = opts.tgtUnroll ? opts.tgtUnroll : opts.maxUnroll;
-  GlobalMemConfig memCfg = analyzeGlobalMem(
-      {srcFunc, tgtFunc}, opts.allowPoisonInput, std::max(srcUnroll, tgtUnroll));
+  GlobalMemConfig memCfg =
+      analyzeGlobalMem({srcFunc, tgtFunc}, opts.allowPoisonInput, std::max(srcUnroll, tgtUnroll));
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
   collectUsedGridPreconds({srcFunc, tgtFunc}, shared, preconds);
@@ -78,9 +76,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   std::vector<SymVal> symArgs;
   std::string errMsg;
   for (unsigned i = 0; i < srcArgTys.size(); ++i) {
-    auto v = makeSymbolicArg(ctx, i, srcArgTys[i], srcFI.getArgAttrDict(i),
-                             opts.allowPoisonInput, shared.mem.ptrBits,
-                             shared.mem.trackFPRawBits, preconds, errMsg);
+    auto v = makeSymbolicArg(ctx, i, srcArgTys[i], srcFI.getArgAttrDict(i), opts.allowPoisonInput,
+                             shared.mem.ptrBits, shared.mem.trackFPRawBits, preconds, errMsg);
     if (!v)
       return {VerifyStatus::Error, errMsg, {}, elapsed()};
     symArgs.push_back(std::move(*v));
@@ -108,8 +105,10 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
 
   if (!srcSt.approxs.empty() || !tgtSt.approxs.empty()) {
     std::string msg = "Approximations used:";
-    for (const auto &a : srcSt.approxs) msg += " " + a;
-    for (const auto &a : tgtSt.approxs) msg += " " + a;
+    for (const auto &a : srcSt.approxs)
+      msg += " " + a;
+    for (const auto &a : tgtSt.approxs)
+      msg += " " + a;
     return {VerifyStatus::Unknown, msg, {}, elapsed()};
   }
 
@@ -155,7 +154,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
         const auto &td = std::get<TensorDescVal>(tgtRets[i]);
         if (sd.blockShape != td.blockShape || sd.shape.size() != td.shape.size() ||
             sd.strides.size() != td.strides.size() || sd.elemType != td.elemType)
-          return {VerifyStatus::Incorrect, "Tensor descriptor return metadata mismatch", {}, elapsed()};
+          return {
+              VerifyStatus::Incorrect, "Tensor descriptor return metadata mismatch", {}, elapsed()};
         Type i32Ty = IntegerType::get(srcFunc->getContext(), 32);
         Type i64Ty = IntegerType::get(srcFunc->getContext(), 64);
         addScalarRef(sd.base, td.base, i64Ty);
@@ -197,8 +197,13 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
   std::vector<std::pair<std::string, std::string>> smtQueries;
   auto finish = [&](VerifyStatus st, std::string why,
                     std::map<std::string, std::string> cex = {}) -> VerifyResult {
-    return VerifyResult{st, std::move(why), std::move(cex), elapsed(),
-                        std::move(stats), std::move(smtQueries), /*hasSmtStats=*/true};
+    return VerifyResult{st,
+                        std::move(why),
+                        std::move(cex),
+                        elapsed(),
+                        std::move(stats),
+                        std::move(smtQueries),
+                        /*hasSmtStats=*/true};
   };
 
   if (!needUBCheck && !needRetCheck && !needMemCheck && !needVolCheck) {
@@ -270,7 +275,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
     Z3_lbool rUB = runCheck("target_ub", solver);
     if (rUB == Z3_L_TRUE) {
       auto cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, false);
-      return finish(VerifyStatus::Incorrect, "Source is more defined than target (target triggered UB)", std::move(cex));
+      return finish(VerifyStatus::Incorrect,
+                    "Source is more defined than target (target triggered UB)", std::move(cex));
     }
     if (rUB == Z3_L_UNDEF)
       return finish(VerifyStatus::Unknown, "Solver unknown on UB: " + solver.reasonUnknown());
@@ -344,7 +350,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
                       std::move(cex));
       }
       if (rVal == Z3_L_UNDEF)
-        return finish(VerifyStatus::Unknown, "Solver unknown on return values: " + solver.reasonUnknown());
+        return finish(VerifyStatus::Unknown,
+                      "Solver unknown on return values: " + solver.reasonUnknown());
     }
   }
 
@@ -376,7 +383,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc,
       return finish(VerifyStatus::Incorrect, "Volatile memory access mismatch", std::move(cex));
     }
     if (rVol == Z3_L_UNDEF)
-      return finish(VerifyStatus::Unknown, "Solver unknown on volatile accesses: " + solver.reasonUnknown());
+      return finish(VerifyStatus::Unknown,
+                    "Solver unknown on volatile accesses: " + solver.reasonUnknown());
   }
 
   return finish(VerifyStatus::Correct, "Transformation seems to be correct!");

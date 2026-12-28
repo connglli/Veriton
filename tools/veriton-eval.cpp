@@ -1,8 +1,8 @@
 // Independent Zero-Z3 Concrete MLIR Evaluator CLI for Triton.
 
+#include "RegisterTritonDialects.h"
 #include "veriton/Common.h"
 #include "veriton/Eval.h"
-#include "RegisterTritonDialects.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -32,46 +32,49 @@ static llvm::cl::list<std::string> InputFiles(llvm::cl::Positional,
                                               llvm::cl::desc("<input .mlir file(s)>"),
                                               llvm::cl::ZeroOrMore,
                                               llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<std::string> PassesArg(
-    "passes", llvm::cl::desc("MLIR pass pipeline to run on input (e.g. 'triton-combine')"),
-    llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<std::string> FuncArg(
-    "func", llvm::cl::desc("Evaluate only the named function"),
-    llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::list<std::string> ArgVals(
-    "arg", llvm::cl::desc("Concrete arg assignment: <idx>=<val>"),
-    llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<unsigned> UnrollArg(
-    "unroll", llvm::cl::desc("Max loop unroll bound"),
-    llvm::cl::init(8), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<unsigned> SrcUnrollArg(
-    "src-unroll", llvm::cl::desc("Override loop unroll bound for source (0 = use --unroll)"),
-    llvm::cl::init(0), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<unsigned> TgtUnrollArg(
-    "tgt-unroll", llvm::cl::desc("Override loop unroll bound for target (0 = use --unroll)"),
-    llvm::cl::init(0), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<bool> CheckAxisInfo(
-    "check-axis-info", llvm::cl::desc("Verify concrete AxisInfo violation"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<bool> EvalSingle(
-    "eval", llvm::cl::desc("Evaluate single function(s) concretely and print outcome/returns"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<bool> ListOps(
-    "list-ops", llvm::cl::desc("List all supported MLIR operations and exit"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<bool> CexFull(
-    "cex-full", llvm::cl::desc("Print full tensor returns without truncating at 8 elements"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<bool> DumpMem(
-    "dump-mem", llvm::cl::desc("Print written global memory bytes in --eval mode"),
-    llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<std::string>
+    PassesArg("passes",
+              llvm::cl::desc("MLIR pass pipeline to run on input (e.g. 'triton-combine')"),
+              llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<std::string> FuncArg("func",
+                                          llvm::cl::desc("Evaluate only the named function"),
+                                          llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::list<std::string> ArgVals("arg",
+                                           llvm::cl::desc("Concrete arg assignment: <idx>=<val>"),
+                                           llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<unsigned> UnrollArg("unroll", llvm::cl::desc("Max loop unroll bound"),
+                                         llvm::cl::init(8), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<unsigned>
+    SrcUnrollArg("src-unroll",
+                 llvm::cl::desc("Override loop unroll bound for source (0 = use --unroll)"),
+                 llvm::cl::init(0), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<unsigned>
+    TgtUnrollArg("tgt-unroll",
+                 llvm::cl::desc("Override loop unroll bound for target (0 = use --unroll)"),
+                 llvm::cl::init(0), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<bool> CheckAxisInfo("check-axis-info",
+                                         llvm::cl::desc("Verify concrete AxisInfo violation"),
+                                         llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<bool>
+    EvalSingle("eval",
+               llvm::cl::desc("Evaluate single function(s) concretely and print outcome/returns"),
+               llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<bool> ListOps("list-ops",
+                                   llvm::cl::desc("List all supported MLIR operations and exit"),
+                                   llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<bool>
+    CexFull("cex-full",
+            llvm::cl::desc("Print full tensor returns without truncating at 8 elements"),
+            llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<bool>
+    DumpMem("dump-mem", llvm::cl::desc("Print written global memory bytes in --eval mode"),
+            llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
 
 static uint64_t maskU(uint64_t v, unsigned bw) {
   return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
 }
 
-static bool buildArgs(FunctionOpInterface fi,
-                      const std::map<unsigned, std::string> &argMap,
+static bool buildArgs(FunctionOpInterface fi, const std::map<unsigned, std::string> &argMap,
                       std::vector<veriton::CVal> &args) {
   args.clear();
   for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
@@ -113,9 +116,9 @@ static bool buildArgs(FunctionOpInterface fi,
       args.push_back(std::move(*parsed));
     } else {
       auto sh = veriton::getShapeVec(ty);
-      args.push_back(veriton::CTensor{
-          sh, veriton::getElemType(ty),
-          std::vector<veriton::CElem>(veriton::numelFromShape(sh), {false, 0})});
+      args.push_back(
+          veriton::CTensor{sh, veriton::getElemType(ty),
+                           std::vector<veriton::CElem>(veriton::numelFromShape(sh), {false, 0})});
     }
   }
   return true;
@@ -141,8 +144,7 @@ static int comparePair(Operation *sf, Operation *tf,
     return 2;
   }
   for (unsigned i = 0; i < sFI.getNumResults(); ++i) {
-    if (!veriton::typesStructurallyCompatible(sFI.getResultTypes()[i],
-                                              tFI.getResultTypes()[i])) {
+    if (!veriton::typesStructurallyCompatible(sFI.getResultTypes()[i], tFI.getResultTypes()[i])) {
       llvm::outs() << "EVAL_ERROR: return " << i << " type mismatch\n";
       return 2;
     }
@@ -191,15 +193,15 @@ static int comparePair(Operation *sf, Operation *tf,
       const auto &sr = std::get<veriton::CTensor>(sRets[i]);
       const auto &tr = std::get<veriton::CTensor>(tRets[i]);
       if (sr.elems.size() != tr.elems.size()) {
-        llvm::outs() << "CONFIRMED_VAL: ret[" << i << "] size mismatch: src="
-                     << sr.elems.size() << " != tgt=" << tr.elems.size() << "\n";
+        llvm::outs() << "CONFIRMED_VAL: ret[" << i << "] size mismatch: src=" << sr.elems.size()
+                     << " != tgt=" << tr.elems.size() << "\n";
         return 1;
       }
       for (size_t k = 0; k < sr.elems.size(); ++k) {
         if (!veriton::elemRefines(sr.elems[k], tr.elems[k], sr.elemTy)) {
-          llvm::outs() << "CONFIRMED_VAL: ret[" << i << "][" << k << "]: src="
-                       << veriton::fmtEvalElem(sr.elems[k], sr.elemTy) << " != tgt="
-                       << veriton::fmtEvalElem(tr.elems[k], tr.elemTy) << "\n";
+          llvm::outs() << "CONFIRMED_VAL: ret[" << i << "][" << k
+                       << "]: src=" << veriton::fmtEvalElem(sr.elems[k], sr.elemTy)
+                       << " != tgt=" << veriton::fmtEvalElem(tr.elems[k], tr.elemTy) << "\n";
           return 1;
         }
       }
@@ -247,8 +249,8 @@ static int comparePair(Operation *sf, Operation *tf,
 
   for (uint64_t a : tSt.readAddrs) {
     if (!sSt.readAddrs.count(a)) {
-      llvm::outs() << "CONFIRMED_OOB_READ_UB: tgt read addr 0x"
-                   << llvm::format_hex_no_prefix(a, 1) << " never read by src\n";
+      llvm::outs() << "CONFIRMED_OOB_READ_UB: tgt read addr 0x" << llvm::format_hex_no_prefix(a, 1)
+                   << " never read by src\n";
       return 1;
     }
   }
@@ -270,9 +272,10 @@ static int comparePair(Operation *sf, Operation *tf,
     bool tp = (ti != tSt.mem.end()) ? ti->second.first : false;
     uint8_t tb = (ti != tSt.mem.end()) ? ti->second.second : veriton::EvalState::initByte(a);
     if (!sp && (tp || sb != tb)) {
-      llvm::outs() << "CONFIRMED_MEM: addr=0x" << llvm::format_hex_no_prefix(a, 1)
-                   << " src=0x" << llvm::format_hex_no_prefix(sb, 2)
-                   << " != tgt=" << (tp ? std::string("poison") : ("0x" + llvm::utohexstr(tb))) << "\n";
+      llvm::outs() << "CONFIRMED_MEM: addr=0x" << llvm::format_hex_no_prefix(a, 1) << " src=0x"
+                   << llvm::format_hex_no_prefix(sb, 2)
+                   << " != tgt=" << (tp ? std::string("poison") : ("0x" + llvm::utohexstr(tb)))
+                   << "\n";
       return 1;
     }
   }
@@ -322,26 +325,34 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
         llvm::outs() << "[";
         size_t lim = CexFull ? tv.elems.size() : std::min<size_t>(tv.elems.size(), 8);
         for (size_t k = 0; k < lim; ++k) {
-          if (k) llvm::outs() << ", ";
+          if (k)
+            llvm::outs() << ", ";
           llvm::outs() << veriton::fmtEvalElem(tv.elems[k], tv.elemTy);
         }
-        if (tv.elems.size() > lim) llvm::outs() << ", ...";
+        if (tv.elems.size() > lim)
+          llvm::outs() << ", ...";
         llvm::outs() << "]\n";
       }
     } else if (std::holds_alternative<veriton::CTensorDesc>(rets[i])) {
       const auto &td = std::get<veriton::CTensorDesc>(rets[i]);
       Type i32Ty = IntegerType::get(fn->getContext(), 32);
       Type i64Ty = IntegerType::get(fn->getContext(), 64);
-      if (td.base.poison) anyPoison = true;
-      for (const auto &e : td.shape) if (e.poison) anyPoison = true;
-      for (const auto &e : td.strides) if (e.poison) anyPoison = true;
+      if (td.base.poison)
+        anyPoison = true;
+      for (const auto &e : td.shape)
+        if (e.poison)
+          anyPoison = true;
+      for (const auto &e : td.strides)
+        if (e.poison)
+          anyPoison = true;
       llvm::outs() << "  ret_" << i << " = {base=" << veriton::fmtEvalElem(td.base, i64Ty)
                    << ", pad=" << (td.padNaN ? "nan" : "zero") << "}\n";
     } else if (std::holds_alternative<veriton::CBufferDesc>(rets[i])) {
       const auto &bd = std::get<veriton::CBufferDesc>(rets[i]);
       Type i32Ty = IntegerType::get(fn->getContext(), 32);
       Type i64Ty = IntegerType::get(fn->getContext(), 64);
-      if (bd.base.poison || bd.numRecords.poison) anyPoison = true;
+      if (bd.base.poison || bd.numRecords.poison)
+        anyPoison = true;
       llvm::outs() << "  ret_" << i << " = {base=" << veriton::fmtEvalElem(bd.base, i64Ty)
                    << ", num_records=" << veriton::fmtEvalElem(bd.numRecords, i32Ty) << "}\n";
     }
@@ -354,8 +365,12 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
       if (it != st.mem.end() && it->second.first)
         llvm::outs() << "poison\n";
       else
-        llvm::outs() << "0x" << llvm::format_hex_no_prefix(
-            it != st.mem.end() ? it->second.second : veriton::EvalState::initByte(a), 2) << "\n";
+        llvm::outs() << "0x"
+                     << llvm::format_hex_no_prefix(it != st.mem.end()
+                                                       ? it->second.second
+                                                       : veriton::EvalState::initByte(a),
+                                                   2)
+                     << "\n";
     }
   }
   return 0;
@@ -433,11 +448,13 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
       if (!ai || ai->getRank() == 0)
         continue;
       unsigned bw = veriton::mlirScalarBitWidth(tv.elemTy);
-      unsigned ptrStride = isa<triton::PointerType>(tv.elemTy)
-                               ? veriton::mlirScalarByteWidth(cast<triton::PointerType>(tv.elemTy).getPointeeType())
-                               : 1;
+      unsigned ptrStride =
+          isa<triton::PointerType>(tv.elemTy)
+              ? veriton::mlirScalarByteWidth(cast<triton::PointerType>(tv.elemTy).getPointeeType())
+              : 1;
       auto sh = tv.shape;
-      if (sh.empty()) sh.push_back(1);
+      if (sh.empty())
+        sh.push_back(1);
       if (static_cast<int>(sh.size()) != ai->getRank())
         continue;
       llvm::SmallVector<size_t, 4> strides(sh.size(), 1);
@@ -456,29 +473,34 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
         int64_t div = ai->getDivisibility(d);
         int64_t cons = std::max<int64_t>(1, ai->getConstancy(d));
         for (size_t f = 0; f < tv.elems.size(); ++f) {
-          if (tv.elems[f].poison) continue;
+          if (tv.elems[f].poison)
+            continue;
           int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(sh[d]));
           if (cont > 1 && (cd % cont) != 0) {
             size_t bf = f - static_cast<size_t>(cd % cont) * strides[d];
-            uint64_t exp = maskU(tv.elems[bf].bits + static_cast<uint64_t>(cd % cont) * ptrStride, bw);
+            uint64_t exp =
+                maskU(tv.elems[bf].bits + static_cast<uint64_t>(cd % cont) * ptrStride, bw);
             if (!tv.elems[bf].poison && maskU(tv.elems[f].bits, bw) != exp) {
-              llvm::outs() << "CONFIRMED_AXISINFO: contiguity=" << cont << " violated at [" << f << "]: got 0x"
-                           << llvm::format_hex_no_prefix(tv.elems[f].bits, 1) << " != expected 0x"
-                           << llvm::format_hex_no_prefix(exp, 1) << "\n";
+              llvm::outs() << "CONFIRMED_AXISINFO: contiguity=" << cont << " violated at [" << f
+                           << "]: got 0x" << llvm::format_hex_no_prefix(tv.elems[f].bits, 1)
+                           << " != expected 0x" << llvm::format_hex_no_prefix(exp, 1) << "\n";
               return 1;
             }
           }
           if (div > 1 && (cd % cont) == 0) {
             if ((maskU(tv.elems[f].bits, bw) % static_cast<uint64_t>(div)) != 0) {
-              llvm::outs() << "CONFIRMED_AXISINFO: divisibility=" << div << " violated at [" << f << "]: val=0x"
-                           << llvm::format_hex_no_prefix(tv.elems[f].bits, 1) << "\n";
+              llvm::outs() << "CONFIRMED_AXISINFO: divisibility=" << div << " violated at [" << f
+                           << "]: val=0x" << llvm::format_hex_no_prefix(tv.elems[f].bits, 1)
+                           << "\n";
               return 1;
             }
           }
           if (cons > 1 && (cd % cons) != 0) {
             size_t bf = f - static_cast<size_t>(cd % cons) * strides[d];
-            if (!tv.elems[bf].poison && maskU(tv.elems[f].bits, bw) != maskU(tv.elems[bf].bits, bw)) {
-              llvm::outs() << "CONFIRMED_AXISINFO: constancy=" << cons << " violated at [" << f << "]\n";
+            if (!tv.elems[bf].poison &&
+                maskU(tv.elems[f].bits, bw) != maskU(tv.elems[bf].bits, bw)) {
+              llvm::outs() << "CONFIRMED_AXISINFO: constancy=" << cons << " violated at [" << f
+                           << "]\n";
               return 1;
             }
           }
@@ -500,11 +522,10 @@ int main(int argc, char **argv) {
   llvm::InitLLVM y(argc, argv);
   DialectRegistry reg;
   registerTritonDialects(reg);
-  llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) {
-    os << "Veriton-Eval (zero-Z3)\n";
-  });
+  llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) { os << "Veriton-Eval (zero-Z3)\n"; });
   llvm::cl::HideUnrelatedOptions(VeritonEvalCategory);
-  llvm::cl::ParseCommandLineOptions(argc, argv, "Veriton-Eval: Zero-Z3 Concrete MLIR Evaluator for Triton\n");
+  llvm::cl::ParseCommandLineOptions(argc, argv,
+                                    "Veriton-Eval: Zero-Z3 Concrete MLIR Evaluator for Triton\n");
 
   if (ListOps) {
     for (const auto &op : veriton::getSupportedEvalOps())
@@ -535,7 +556,8 @@ int main(int argc, char **argv) {
     llvm::errs() << "EVAL_ERROR: cannot combine --eval/--check-axis-info with --passes\n";
     return 2;
   }
-  if (!EvalSingle && !CheckAxisInfo && InputFiles.size() == 1 && PassesArg.empty() && !FuncArg.empty()) {
+  if (!EvalSingle && !CheckAxisInfo && InputFiles.size() == 1 && PassesArg.empty() &&
+      !FuncArg.empty()) {
     llvm::errs() << "EVAL_ERROR: cannot use --func in single-file @src/@tgt mode\n";
     return 2;
   }
@@ -554,14 +576,15 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-  auto validateArgIndices = [&](const std::vector<std::pair<std::string, Operation *>> &funcs) -> bool {
+  auto validateArgIndices =
+      [&](const std::vector<std::pair<std::string, Operation *>> &funcs) -> bool {
     unsigned maxArgs = 0;
     for (const auto &[nm, fn] : funcs)
       maxArgs = std::max(maxArgs, cast<FunctionOpInterface>(fn).getNumArguments());
     for (const auto &[idx, _] : argMap) {
       if (idx >= maxArgs) {
-        llvm::errs() << "EVAL_ERROR: --arg index " << idx
-                     << " out of range (max function arity is " << maxArgs << ")\n";
+        llvm::errs() << "EVAL_ERROR: --arg index " << idx << " out of range (max function arity is "
+                     << maxArgs << ")\n";
         return false;
       }
     }
@@ -570,25 +593,41 @@ int main(int argc, char **argv) {
 
   if (EvalSingle) {
     auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!mod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
+    if (!mod) {
+      llvm::errs() << "EVAL_ERROR: " << err << "\n";
+      return 2;
+    }
     auto funcs = veriton::listDefinedFuncs(*mod, FuncArg);
-    if (funcs.empty()) { llvm::errs() << "EVAL_ERROR: No matching defined functions found\n"; return 2; }
-    if (!validateArgIndices(funcs)) return 2;
+    if (funcs.empty()) {
+      llvm::errs() << "EVAL_ERROR: No matching defined functions found\n";
+      return 2;
+    }
+    if (!validateArgIndices(funcs))
+      return 2;
     int worstRc = 0;
     for (const auto &[nm, fn] : funcs) {
       int rc = evalSingleFunc(fn, nm, argMap);
-      if (rc == 2) return 2;
-      if (rc != 0) worstRc = rc;
+      if (rc == 2)
+        return 2;
+      if (rc != 0)
+        worstRc = rc;
     }
     return worstRc;
   }
 
   if (CheckAxisInfo) {
     auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!mod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
+    if (!mod) {
+      llvm::errs() << "EVAL_ERROR: " << err << "\n";
+      return 2;
+    }
     auto funcs = veriton::listDefinedFuncs(*mod, FuncArg);
-    if (funcs.empty()) { llvm::errs() << "EVAL_ERROR: No matching defined functions found\n"; return 2; }
-    if (!validateArgIndices(funcs)) return 2;
+    if (funcs.empty()) {
+      llvm::errs() << "EVAL_ERROR: No matching defined functions found\n";
+      return 2;
+    }
+    if (!validateArgIndices(funcs))
+      return 2;
     return runAxisInfoCheck(*mod, argMap);
   }
 
@@ -598,12 +637,17 @@ int main(int argc, char **argv) {
       llvm::errs() << "EVAL_ERROR: No matching defined functions found\n";
       return 2;
     }
-    if (!validateArgIndices(funcs)) return 2;
+    if (!validateArgIndices(funcs))
+      return 2;
     for (const auto &[nm, sf] : funcs) {
       Operation *tf = veriton::findFuncByName(tMod, nm);
-      if (!tf) { llvm::errs() << "EVAL_ERROR: missing @" << nm << "\n"; return 2; }
+      if (!tf) {
+        llvm::errs() << "EVAL_ERROR: missing @" << nm << "\n";
+        return 2;
+      }
       int rc = comparePair(sf, tf, argMap);
-      if (rc != 0) return rc;
+      if (rc != 0)
+        return rc;
     }
     llvm::outs() << "DISAGREE_EQUAL\n";
     return 0;
@@ -611,15 +655,24 @@ int main(int argc, char **argv) {
 
   if (InputFiles.size() == 2) {
     auto sMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!sMod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
+    if (!sMod) {
+      llvm::errs() << "EVAL_ERROR: " << err << "\n";
+      return 2;
+    }
     auto tMod = veriton::parseMLIRFile(ctx, InputFiles[1], err);
-    if (!tMod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
+    if (!tMod) {
+      llvm::errs() << "EVAL_ERROR: " << err << "\n";
+      return 2;
+    }
     return compareModules(*sMod, *tMod);
   }
 
   if (!PassesArg.empty()) {
     auto sMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!sMod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
+    if (!sMod) {
+      llvm::errs() << "EVAL_ERROR: " << err << "\n";
+      return 2;
+    }
     OwningOpRef<ModuleOp> tMod = cast<ModuleOp>(sMod->clone());
     bool verifierFailed = false;
     if (!veriton::runPassPipeline(ctx, *tMod, PassesArg, err, verifierFailed)) {
@@ -634,12 +687,20 @@ int main(int argc, char **argv) {
   }
 
   auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-  if (!mod) { llvm::errs() << "EVAL_ERROR: " << err << "\n"; return 2; }
+  if (!mod) {
+    llvm::errs() << "EVAL_ERROR: " << err << "\n";
+    return 2;
+  }
   Operation *sf = veriton::findFuncByName(*mod, "src");
   Operation *tf = veriton::findFuncByName(*mod, "tgt");
-  if (!sf || !tf) { llvm::errs() << "EVAL_ERROR: missing @src/@tgt\n"; return 2; }
-  if (!validateArgIndices({{"src", sf}})) return 2;
+  if (!sf || !tf) {
+    llvm::errs() << "EVAL_ERROR: missing @src/@tgt\n";
+    return 2;
+  }
+  if (!validateArgIndices({{"src", sf}}))
+    return 2;
   int rc = comparePair(sf, tf, argMap);
-  if (rc == 0) llvm::outs() << "DISAGREE_EQUAL\n";
+  if (rc == 0)
+    llvm::outs() << "DISAGREE_EQUAL\n";
   return rc;
 }

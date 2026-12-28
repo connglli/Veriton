@@ -41,7 +41,8 @@ static void promoteBufferToArray(Z3Ctx &ctx, SharedBuffer &buf, unsigned ptrBits
   Z3Sort idxSort = ctx.bvSort(buf.idxBits);
   Z3Expr defVal = defaultScalarVal(ctx, buf.elemType, ptrBits);
 
-  bool anyRawBits = trackFPRawBits && isa<FloatType>(buf.elemType) && !isa<Float8E4M3FNType>(buf.elemType);
+  bool anyRawBits =
+      trackFPRawBits && isa<FloatType>(buf.elemType) && !isa<Float8E4M3FNType>(buf.elemType);
   bool anyAnyZero = false;
   bool allUniform = !buf.elems.empty();
   for (size_t i = 0; i < buf.elems.size(); ++i) {
@@ -86,25 +87,30 @@ static void promoteBufferToArray(Z3Ctx &ctx, SharedBuffer &buf, unsigned ptrBits
   buf.elems.shrink_to_fit();
 }
 
-static Elem readElemFromArray(Z3Ctx &ctx, const SharedBuffer &buf,
-                              const SymIdx &idx, unsigned ptrBits) {
+static Elem readElemFromArray(Z3Ctx &ctx, const SharedBuffer &buf, const SymIdx &idx,
+                              unsigned ptrBits) {
   if (idx.isStatic) {
     if (idx.staticVal < 0 || static_cast<size_t>(idx.staticVal) >= buf.numElems)
       return Elem{defaultScalarVal(ctx, buf.elemType, ptrBits), ctx.boolVal(false)};
     Z3Expr ki = ctx.bvVal(static_cast<uint64_t>(idx.staticVal), buf.idxBits);
-    std::optional<Z3Expr> rb = buf.rawBitsArr ? std::optional<Z3Expr>(buf.rawBitsArr->select(ki)) : std::nullopt;
-    std::optional<Z3Expr> az = buf.anyZeroArr ? std::optional<Z3Expr>(buf.anyZeroArr->select(ki)) : std::nullopt;
+    std::optional<Z3Expr> rb =
+        buf.rawBitsArr ? std::optional<Z3Expr>(buf.rawBitsArr->select(ki)) : std::nullopt;
+    std::optional<Z3Expr> az =
+        buf.anyZeroArr ? std::optional<Z3Expr>(buf.anyZeroArr->select(ki)) : std::nullopt;
     return Elem{buf.valArr.select(ki), buf.npArr.select(ki), std::move(rb), std::move(az)};
   }
   Z3Expr inBounds = idx.symVal.bvult(ctx.bvVal(static_cast<uint64_t>(buf.numElems), 64));
   Z3Expr ki = idx.symVal.extract(buf.idxBits - 1, 0);
-  std::optional<Z3Expr> rb = buf.rawBitsArr ? std::optional<Z3Expr>(buf.rawBitsArr->select(ki)) : std::nullopt;
-  std::optional<Z3Expr> az = buf.anyZeroArr ? std::optional<Z3Expr>(buf.anyZeroArr->select(ki)) : std::nullopt;
-  return Elem{buf.valArr.select(ki), inBounds.land(buf.npArr.select(ki)), std::move(rb), std::move(az)};
+  std::optional<Z3Expr> rb =
+      buf.rawBitsArr ? std::optional<Z3Expr>(buf.rawBitsArr->select(ki)) : std::nullopt;
+  std::optional<Z3Expr> az =
+      buf.anyZeroArr ? std::optional<Z3Expr>(buf.anyZeroArr->select(ki)) : std::nullopt;
+  return Elem{buf.valArr.select(ki), inBounds.land(buf.npArr.select(ki)), std::move(rb),
+              std::move(az)};
 }
 
-static void writeElemToArray(Z3Ctx &ctx, SharedBuffer &buf, const SymIdx &idx,
-                             const Elem &val, const Z3Expr &active) {
+static void writeElemToArray(Z3Ctx &ctx, SharedBuffer &buf, const SymIdx &idx, const Elem &val,
+                             const Z3Expr &active) {
   if (active.isFalse())
     return;
   if (val.anyZero && !buf.anyZeroArr)
@@ -128,11 +134,11 @@ static void writeElemToArray(Z3Ctx &ctx, SharedBuffer &buf, const SymIdx &idx,
   if (buf.rawBitsArr)
     buf.rawBitsArr = ctx.ite(hit, buf.rawBitsArr->store(ki, elemToBV(ctx, val)), *buf.rawBitsArr);
   if (buf.anyZeroArr)
-    buf.anyZeroArr = ctx.ite(hit, buf.anyZeroArr->store(ki, elemAnyZero(ctx, val)), *buf.anyZeroArr);
+    buf.anyZeroArr =
+        ctx.ite(hit, buf.anyZeroArr->store(ki, elemAnyZero(ctx, val)), *buf.anyZeroArr);
 }
 
-static bool needsArrayPromotion(const SharedBuffer &buf,
-                                const std::vector<SymIdx> &flatIdxs) {
+static bool needsArrayPromotion(const SharedBuffer &buf, const std::vector<SymIdx> &flatIdxs) {
   if (buf.useArray || buf.numElems <= 8)
     return false;
   for (const SymIdx &idx : flatIdxs) {
@@ -179,8 +185,8 @@ void MemoryState::deallocBuffer(int bufId, const Z3Expr &active, Z3Expr &ubOut,
   buf.alive = ctx().ite(active, ctx().boolVal(false), buf.alive);
 }
 
-std::optional<std::vector<SymIdx>> MemoryState::resolveViewIndices(
-    const MemDescVal &md, std::string &errOut) const {
+std::optional<std::vector<SymIdx>> MemoryState::resolveViewIndices(const MemDescVal &md,
+                                                                   std::string &errOut) const {
   size_t viewNumel = numelFromShape(md.shape);
   size_t baseRank = md.baseShape.size();
   int64_t baseNumel = static_cast<int64_t>(numelFromShape(md.baseShape));
@@ -258,8 +264,8 @@ std::optional<std::vector<SymIdx>> MemoryState::resolveViewIndices(
     if (!si.isStatic && dynCount == 1) {
       int64_t S = strides[dynDim];
       bool pow2Stride = (S > 0) && ((S & (S - 1)) == 0);
-      bool noWrap = full[dynDim].nonWrapping && S > 0 && S < (1LL << 31) &&
-                    staticAcc >= 0 && staticAcc < baseNumel;
+      bool noWrap = full[dynDim].nonWrapping && S > 0 && S < (1LL << 31) && staticAcc >= 0 &&
+                    staticAcc < baseNumel;
       if ((pow2Stride && staticAcc >= 0 && staticAcc < S && staticAcc < baseNumel) ||
           (noWrap && staticAcc < S)) {
         int64_t count = (baseNumel - 1 - staticAcc) / S + 1;
@@ -302,14 +308,15 @@ std::vector<Elem> MemoryState::readBuffer(int bufId, const std::vector<SymIdx> &
       if (idx.staticVal >= 0 && static_cast<size_t>(idx.staticVal) < buf.elems.size())
         out.push_back(buf.elems[static_cast<size_t>(idx.staticVal)]);
       else
-        out.push_back(Elem{defaultScalarVal(ctx(), buf.elemType, env_.ptrBits), ctx().boolVal(false)});
+        out.push_back(
+            Elem{defaultScalarVal(ctx(), buf.elemType, env_.ptrBits), ctx().boolVal(false)});
     } else if (idx.isStrided) {
       Elem cur{defaultScalarVal(ctx(), buf.elemType, env_.ptrBits), ctx().boolVal(false)};
       for (int64_t k = idx.stridedCount - 1; k >= 0; --k) {
         size_t bi = static_cast<size_t>(idx.stridedBase + k * idx.stridedStride);
-        Z3Expr match = idx.nonWrapping
-                           ? idx.stridedDynIdx.eq(ctx().bvVal(static_cast<uint64_t>(k), idx.stridedDynIdx.bvSize()))
-                           : idx.symVal.eq(ctx().bvVal(static_cast<uint64_t>(bi), 64));
+        Z3Expr match = idx.nonWrapping ? idx.stridedDynIdx.eq(ctx().bvVal(
+                                             static_cast<uint64_t>(k), idx.stridedDynIdx.bvSize()))
+                                       : idx.symVal.eq(ctx().bvVal(static_cast<uint64_t>(bi), 64));
         cur = iteElem(ctx(), match, buf.elems[bi], cur);
       }
       out.push_back(std::move(cur));
@@ -325,9 +332,8 @@ std::vector<Elem> MemoryState::readBuffer(int bufId, const std::vector<SymIdx> &
 
 static void writeSharedBufferElems(Z3Ctx &ctx, SharedBuffer &buf,
                                    const std::vector<SymIdx> &flatIdxs,
-                                   const std::vector<Elem> &vals,
-                                   const Z3Expr &active, unsigned ptrBits,
-                                   bool trackFPRawBits) {
+                                   const std::vector<Elem> &vals, const Z3Expr &active,
+                                   unsigned ptrBits, bool trackFPRawBits) {
   if (needsArrayPromotion(buf, flatIdxs))
     promoteBufferToArray(ctx, buf, ptrBits, trackFPRawBits);
 
@@ -346,21 +352,21 @@ static void writeSharedBufferElems(Z3Ctx &ctx, SharedBuffer &buf,
     } else if (idx.isStrided) {
       for (int64_t k = 0; k < idx.stridedCount; ++k) {
         size_t bi = static_cast<size_t>(idx.stridedBase + k * idx.stridedStride);
-        Z3Expr match = idx.nonWrapping
-                           ? idx.stridedDynIdx.eq(ctx.bvVal(static_cast<uint64_t>(k), idx.stridedDynIdx.bvSize()))
-                           : idx.symVal.eq(ctx.bvVal(static_cast<uint64_t>(bi), 64));
+        Z3Expr match = idx.nonWrapping ? idx.stridedDynIdx.eq(ctx.bvVal(static_cast<uint64_t>(k),
+                                                                        idx.stridedDynIdx.bvSize()))
+                                       : idx.symVal.eq(ctx.bvVal(static_cast<uint64_t>(bi), 64));
         buf.elems[bi] = iteElem(ctx, active.land(match), vals[i], buf.elems[bi]);
       }
     } else {
       for (size_t bi = 0; bi < buf.elems.size(); ++bi)
-        buf.elems[bi] = iteElem(ctx, active.land(idx.symVal.eq(ctx.bvVal(bi, 64))), vals[i], buf.elems[bi]);
+        buf.elems[bi] =
+            iteElem(ctx, active.land(idx.symVal.eq(ctx.bvVal(bi, 64))), vals[i], buf.elems[bi]);
     }
   }
 }
 
 void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
-                              const std::vector<Elem> &vals, const Z3Expr &active,
-                              Z3Expr &ubOut,
+                              const std::vector<Elem> &vals, const Z3Expr &active, Z3Expr &ubOut,
                               const MemDescVal *asyncHazardView) {
   if (asyncHazardView)
     recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active));
@@ -375,14 +381,11 @@ void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
 // Asynchronous Global-to-SMEM Copy Queue
 //===----------------------------------------------------------------------===//
 
-void MemoryState::enqueueAsyncCopy(const MemDescVal &dstView,
-                                   std::vector<SymIdx> flatIdxs,
-                                   std::vector<Elem> vals, const Z3Expr &pathCond,
-                                   Z3Expr &ubOut) {
+void MemoryState::enqueueAsyncCopy(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,
+                                   std::vector<Elem> vals, const Z3Expr &pathCond, Z3Expr &ubOut) {
   recordUB(ctx(), ubOut, pathCond.land(smem_.at(dstView.bufId).alive.lnot()));
-  curAsyncGroup_.push_back(PendingAsyncCopy{dstView.bufId, dstView,
-                                            std::move(flatIdxs), std::move(vals),
-                                            pathCond});
+  curAsyncGroup_.push_back(
+      PendingAsyncCopy{dstView.bufId, dstView, std::move(flatIdxs), std::move(vals), pathCond});
 }
 
 void MemoryState::commitAsyncGroup() {
@@ -403,12 +406,11 @@ void MemoryState::applyAsyncCopy(const PendingAsyncCopy &copy) {
   auto it = smem_.find(copy.bufId);
   if (it == smem_.end() || copy.pathCond.isFalse())
     return;
-  writeSharedBufferElems(ctx(), it->second, copy.flatIndices, copy.values,
-                         copy.pathCond, env_.ptrBits, env_.trackFPRawBits);
+  writeSharedBufferElems(ctx(), it->second, copy.flatIndices, copy.values, copy.pathCond,
+                         env_.ptrBits, env_.trackFPRawBits);
 }
 
-static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a,
-                                     const MemDescVal &b) {
+static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a, const MemDescVal &b) {
   if (a.bufId != b.bufId)
     return ctx.boolVal(false);
   if (a.baseShape != b.baseShape)
@@ -424,27 +426,29 @@ static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a,
     } else {
       Z3Expr va = ia.isStatic ? ctx.bvVal(ia.staticVal, 64) : ia.symVal;
       Z3Expr vb = ib.isStatic ? ctx.bvVal(ib.staticVal, 64) : ib.symVal;
-      if (va.bvSize() < 64) va = va.zext(64 - va.bvSize());
-      if (vb.bvSize() < 64) vb = vb.zext(64 - vb.bvSize());
+      if (va.bvSize() < 64)
+        va = va.zext(64 - va.bvSize());
+      if (vb.bvSize() < 64)
+        vb = vb.zext(64 - vb.bvSize());
       conds.push_back(va.eq(vb));
     }
   }
-  if (a.prefixIndices.size() == b.prefixIndices.size() &&
-      a.shape.size() == b.shape.size()) {
+  if (a.prefixIndices.size() == b.prefixIndices.size() && a.shape.size() == b.shape.size()) {
     size_t rank = a.shape.size();
     llvm::SmallVector<int64_t, 4> aLen(rank, 0), bLen(rank, 0);
     for (size_t od = 0; od < rank; ++od) {
       size_t ad = a.perm.empty() ? od : static_cast<size_t>(a.perm[od]);
       size_t bd = b.perm.empty() ? od : static_cast<size_t>(b.perm[od]);
-      if (ad < rank) aLen[ad] = a.shape[od];
-      if (bd < rank) bLen[bd] = b.shape[od];
+      if (ad < rank)
+        aLen[ad] = a.shape[od];
+      if (bd < rank)
+        bLen[bd] = b.shape[od];
     }
     for (size_t d = 0; d < rank; ++d) {
       SymIdx oa = (d < a.subviewOffsets.size()) ? a.subviewOffsets[d] : SymIdx::fromConst(0);
       SymIdx ob = (d < b.subviewOffsets.size()) ? b.subviewOffsets[d] : SymIdx::fromConst(0);
       if (oa.isStatic && ob.isStatic) {
-        if (oa.staticVal + aLen[d] <= ob.staticVal ||
-            ob.staticVal + bLen[d] <= oa.staticVal)
+        if (oa.staticVal + aLen[d] <= ob.staticVal || ob.staticVal + bLen[d] <= oa.staticVal)
           return ctx.boolVal(false);
       }
     }
@@ -464,8 +468,7 @@ Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
   return ctx().mkOr(conds);
 }
 
-Z3Expr MemoryState::hasPendingWriteTo(const MemDescVal &md,
-                                      const Z3Expr &pathCond) const {
+Z3Expr MemoryState::hasPendingWriteTo(const MemDescVal &md, const Z3Expr &pathCond) const {
   std::vector<Z3Expr> conds;
   auto checkEntry = [&](const PendingAsyncCopy &c) {
     if (c.bufId != md.bufId)
@@ -486,8 +489,7 @@ Z3Expr MemoryState::hasPendingWriteTo(const MemDescVal &md,
 // Shared Buffer Conditional Merge Helper (called by MemoryState::mergeFromIf)
 //===----------------------------------------------------------------------===//
 
-SharedBuffer MemoryState::mergeSharedBuffer(const Z3Expr &cond,
-                                            const SharedBuffer &tb,
+SharedBuffer MemoryState::mergeSharedBuffer(const Z3Expr &cond, const SharedBuffer &tb,
                                             const SharedBuffer &fb) const {
   if (!tb.useArray && !fb.useArray) {
     SharedBuffer sb = tb;

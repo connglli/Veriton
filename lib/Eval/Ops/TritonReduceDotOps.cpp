@@ -14,11 +14,22 @@ template <> struct OpEval<triton::DotOp> {
     if (o.getInputPrecision() != triton::InputPrecision::IEEE)
       ec.st.approxHit = true;
     int64_t batch = 1, M = 0, K = 0, N = 0;
-    if (a.shape.size() == 2) { M = a.shape[0]; K = a.shape[1]; N = b.shape[1]; }
-    else if (a.shape.size() == 3) { batch = a.shape[0]; M = a.shape[1]; K = a.shape[2]; N = b.shape[2]; }
-    else { ec.st.err = "Unsupported tt.dot rank"; return false; }
+    if (a.shape.size() == 2) {
+      M = a.shape[0];
+      K = a.shape[1];
+      N = b.shape[1];
+    } else if (a.shape.size() == 3) {
+      batch = a.shape[0];
+      M = a.shape[1];
+      K = a.shape[2];
+      N = b.shape[2];
+    } else {
+      ec.st.err = "Unsupported tt.dot rank";
+      return false;
+    }
     bool isFP = isa<FloatType>(c.elemTy);
-    unsigned abw = mlirScalarBitWidth(a.elemTy), bbw = mlirScalarBitWidth(b.elemTy), cbw = mlirScalarBitWidth(c.elemTy);
+    unsigned abw = mlirScalarBitWidth(a.elemTy), bbw = mlirScalarBitWidth(b.elemTy),
+             cbw = mlirScalarBitWidth(c.elemTy);
     CTensor out{getShapeVec(o.getType()), c.elemTy, {}};
     for (int64_t bi = 0; bi < batch; ++bi)
       for (int64_t m = 0; m < M; ++m)
@@ -27,12 +38,18 @@ template <> struct OpEval<triton::DotOp> {
           for (int64_t k = 0; k < K; ++k) {
             CElem ea = a.elems[bi * M * K + m * K + k];
             CElem eb = b.elems[bi * K * N + k * N + n];
-            if (acc.poison || ea.poison || eb.poison) { acc = {true, 0}; continue; }
+            if (acc.poison || ea.poison || eb.poison) {
+              acc = {true, 0};
+              continue;
+            }
             if (isFP) {
-              llvm::APFloat fa = toAPF(ea.bits, a.elemTy), fb = toAPF(eb.bits, b.elemTy), fc = toAPF(acc.bits, c.elemTy);
+              llvm::APFloat fa = toAPF(ea.bits, a.elemTy), fb = toAPF(eb.bits, b.elemTy),
+                            fc = toAPF(acc.bits, c.elemTy);
               bool l = false;
-              if (a.elemTy != c.elemTy) fa.convert(fpSem(c.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
-              if (b.elemTy != c.elemTy) fb.convert(fpSem(c.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
+              if (a.elemTy != c.elemTy)
+                fa.convert(fpSem(c.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
+              if (b.elemTy != c.elemTy)
+                fb.convert(fpSem(c.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
               fa.multiply(fb, llvm::APFloat::rmNearestTiesToEven);
               fc.add(fa, llvm::APFloat::rmNearestTiesToEven);
               acc = {false, fromAPFCanon(fc)};
@@ -54,21 +71,25 @@ template <> struct OpEval<triton::ReduceOp> {
     int32_t ax = o.getAxis();
     size_t nIn = o.getSrcs().size();
     std::vector<const CTensor *> srcs;
-    for (Value v : o.getSrcs()) srcs.push_back(&std::get<CTensor>(ec.env[v]));
+    for (Value v : o.getSrcs())
+      srcs.push_back(&std::get<CTensor>(ec.env[v]));
     auto ssh = srcs[0]->shape;
     int64_t axLen = ssh[ax];
     llvm::SmallVector<int64_t, 4> osh;
     for (size_t d = 0; d < ssh.size(); ++d)
-      if (static_cast<int32_t>(d) != ax) osh.push_back(ssh[d]);
+      if (static_cast<int32_t>(d) != ax)
+        osh.push_back(ssh[d]);
     Block &comb = o.getCombineOp().front();
     std::vector<std::vector<CElem>> outL(nIn);
     llvm::SmallVector<int64_t, 4> oc, sc;
     for (size_t of = 0; of < numelFromShape(osh); ++of) {
       coordsFromFlat(of, osh, oc);
-      sc = oc; sc.insert(sc.begin() + ax, 0);
+      sc = oc;
+      sc.insert(sc.begin() + ax, 0);
       size_t f0 = flatFromCoords(sc, ssh);
       std::vector<CVal> accs;
-      for (size_t r = 0; r < nIn; ++r) accs.push_back(CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[f0]}});
+      for (size_t r = 0; r < nIn; ++r)
+        accs.push_back(CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[f0]}});
       for (int64_t k = 1; k < axLen; ++k) {
         sc[ax] = k;
         size_t fk = flatFromCoords(sc, ssh);
@@ -78,11 +99,14 @@ template <> struct OpEval<triton::ReduceOp> {
           sub[comb.getArgument(nIn + r)] = CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[fk]}};
         }
         std::vector<CVal> nxt;
-        if (!ec.execBlock(comb, sub, nxt, ec.rec)) return false;
-        if (ec.st.ub || ec.st.boundHit) return true;
+        if (!ec.execBlock(comb, sub, nxt, ec.rec))
+          return false;
+        if (ec.st.ub || ec.st.boundHit)
+          return true;
         accs = std::move(nxt);
       }
-      for (size_t r = 0; r < nIn; ++r) outL[r].push_back(std::get<CTensor>(accs[r]).elems[0]);
+      for (size_t r = 0; r < nIn; ++r)
+        outL[r].push_back(std::get<CTensor>(accs[r]).elems[0]);
     }
     for (size_t r = 0; r < nIn; ++r) {
       Type rty = o->getResult(r).getType();
@@ -98,24 +122,28 @@ template <> struct OpEval<triton::ScanOp> {
     bool rev = o.getReverse();
     size_t nIn = o.getSrcs().size();
     std::vector<const CTensor *> srcs;
-    for (Value v : o.getSrcs()) srcs.push_back(&std::get<CTensor>(ec.env[v]));
+    for (Value v : o.getSrcs())
+      srcs.push_back(&std::get<CTensor>(ec.env[v]));
     auto ssh = srcs[0]->shape;
     int64_t axLen = ssh[ax];
     llvm::SmallVector<int64_t, 4> osh;
     for (size_t d = 0; d < ssh.size(); ++d)
-      if (static_cast<int32_t>(d) != ax) osh.push_back(ssh[d]);
+      if (static_cast<int32_t>(d) != ax)
+        osh.push_back(ssh[d]);
     Block &comb = o.getCombineOp().front();
     std::vector<std::vector<CElem>> outL(nIn, std::vector<CElem>(srcs[0]->elems.size()));
     llvm::SmallVector<int64_t, 4> oc, sc;
     for (size_t of = 0; of < numelFromShape(osh); ++of) {
       coordsFromFlat(of, osh, oc);
-      sc = oc; sc.insert(sc.begin() + ax, 0);
+      sc = oc;
+      sc.insert(sc.begin() + ax, 0);
       std::vector<CVal> accs;
       for (int64_t step = 0; step < axLen; ++step) {
         sc[ax] = rev ? (axLen - 1 - step) : step;
         size_t fk = flatFromCoords(sc, ssh);
         std::vector<CVal> cur;
-        for (size_t r = 0; r < nIn; ++r) cur.push_back(CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[fk]}});
+        for (size_t r = 0; r < nIn; ++r)
+          cur.push_back(CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[fk]}});
         if (step == 0) {
           accs = std::move(cur);
         } else {
@@ -125,11 +153,14 @@ template <> struct OpEval<triton::ScanOp> {
             sub[comb.getArgument(nIn + r)] = cur[r];
           }
           std::vector<CVal> nxt;
-          if (!ec.execBlock(comb, sub, nxt, ec.rec)) return false;
-          if (ec.st.ub || ec.st.boundHit) return true;
+          if (!ec.execBlock(comb, sub, nxt, ec.rec))
+            return false;
+          if (ec.st.ub || ec.st.boundHit)
+            return true;
           accs = std::move(nxt);
         }
-        for (size_t r = 0; r < nIn; ++r) outL[r][fk] = std::get<CTensor>(accs[r]).elems[0];
+        for (size_t r = 0; r < nIn; ++r)
+          outL[r][fk] = std::get<CTensor>(accs[r]).elems[0];
       }
     }
     for (size_t r = 0; r < nIn; ++r) {

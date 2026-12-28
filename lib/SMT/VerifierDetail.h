@@ -21,9 +21,7 @@
 namespace veriton {
 namespace verifier_detail {
 
-inline Z3Expr fpEqual(const Z3Expr &a, const Z3Expr &b) {
-  return a.eq(b);
-}
+inline Z3Expr fpEqual(const Z3Expr &a, const Z3Expr &b) { return a.eq(b); }
 
 inline Z3Expr fpValueRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt) {
   Z3Expr exactEq = src.val.eq(tgt.val);
@@ -71,9 +69,8 @@ inline llvm::SmallVector<int64_t, 4> parseHintDimVec(mlir::Attribute attr) {
   return out;
 }
 
-inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv,
-                                      mlir::DictionaryAttr attrs, bool isTargetUB,
-                                      bool skipScalarDiv,
+inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::DictionaryAttr attrs,
+                                      bool isTargetUB, bool skipScalarDiv,
                                       std::vector<Z3Expr> &outConds) {
   if (!attrs || tv.elems.empty())
     return;
@@ -91,7 +88,8 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv,
   for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
     strides[d] = strides[d + 1] * static_cast<size_t>(shape[d + 1]);
 
-  bool isIntOrPtr = mlir::isa<mlir::IntegerType, mlir::IndexType, mlir::triton::PointerType>(tv.elemType);
+  bool isIntOrPtr =
+      mlir::isa<mlir::IntegerType, mlir::IndexType, mlir::triton::PointerType>(tv.elemType);
   unsigned bw = isIntOrPtr ? tv.elems[0].val.bvSize() : 0;
   unsigned ptrStride = 1;
   if (auto pt = mlir::dyn_cast<mlir::triton::PointerType>(tv.elemType))
@@ -145,10 +143,10 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv,
   }
 }
 
-inline std::optional<SymVal> makeSymbolicArg(
-    Z3Ctx &ctx, unsigned idx, mlir::Type ty, mlir::DictionaryAttr argAttrs,
-    bool allowPoisonInput, unsigned ptrBits, bool trackFPRawBits,
-    std::vector<Z3Expr> &preconds, std::string &errOut) {
+inline std::optional<SymVal> makeSymbolicArg(Z3Ctx &ctx, unsigned idx, mlir::Type ty,
+                                             mlir::DictionaryAttr argAttrs, bool allowPoisonInput,
+                                             unsigned ptrBits, bool trackFPRawBits,
+                                             std::vector<Z3Expr> &preconds, std::string &errOut) {
   if (auto tdTy = mlir::dyn_cast<mlir::triton::TensorDescType>(ty)) {
     size_t tdNumel = 0;
     if (!numelFromShapeChecked(tdTy.getShape(), tdNumel)) {
@@ -162,8 +160,8 @@ inline std::optional<SymVal> makeSymbolicArg(
     }
     std::string pfx = "arg" + std::to_string(idx);
     TensorDescVal td;
-    Z3Expr baseNp = allowPoisonInput ? ctx.constVar(pfx + "_base_np", ctx.boolSort())
-                                     : ctx.boolVal(true);
+    Z3Expr baseNp =
+        allowPoisonInput ? ctx.constVar(pfx + "_base_np", ctx.boolSort()) : ctx.boolVal(true);
     td.base = Elem{ctx.constVar(pfx + "_base", ctx.bvSort(ptrBits)), baseNp};
     auto bsh = tdTy.getShape();
     td.blockShape.assign(bsh.begin(), bsh.end());
@@ -182,8 +180,8 @@ inline std::optional<SymVal> makeSymbolicArg(
     td.padNaN = ctx.constVar(pfx + "_pad_nan", ctx.boolSort());
     return SymVal{std::move(td)};
   }
-  if (!mlir::isa<mlir::IntegerType, mlir::IndexType, mlir::FloatType,
-                 mlir::triton::PointerType, mlir::RankedTensorType>(ty)) {
+  if (!mlir::isa<mlir::IntegerType, mlir::IndexType, mlir::FloatType, mlir::triton::PointerType,
+                 mlir::RankedTensorType>(ty)) {
     errOut = "Unsupported function argument type";
     return std::nullopt;
   }
@@ -260,15 +258,15 @@ inline std::string fmtElem(const Z3Model &m, const Elem &e, bool preserveNaNBits
   return m.eval(e.val).str();
 }
 
-inline std::string fmtTV(const Z3Model &m, const TensorVal &tv,
-                         bool preserveNaNBits, bool fullTensors = false,
-                         size_t defaultLimit = 8) {
+inline std::string fmtTV(const Z3Model &m, const TensorVal &tv, bool preserveNaNBits,
+                         bool fullTensors = false, size_t defaultLimit = 8) {
   if (tv.numel() == 1)
     return fmtElem(m, tv.elems[0], preserveNaNBits);
   std::string s = "[";
   size_t lim = fullTensors ? tv.numel() : std::min<size_t>(tv.numel(), defaultLimit);
   for (size_t k = 0; k < lim; ++k) {
-    if (k) s += ", ";
+    if (k)
+      s += ", ";
     s += fmtElem(m, tv.elems[k], preserveNaNBits);
   }
   if (tv.numel() > lim)
@@ -279,12 +277,14 @@ inline std::string fmtTV(const Z3Model &m, const TensorVal &tv,
 inline std::string fmtTD(const Z3Model &m, const TensorDescVal &td) {
   std::string s = "{base=" + fmtElem(m, td.base) + ", shape=[";
   for (size_t d = 0; d < td.shape.size(); ++d) {
-    if (d) s += ", ";
+    if (d)
+      s += ", ";
     s += fmtElem(m, td.shape[d]);
   }
   s += "], strides=[";
   for (size_t d = 0; d < td.strides.size(); ++d) {
-    if (d) s += ", ";
+    if (d)
+      s += ", ";
     s += fmtElem(m, td.strides[d]);
   }
   s += "], pad=";
@@ -293,22 +293,18 @@ inline std::string fmtTD(const Z3Model &m, const TensorDescVal &td) {
 }
 
 inline std::string fmtBD(const Z3Model &m, const BufferDescVal &bd) {
-  return "{base=" + fmtElem(m, bd.base) +
-         ", num_records=" + fmtElem(m, bd.numRecords) + "}";
+  return "{base=" + fmtElem(m, bd.base) + ", num_records=" + fmtElem(m, bd.numRecords) + "}";
 }
 
-inline std::map<std::string, std::string> extractCex(
-    Z3Ctx &ctx,
-    const Z3Model &m,
-    const std::vector<SymVal> &symArgs,
-    const std::vector<SymVal> &srcRets,
-    const std::vector<SymVal> &tgtRets,
-    bool fullTensors = false,
-    bool includeMismatchLane = false) {
+inline std::map<std::string, std::string>
+extractCex(Z3Ctx &ctx, const Z3Model &m, const std::vector<SymVal> &symArgs,
+           const std::vector<SymVal> &srcRets, const std::vector<SymVal> &tgtRets,
+           bool fullTensors = false, bool includeMismatchLane = false) {
   std::map<std::string, std::string> cex;
   for (size_t i = 0; i < symArgs.size(); ++i) {
     if (std::holds_alternative<TensorVal>(symArgs[i]))
-      cex["%arg" + std::to_string(i)] = fmtTV(m, std::get<TensorVal>(symArgs[i]), true, fullTensors);
+      cex["%arg" + std::to_string(i)] =
+          fmtTV(m, std::get<TensorVal>(symArgs[i]), true, fullTensors);
     else if (std::holds_alternative<TensorDescVal>(symArgs[i]))
       cex["%arg" + std::to_string(i)] = fmtTD(m, std::get<TensorDescVal>(symArgs[i]));
     else if (std::holds_alternative<BufferDescVal>(symArgs[i]))
@@ -338,7 +334,10 @@ inline std::map<std::string, std::string> extractCex(
         for (size_t k = 0; k < sr.numel(); ++k) {
           bool sDef = m.eval(sr.elems[k].np).isTrue();
           bool tDef = m.eval(tr.elems[k].np).isTrue();
-          bool laneViol = sDef && (!tDef || m.eval(elemValRefines(ctx, sr.elems[k], tr.elems[k], sr.elemType)).isFalse());
+          bool laneViol =
+              sDef &&
+              (!tDef ||
+               m.eval(elemValRefines(ctx, sr.elems[k], tr.elems[k], sr.elemType)).isFalse());
           if (laneViol) {
             std::string sv = fmtElem(m, sr.elems[k]);
             std::string tv = fmtElem(m, tr.elems[k]);
@@ -346,7 +345,8 @@ inline std::map<std::string, std::string> extractCex(
             coordsFromFlat(k, sr.shape, coords);
             std::string coordStr = "ret_" + std::to_string(i) + "[";
             for (size_t d = 0; d < coords.size(); ++d) {
-              if (d) coordStr += ", ";
+              if (d)
+                coordStr += ", ";
               coordStr += std::to_string(coords[d]);
             }
             coordStr += "] (src=" + sv + ", tgt=" + tv + ")";
@@ -360,8 +360,7 @@ inline std::map<std::string, std::string> extractCex(
   return cex;
 }
 
-inline void collectUsedGridPreconds(llvm::ArrayRef<mlir::Operation *> funcs,
-                                    SharedEnv &shared,
+inline void collectUsedGridPreconds(llvm::ArrayRef<mlir::Operation *> funcs, SharedEnv &shared,
                                     std::vector<Z3Expr> &preconds) {
   bool axisUsed[3] = {false, false, false};
   llvm::SmallPtrSet<mlir::Operation *, 16> visited;

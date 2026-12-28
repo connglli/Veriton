@@ -11,8 +11,7 @@ using namespace mlir;
 
 namespace veriton {
 
-bool ConcreteExec::execFunc(Operation *fn, const std::vector<CVal> &args,
-                            std::vector<CVal> &rets,
+bool ConcreteExec::execFunc(Operation *fn, const std::vector<CVal> &args, std::vector<CVal> &rets,
                             std::vector<std::pair<Value, CVal>> *rec) {
   Region &body = fn->getRegion(0);
   Block &entry = body.front();
@@ -25,8 +24,7 @@ bool ConcreteExec::execFunc(Operation *fn, const std::vector<CVal> &args,
   return execRegion(body, std::move(env), rets, rec);
 }
 
-bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env,
-                              std::vector<CVal> &rets,
+bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env, std::vector<CVal> &rets,
                               std::vector<std::pair<Value, CVal>> *rec) {
   Block *cur = &reg.front();
   unsigned steps = 0;
@@ -85,8 +83,7 @@ bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env,
 }
 
 bool ConcreteExec::execBlock(Block &blk, llvm::DenseMap<Value, CVal> &env,
-                             std::vector<CVal> &yielded,
-                             std::vector<std::pair<Value, CVal>> *rec) {
+                             std::vector<CVal> &yielded, std::vector<std::pair<Value, CVal>> *rec) {
   for (Operation &op : blk) {
     if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp, scf::ConditionOp,
             triton::ReduceReturnOp, triton::ScanReturnOp>(op)) {
@@ -103,8 +100,7 @@ bool ConcreteExec::execBlock(Block &blk, llvm::DenseMap<Value, CVal> &env,
   return true;
 }
 
-bool ConcreteExec::execStructuredControlFlow(Operation &op,
-                                             llvm::DenseMap<Value, CVal> &env,
+bool ConcreteExec::execStructuredControlFlow(Operation &op, llvm::DenseMap<Value, CVal> &env,
                                              std::vector<std::pair<Value, CVal>> *rec) {
   auto setR = [&](unsigned idx, CVal v) {
     Value res = op.getResult(idx);
@@ -180,8 +176,7 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op,
         return true;
       cur = std::move(nxt);
       uint64_t maxU = maskU(~0ULL, bw);
-      bool ivOv = isU ? (iv > maxU - stU)
-                      : (toS(iv, bw) > toS(maxU >> 1, bw) - toS(stU, bw));
+      bool ivOv = isU ? (iv > maxU - stU) : (toS(iv, bw) > toS(maxU >> 1, bw) - toS(stU, bw));
       if (ivOv) {
         st_.setUB("scf.for IV increment overflow");
         return true;
@@ -261,8 +256,8 @@ bool ConcreteExec::execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
       return false;
     }
     if (isa<FloatType>(ety) &&
-        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type,
-             Float8E5M2Type, Float8E4M3FNType>(ety)) {
+        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type, Float8E4M3FNType>(
+            ety)) {
       st_.err = "Unsupported floating-point type";
       return false;
     }
@@ -354,7 +349,8 @@ static void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, Eva
       if (isIntOrPtr && cont > 1 && (cd % cont) != 0) {
         size_t bf = f - static_cast<size_t>(cd % cont) * strides[d];
         if (!tv.elems[bf].poison && !tv.elems[f].poison) {
-          uint64_t exp = maskU(tv.elems[bf].bits + static_cast<uint64_t>(cd % cont) * ptrStride, bw);
+          uint64_t exp =
+              maskU(tv.elems[bf].bits + static_cast<uint64_t>(cd % cont) * ptrStride, bw);
           if (maskU(tv.elems[f].bits, bw) != exp)
             st.setUB("callee parameter tt.contiguity violated");
         }
@@ -373,10 +369,12 @@ static void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, Eva
   }
 }
 
-static bool evalCallOp(Operation &op, StringRef calleeName, ValueRange operands,
-                       EvalContext &ec) {
+static bool evalCallOp(Operation &op, StringRef calleeName, ValueRange operands, EvalContext &ec) {
   ModuleOp mod = op.getParentOfType<ModuleOp>();
-  if (!mod) { ec.st.err = "Call op outside module"; return false; }
+  if (!mod) {
+    ec.st.err = "Call op outside module";
+    return false;
+  }
   auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName);
   if (!callee || callee.isExternal() || callee->getNumRegions() == 0 ||
       callee->getRegion(0).empty()) {

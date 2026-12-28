@@ -1,9 +1,9 @@
 #pragma once
 
-#include "veriton/Common.h"
-#include "veriton/Z3Wrap.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Types.h"
+#include "veriton/Common.h"
+#include "veriton/Z3Wrap.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -21,7 +21,7 @@ namespace veriton {
 
 struct Elem {
   Z3Expr val;
-  Z3Expr np; // true => non-poison, false => poison
+  Z3Expr np;                     // true => non-poison, false => poison
   std::optional<Z3Expr> rawBits; // exact IEEE bitvector when known (preserves NaN payloads)
   std::optional<Z3Expr> anyZero; // bool: true => FP zero may take either sign (fastmath<nsz>)
 };
@@ -54,8 +54,7 @@ struct SymIdx {
   }
 };
 
-std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, mlir::Type ty,
-                                         unsigned ptrBits = 64);
+std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, mlir::Type ty, unsigned ptrBits = 64);
 Z3Expr defaultScalarVal(Z3Ctx &ctx, mlir::Type ty, unsigned ptrBits = 64);
 Z3Expr elemToBV(Z3Ctx &ctx, const Elem &e);
 Z3Expr elemAnyZero(Z3Ctx &ctx, const Elem &e);
@@ -141,18 +140,16 @@ struct VolatileEvent {
 
 struct GlobalMemConfig {
   bool allowPoisonInput = true;
-  unsigned granularity = 1; // power of 2 in {1, 2, 4, 8} bytes per global memory slot
-  unsigned ptrBits = 64;    // compact address bitwidth in [12, 64] for non-escaping pointers
+  unsigned granularity = 1;   // power of 2 in {1, 2, 4, 8} bytes per global memory slot
+  unsigned ptrBits = 64;      // compact address bitwidth in [12, 64] for non-escaping pointers
   bool trackFPRawBits = true; // true iff any op observes exact FP bit patterns (bitcast / FP store)
 };
 
 // Statically analyze functions to pick the largest sound power-of-two global
 // memory slot granularity (1, 2, 4, or 8 bytes) and smallest sound pointer
 // bitwidth when pointers do not escape.
-GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<mlir::Operation *> funcs,
-                                 bool allowPoisonInput,
-                                 unsigned maxUnroll = 8,
-                                 bool hasPinnedPtrArg = false);
+GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<mlir::Operation *> funcs, bool allowPoisonInput,
+                                 unsigned maxUnroll = 8, bool hasPinnedPtrArg = false);
 
 // Shared initial global memory state and slot-level read/write permissions.
 // Shared between src and tgt during translation validation.
@@ -164,10 +161,10 @@ struct GlobalMemEnv {
   bool allowPoisonInput = true;
   bool initMemNpAllTrue = false;
   bool trackFPRawBits = true;
-  Z3Expr initMem;           // Array(bv(ptrBits - granShift), bv(8 * granularity))
-  Z3Expr initMemNp;         // Array(bv(ptrBits - granShift), bool)
-  Z3Expr validRead;         // Array(bv(ptrBits - granShift), bool)
-  Z3Expr validWrite;        // Array(bv(ptrBits - granShift), bool)
+  Z3Expr initMem;    // Array(bv(ptrBits - granShift), bv(8 * granularity))
+  Z3Expr initMemNp;  // Array(bv(ptrBits - granShift), bool)
+  Z3Expr validRead;  // Array(bv(ptrBits - granShift), bool)
+  Z3Expr validWrite; // Array(bv(ptrBits - granShift), bool)
   std::map<std::pair<size_t, unsigned>, std::pair<Z3Expr, Z3Expr>> volatileReads;
 
   explicit GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg = {});
@@ -206,45 +203,39 @@ public:
   unsigned ptrBits() const { return env_.ptrBits; }
 
   // ---- Global flat byte-addressed memory ----
-  Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,
-                 const Z3Expr &active, Z3Expr &ubOut);
+  Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy, const Z3Expr &active,
+                 Z3Expr &ubOut);
   Elem loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,
                          const Z3Expr &active, Z3Expr &ubOut);
-  void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy,
-                  const Z3Expr &active, Z3Expr &ubOut);
+  void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy, const Z3Expr &active,
+                  Z3Expr &ubOut);
 
   bool hasGlobalWrites() const { return !writtenAddrs_.empty(); }
   bool hasVolatileEvents() const { return !volatileEvents_.empty(); }
   bool identicalGlobalTo(const MemoryState &other) const {
-    return mem_.raw() == other.mem_.raw() &&
-           memNpAllTrue_ == other.memNpAllTrue_ &&
+    return mem_.raw() == other.mem_.raw() && memNpAllTrue_ == other.memNpAllTrue_ &&
            (memNpAllTrue_ || memNp_.raw() == other.memNp_.raw());
   }
   MemoryRefinementQuery buildGlobalRefinementMismatch(const MemoryState &tgt) const;
   Z3Expr buildVolatileMismatch(const MemoryState &tgt) const;
 
   // ---- Disjoint logical SMEM / TMEM buffers & MemDesc views ----
-  int allocBuffer(llvm::ArrayRef<int64_t> shape, mlir::Type elemTy,
-                  std::vector<Elem> initElems);
-  void deallocBuffer(int bufId, const Z3Expr &active, Z3Expr &ubOut,
-                     bool checkAsyncHazard = true);
+  int allocBuffer(llvm::ArrayRef<int64_t> shape, mlir::Type elemTy, std::vector<Elem> initElems);
+  void deallocBuffer(int bufId, const Z3Expr &active, Z3Expr &ubOut, bool checkAsyncHazard = true);
 
   std::optional<std::vector<SymIdx>> resolveViewIndices(const MemDescVal &md,
                                                         std::string &errOut) const;
-  std::vector<Elem> readBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
-                               const Z3Expr &active, Z3Expr &ubOut,
-                               const MemDescVal *asyncHazardView = nullptr) const;
-  void writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
-                   const std::vector<Elem> &vals, const Z3Expr &active,
-                   Z3Expr &ubOut,
+  std::vector<Elem> readBuffer(int bufId, const std::vector<SymIdx> &flatIdxs, const Z3Expr &active,
+                               Z3Expr &ubOut, const MemDescVal *asyncHazardView = nullptr) const;
+  void writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs, const std::vector<Elem> &vals,
+                   const Z3Expr &active, Z3Expr &ubOut,
                    const MemDescVal *asyncHazardView = nullptr);
 
   Z3Expr bufferAlive(int bufId) const { return smem_.at(bufId).alive; }
 
   // ---- Asynchronous global-to-SMEM copy queue ----
   void enqueueAsyncCopy(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,
-                        std::vector<Elem> vals, const Z3Expr &pathCond,
-                        Z3Expr &ubOut);
+                        std::vector<Elem> vals, const Z3Expr &pathCond, Z3Expr &ubOut);
   void commitAsyncGroup();
   void waitAsyncGroups(int32_t keepNum);
   Z3Expr hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const;
@@ -253,8 +244,7 @@ public:
   // ---- Control-flow snapshot / restore / conditional merge ----
   MemorySnapshot snapshot() const;
   void restore(const MemorySnapshot &s);
-  void mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
-                   const MemorySnapshot &fSnap);
+  void mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap, const MemorySnapshot &fSnap);
 
 private:
   static void recordUB(Z3Ctx &c, Z3Expr &ubOut, const Z3Expr &cond);

@@ -132,12 +132,9 @@ struct ConcreteRefutation {
   double elapsedSec = 0.0;
 };
 
-ConcreteRefutation tryConcretePrecheck(mlir::Operation *srcFunc,
-                                       mlir::Operation *tgtFunc,
-                                       unsigned srcUnroll,
-                                       unsigned tgtUnroll,
-                                       bool checkMemory = true,
-                                       bool cexFull = false);
+ConcreteRefutation tryConcretePrecheck(mlir::Operation *srcFunc, mlir::Operation *tgtFunc,
+                                       unsigned srcUnroll, unsigned tgtUnroll,
+                                       bool checkMemory = true, bool cexFull = false);
 
 class ConcreteExec {
   friend struct EvalContext;
@@ -145,8 +142,7 @@ class ConcreteExec {
 public:
   explicit ConcreteExec(EvalState &st) : st_(st) {}
 
-  bool execFunc(mlir::Operation *fn, const std::vector<CVal> &args,
-                std::vector<CVal> &rets,
+  bool execFunc(mlir::Operation *fn, const std::vector<CVal> &args, std::vector<CVal> &rets,
                 std::vector<std::pair<mlir::Value, CVal>> *rec = nullptr);
 
   bool execRegion(mlir::Region &reg, llvm::DenseMap<mlir::Value, CVal> initEnv,
@@ -155,14 +151,12 @@ public:
 
 private:
   bool execBlock(mlir::Block &blk, llvm::DenseMap<mlir::Value, CVal> &env,
-                 std::vector<CVal> &yielded,
-                 std::vector<std::pair<mlir::Value, CVal>> *rec);
+                 std::vector<CVal> &yielded, std::vector<std::pair<mlir::Value, CVal>> *rec);
 
   bool execOp(mlir::Operation &op, llvm::DenseMap<mlir::Value, CVal> &env,
               std::vector<std::pair<mlir::Value, CVal>> *rec);
 
-  bool execStructuredControlFlow(mlir::Operation &op,
-                                 llvm::DenseMap<mlir::Value, CVal> &env,
+  bool execStructuredControlFlow(mlir::Operation &op, llvm::DenseMap<mlir::Value, CVal> &env,
                                  std::vector<std::pair<mlir::Value, CVal>> *rec);
 
   EvalState &st_;

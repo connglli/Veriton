@@ -16,8 +16,7 @@ namespace veriton {
 //   template <> struct OpEval<mlir::arith::AddIOp> {
 //     static bool eval(mlir::arith::AddIOp op, EvalContext &ec);
 //   };
-template <typename OpT>
-struct OpEval;
+template <typename OpT> struct OpEval;
 
 using EvalHandler = bool (*)(mlir::Operation &op, EvalContext &ec);
 
@@ -25,8 +24,7 @@ class EvalOpRegistry {
 public:
   static const EvalOpRegistry &instance();
 
-  template <typename OpT>
-  void add() {
+  template <typename OpT> void add() {
     llvm::StringRef name = OpT::getOperationName();
     assert(!handlers_.count(name) && "Duplicate Eval op registration");
     handlers_[name] = [](mlir::Operation &op, EvalContext &ec) {
@@ -39,10 +37,7 @@ public:
     handlers_[opName] = fn;
   }
 
-  template <typename OpT>
-  void addTerminator() {
-    terminators_.insert(OpT::getOperationName());
-  }
+  template <typename OpT> void addTerminator() { terminators_.insert(OpT::getOperationName()); }
 
   std::optional<bool> dispatch(mlir::Operation &op, EvalContext &ec) const {
     auto it = handlers_.find(op.getName().getStringRef());

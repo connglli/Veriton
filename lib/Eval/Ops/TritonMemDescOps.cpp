@@ -16,11 +16,17 @@ static bool evalMaskedStore(EvalContext &ec, Value ptrV, Value valV, Value maskV
   for (size_t i = 0; i < pt.elems.size(); ++i) {
     bool m = true;
     if (mt) {
-      if (mt->elems[i].poison) { ec.st.setUB("store poison mask"); return true; }
+      if (mt->elems[i].poison) {
+        ec.st.setUB("store poison mask");
+        return true;
+      }
       m = (mt->elems[i].bits & 1) != 0;
     }
     if (m) {
-      if (pt.elems[i].poison) { ec.st.setUB("store poison ptr"); return true; }
+      if (pt.elems[i].poison) {
+        ec.st.setUB("store poison ptr");
+        return true;
+      }
       ec.st.storeBytes(pt.elems[i].bits, vt.elems[i], vt.elemTy);
     }
   }
@@ -40,14 +46,19 @@ template <> struct OpEval<triton::LoadOp> {
     for (size_t i = 0; i < pt.elems.size(); ++i) {
       bool m = true;
       if (mt) {
-        if (mt->elems[i].poison) { ec.st.setUB("load poison mask"); return true; }
+        if (mt->elems[i].poison) {
+          ec.st.setUB("load poison mask");
+          return true;
+        }
         m = (mt->elems[i].bits & 1) != 0;
       }
       if (m) {
-        if (pt.elems[i].poison) { ec.st.setUB("load poison ptr"); return true; }
-        out.elems.push_back(o.getIsVolatile()
-                                ? ec.st.loadVolatileBytes(pt.elems[i].bits, nb, ety)
-                                : ec.st.loadBytes(pt.elems[i].bits, nb, ety));
+        if (pt.elems[i].poison) {
+          ec.st.setUB("load poison ptr");
+          return true;
+        }
+        out.elems.push_back(o.getIsVolatile() ? ec.st.loadVolatileBytes(pt.elems[i].bits, nb, ety)
+                                              : ec.st.loadBytes(pt.elems[i].bits, nb, ety));
       } else {
         out.elems.push_back(ot ? ot->elems[i] : CElem{true, 0});
       }
@@ -91,33 +102,60 @@ template <> struct OpEval<triton::AtomicRMWOp> {
     for (size_t i = 0; i < pt.elems.size(); ++i) {
       bool m = true;
       if (mt) {
-        if (mt->elems[i].poison) { ec.st.setUB("atomic_rmw poison mask"); return true; }
+        if (mt->elems[i].poison) {
+          ec.st.setUB("atomic_rmw poison mask");
+          return true;
+        }
         m = (mt->elems[i].bits & 1) != 0;
       }
       if (m) {
-        if (pt.elems[i].poison) { ec.st.setUB("atomic_rmw poison ptr"); return true; }
+        if (pt.elems[i].poison) {
+          ec.st.setUB("atomic_rmw poison ptr");
+          return true;
+        }
         CElem old = ec.st.loadBytes(pt.elems[i].bits, nb, vt.elemTy);
         CElem ev = vt.elems[i];
         CElem nv{(rmwOp == triton::RMWOp::XCHG) ? ev.poison : (old.poison || ev.poison), 0,
                  (rmwOp == triton::RMWOp::XCHG) ? ev.anyZero : false};
         if (!nv.poison) {
           switch (rmwOp) {
-          case triton::RMWOp::ADD: nv.bits = maskU(old.bits + ev.bits, bw); break;
-          case triton::RMWOp::FADD: { auto f = toAPF(old.bits, vt.elemTy); f.add(toAPF(ev.bits, vt.elemTy), llvm::APFloat::rmNearestTiesToEven); nv.bits = fromAPFCanon(f); break; }
-          case triton::RMWOp::AND: nv.bits = old.bits & ev.bits; break;
-          case triton::RMWOp::OR:  nv.bits = old.bits | ev.bits; break;
-          case triton::RMWOp::XOR: nv.bits = old.bits ^ ev.bits; break;
-          case triton::RMWOp::XCHG: nv.bits = ev.bits; break;
+          case triton::RMWOp::ADD:
+            nv.bits = maskU(old.bits + ev.bits, bw);
+            break;
+          case triton::RMWOp::FADD: {
+            auto f = toAPF(old.bits, vt.elemTy);
+            f.add(toAPF(ev.bits, vt.elemTy), llvm::APFloat::rmNearestTiesToEven);
+            nv.bits = fromAPFCanon(f);
+            break;
+          }
+          case triton::RMWOp::AND:
+            nv.bits = old.bits & ev.bits;
+            break;
+          case triton::RMWOp::OR:
+            nv.bits = old.bits | ev.bits;
+            break;
+          case triton::RMWOp::XOR:
+            nv.bits = old.bits ^ ev.bits;
+            break;
+          case triton::RMWOp::XCHG:
+            nv.bits = ev.bits;
+            break;
           case triton::RMWOp::MAX:
-            nv.bits = isFP ? fromAPFCanon(llvm::maximumnum(toAPF(old.bits, vt.elemTy), toAPF(ev.bits, vt.elemTy)))
+            nv.bits = isFP ? fromAPFCanon(llvm::maximumnum(toAPF(old.bits, vt.elemTy),
+                                                           toAPF(ev.bits, vt.elemTy)))
                            : (toS(old.bits, bw) > toS(ev.bits, bw) ? old.bits : ev.bits);
             break;
           case triton::RMWOp::MIN:
-            nv.bits = isFP ? fromAPFCanon(llvm::minimumnum(toAPF(old.bits, vt.elemTy), toAPF(ev.bits, vt.elemTy)))
+            nv.bits = isFP ? fromAPFCanon(llvm::minimumnum(toAPF(old.bits, vt.elemTy),
+                                                           toAPF(ev.bits, vt.elemTy)))
                            : (toS(old.bits, bw) < toS(ev.bits, bw) ? old.bits : ev.bits);
             break;
-          case triton::RMWOp::UMAX: nv.bits = old.bits > ev.bits ? old.bits : ev.bits; break;
-          case triton::RMWOp::UMIN: nv.bits = old.bits < ev.bits ? old.bits : ev.bits; break;
+          case triton::RMWOp::UMAX:
+            nv.bits = old.bits > ev.bits ? old.bits : ev.bits;
+            break;
+          case triton::RMWOp::UMIN:
+            nv.bits = old.bits < ev.bits ? old.bits : ev.bits;
+            break;
           }
         }
         ec.st.storeBytes(pt.elems[i].bits, nv, vt.elemTy);
@@ -141,11 +179,17 @@ template <> struct OpEval<triton::AtomicLoadOp> {
     for (size_t i = 0; i < pt.elems.size(); ++i) {
       bool m = true;
       if (mt) {
-        if (mt->elems[i].poison) { ec.st.setUB("atomic_load poison mask"); return true; }
+        if (mt->elems[i].poison) {
+          ec.st.setUB("atomic_load poison mask");
+          return true;
+        }
         m = (mt->elems[i].bits & 1) != 0;
       }
       if (m) {
-        if (pt.elems[i].poison) { ec.st.setUB("atomic_load poison ptr"); return true; }
+        if (pt.elems[i].poison) {
+          ec.st.setUB("atomic_load poison ptr");
+          return true;
+        }
         out.elems.push_back(ec.st.loadBytes(pt.elems[i].bits, nb, ety));
       } else {
         out.elems.push_back({true, 0});
@@ -164,9 +208,15 @@ template <> struct OpEval<triton::AtomicCASOp> {
     unsigned nb = mlirScalarByteWidth(vt.elemTy), bw = mlirScalarBitWidth(vt.elemTy);
     CTensor out{vt.shape, vt.elemTy, {}};
     for (size_t i = 0; i < pt.elems.size(); ++i) {
-      if (pt.elems[i].poison || ct.elems[i].poison) { ec.st.setUB("atomic_cas poison ptr/cmp"); return true; }
+      if (pt.elems[i].poison || ct.elems[i].poison) {
+        ec.st.setUB("atomic_cas poison ptr/cmp");
+        return true;
+      }
       CElem old = ec.st.loadBytes(pt.elems[i].bits, nb, vt.elemTy);
-      if (old.poison) { ec.st.setUB("atomic_cas poison mem"); return true; }
+      if (old.poison) {
+        ec.st.setUB("atomic_cas poison mem");
+        return true;
+      }
       if (maskU(old.bits, bw) == maskU(ct.elems[i].bits, bw))
         ec.st.storeBytes(pt.elems[i].bits, vt.elems[i], vt.elemTy);
       out.elems.push_back(old);
@@ -204,7 +254,10 @@ template <> struct OpEval<triton::DescriptorLoadOp> {
     std::vector<int64_t> idx64(rank), shape64(rank);
     for (size_t d = 0; d < rank; ++d) {
       CElem ie = std::get<CTensor>(ec.env[o.getIndices()[d]]).elems[0];
-      if (ie.poison || td.shape[d].poison) { ec.st.setUB("descriptor_load poison index/shape"); return true; }
+      if (ie.poison || td.shape[d].poison) {
+        ec.st.setUB("descriptor_load poison index/shape");
+        return true;
+      }
       idx64[d] = toS(ie.bits, 32);
       shape64[d] = static_cast<int64_t>(maskU(td.shape[d].bits, 32));
     }
@@ -220,12 +273,20 @@ template <> struct OpEval<triton::DescriptorLoadOp> {
       uint64_t tot = 0;
       for (size_t d = 0; d < rank; ++d) {
         int64_t off = idx64[d] + coords[d];
-        if (off < 0 || off >= shape64[d]) inB = false;
-        if (td.strides[d].poison) strideBad = true;
+        if (off < 0 || off >= shape64[d])
+          inB = false;
+        if (td.strides[d].poison)
+          strideBad = true;
         tot += static_cast<uint64_t>(off) * td.strides[d].bits;
       }
-      if (!inB) { out.elems.push_back(padElem); continue; }
-      if (strideBad) { ec.st.setUB("descriptor_load poison base/stride"); return true; }
+      if (!inB) {
+        out.elems.push_back(padElem);
+        continue;
+      }
+      if (strideBad) {
+        ec.st.setUB("descriptor_load poison base/stride");
+        return true;
+      }
       out.elems.push_back(ec.st.loadBytes(td.base.bits + tot * nb, nb, ety));
     }
     ec.setR(*o, 0, std::move(out));
@@ -243,7 +304,10 @@ template <> struct OpEval<triton::DescriptorStoreOp> {
     std::vector<int64_t> idx64(rank), shape64(rank);
     for (size_t d = 0; d < rank; ++d) {
       CElem ie = std::get<CTensor>(ec.env[o.getIndices()[d]]).elems[0];
-      if (ie.poison || td.shape[d].poison) { ec.st.setUB("descriptor_store poison index/shape"); return true; }
+      if (ie.poison || td.shape[d].poison) {
+        ec.st.setUB("descriptor_store poison index/shape");
+        return true;
+      }
       idx64[d] = toS(ie.bits, 32);
       shape64[d] = static_cast<int64_t>(maskU(td.shape[d].bits, 32));
     }
@@ -254,12 +318,18 @@ template <> struct OpEval<triton::DescriptorStoreOp> {
       uint64_t tot = 0;
       for (size_t d = 0; d < rank; ++d) {
         int64_t off = idx64[d] + coords[d];
-        if (off < 0 || off >= shape64[d]) inB = false;
-        if (td.strides[d].poison) strideBad = true;
+        if (off < 0 || off >= shape64[d])
+          inB = false;
+        if (td.strides[d].poison)
+          strideBad = true;
         tot += static_cast<uint64_t>(off) * td.strides[d].bits;
       }
-      if (!inB) continue;
-      if (strideBad) { ec.st.setUB("descriptor_store poison base/stride"); return true; }
+      if (!inB)
+        continue;
+      if (strideBad) {
+        ec.st.setUB("descriptor_store poison base/stride");
+        return true;
+      }
       ec.st.storeBytes(td.base.bits + tot * nb, vt.elems[f], vt.elemTy);
     }
     return true;
@@ -273,8 +343,14 @@ template <> struct OpEval<triton::DescriptorGatherOp> {
     CElem yOffE = std::get<CTensor>(ec.env[o.getYOffset()]).elems[0];
     Type rty = o.getType();
     auto bsh = getShapeVec(rty);
-    if (bsh.size() != 2 || td.shape.size() != 2) { ec.st.err = "tt.descriptor_gather requires 2D descriptor"; return false; }
-    if (yOffE.poison || td.shape[0].poison || td.shape[1].poison) { ec.st.setUB("descriptor_gather poison index/shape"); return true; }
+    if (bsh.size() != 2 || td.shape.size() != 2) {
+      ec.st.err = "tt.descriptor_gather requires 2D descriptor";
+      return false;
+    }
+    if (yOffE.poison || td.shape[0].poison || td.shape[1].poison) {
+      ec.st.setUB("descriptor_gather poison index/shape");
+      return true;
+    }
     Type ety = getElemType(rty);
     unsigned nb = mlirScalarByteWidth(ety);
     int64_t shape0 = static_cast<int64_t>(maskU(td.shape[0].bits, 32));
@@ -289,13 +365,22 @@ template <> struct OpEval<triton::DescriptorGatherOp> {
     unsigned xbw = mlirScalarBitWidth(xOffT.elemTy);
     for (int64_t r = 0; r < bsh[0]; ++r) {
       CElem xe = xOffT.elems[static_cast<size_t>(r)];
-      if (xe.poison) { ec.st.setUB("descriptor_gather poison x_offset"); return true; }
+      if (xe.poison) {
+        ec.st.setUB("descriptor_gather poison x_offset");
+        return true;
+      }
       int64_t off0 = toS(xe.bits, xbw);
       bool rowOk = (off0 >= 0 && off0 < shape0);
       for (int64_t c = 0; c < bsh[1]; ++c) {
         int64_t off1 = y64 + c;
-        if (!rowOk || off1 < 0 || off1 >= shape1) { out.elems.push_back(padElem); continue; }
-        if (strideBad) { ec.st.setUB("descriptor_gather poison base/stride"); return true; }
+        if (!rowOk || off1 < 0 || off1 >= shape1) {
+          out.elems.push_back(padElem);
+          continue;
+        }
+        if (strideBad) {
+          ec.st.setUB("descriptor_gather poison base/stride");
+          return true;
+        }
         uint64_t tot = static_cast<uint64_t>(off0) * td.strides[0].bits +
                        static_cast<uint64_t>(off1) * td.strides[1].bits;
         out.elems.push_back(ec.st.loadBytes(td.base.bits + tot * nb, nb, ety));
@@ -313,8 +398,14 @@ template <> struct OpEval<triton::DescriptorScatterOp> {
     CElem yOffE = std::get<CTensor>(ec.env[o.getYOffset()]).elems[0];
     const auto &vt = std::get<CTensor>(ec.env[o.getSrc()]);
     auto bsh = vt.shape;
-    if (bsh.size() != 2 || td.shape.size() != 2) { ec.st.err = "tt.descriptor_scatter requires 2D descriptor"; return false; }
-    if (yOffE.poison || td.shape[0].poison || td.shape[1].poison) { ec.st.setUB("descriptor_scatter poison index/shape"); return true; }
+    if (bsh.size() != 2 || td.shape.size() != 2) {
+      ec.st.err = "tt.descriptor_scatter requires 2D descriptor";
+      return false;
+    }
+    if (yOffE.poison || td.shape[0].poison || td.shape[1].poison) {
+      ec.st.setUB("descriptor_scatter poison index/shape");
+      return true;
+    }
     unsigned nb = mlirScalarByteWidth(vt.elemTy);
     int64_t shape0 = static_cast<int64_t>(maskU(td.shape[0].bits, 32));
     int64_t shape1 = static_cast<int64_t>(maskU(td.shape[1].bits, 32));
@@ -323,17 +414,24 @@ template <> struct OpEval<triton::DescriptorScatterOp> {
     unsigned xbw = mlirScalarBitWidth(xOffT.elemTy);
     for (int64_t r = 0; r < bsh[0]; ++r) {
       CElem xe = xOffT.elems[static_cast<size_t>(r)];
-      if (xe.poison) { ec.st.setUB("descriptor_scatter poison x_offset"); return true; }
+      if (xe.poison) {
+        ec.st.setUB("descriptor_scatter poison x_offset");
+        return true;
+      }
       int64_t off0 = toS(xe.bits, xbw);
       bool rowOk = (off0 >= 0 && off0 < shape0);
       for (int64_t c = 0; c < bsh[1]; ++c) {
         int64_t off1 = y64 + c;
-        if (!rowOk || off1 < 0 || off1 >= shape1) continue;
-        if (strideBad) { ec.st.setUB("descriptor_scatter poison base/stride"); return true; }
+        if (!rowOk || off1 < 0 || off1 >= shape1)
+          continue;
+        if (strideBad) {
+          ec.st.setUB("descriptor_scatter poison base/stride");
+          return true;
+        }
         uint64_t tot = static_cast<uint64_t>(off0) * td.strides[0].bits +
                        static_cast<uint64_t>(off1) * td.strides[1].bits;
-        ec.st.storeBytes(td.base.bits + tot * nb,
-                         vt.elems[static_cast<size_t>(r * bsh[1] + c)], vt.elemTy);
+        ec.st.storeBytes(td.base.bits + tot * nb, vt.elems[static_cast<size_t>(r * bsh[1] + c)],
+                         vt.elemTy);
       }
     }
     return true;
@@ -343,16 +441,18 @@ template <> struct OpEval<triton::DescriptorScatterOp> {
 template <> struct OpEval<triton::amdgpu::MakeBufferDescOp> {
   static bool eval(triton::amdgpu::MakeBufferDescOp o, EvalContext &ec) {
     auto ptrTy = cast<triton::PointerType>(o.getBase().getType());
-    ec.setR(*o, 0, CBufferDesc{std::get<CTensor>(ec.env[o.getBase()]).elems[0],
-                               std::get<CTensor>(ec.env[o.getNumRecords()]).elems[0],
-                               ptrTy.getPointeeType()});
+    ec.setR(*o, 0,
+            CBufferDesc{std::get<CTensor>(ec.env[o.getBase()]).elems[0],
+                        std::get<CTensor>(ec.env[o.getNumRecords()]).elems[0],
+                        ptrTy.getPointeeType()});
     return true;
   }
 };
 
 template <> struct OpEval<triton::amdgpu::BufferLoadOp> {
   static bool eval(triton::amdgpu::BufferLoadOp o, EvalContext &ec) {
-    CElem base{false, 0}, nrec{false, static_cast<uint64_t>(triton::amdgpu::kDefaultBufferSizeBytes)};
+    CElem base{false, 0},
+        nrec{false, static_cast<uint64_t>(triton::amdgpu::kDefaultBufferSizeBytes)};
     if (std::holds_alternative<CBufferDesc>(ec.env[o.getPtr()])) {
       base = std::get<CBufferDesc>(ec.env[o.getPtr()]).base;
       nrec = std::get<CBufferDesc>(ec.env[o.getPtr()]).numRecords;
@@ -369,12 +469,21 @@ template <> struct OpEval<triton::amdgpu::BufferLoadOp> {
     for (size_t i = 0; i < ot.elems.size(); ++i) {
       bool m = true;
       if (mt) {
-        if (mt->elems[i].poison) { ec.st.setUB("buffer_load poison mask"); return true; }
+        if (mt->elems[i].poison) {
+          ec.st.setUB("buffer_load poison mask");
+          return true;
+        }
         m = (mt->elems[i].bits & 1) != 0;
       }
-      if (!m) { out.elems.push_back(otherT ? otherT->elems[i] : CElem{false, 0}); continue; }
+      if (!m) {
+        out.elems.push_back(otherT ? otherT->elems[i] : CElem{false, 0});
+        continue;
+      }
       CElem es = stT ? ((stT->elems.size() == 1) ? stT->elems[0] : stT->elems[i]) : CElem{false, 0};
-      if (base.poison || nrec.poison || ot.elems[i].poison || es.poison) { ec.st.setUB("buffer_load poison operand"); return true; }
+      if (base.poison || nrec.poison || ot.elems[i].poison || es.poison) {
+        ec.st.setUB("buffer_load poison operand");
+        return true;
+      }
       uint64_t tot = static_cast<uint64_t>(static_cast<uint32_t>(ot.elems[i].bits) * nb) +
                      static_cast<uint64_t>(static_cast<uint32_t>(es.bits) * nb);
       out.elems.push_back((tot + nb <= static_cast<uint32_t>(nrec.bits))
@@ -388,7 +497,8 @@ template <> struct OpEval<triton::amdgpu::BufferLoadOp> {
 
 template <> struct OpEval<triton::amdgpu::BufferStoreOp> {
   static bool eval(triton::amdgpu::BufferStoreOp o, EvalContext &ec) {
-    CElem base{false, 0}, nrec{false, static_cast<uint64_t>(triton::amdgpu::kDefaultBufferSizeBytes)};
+    CElem base{false, 0},
+        nrec{false, static_cast<uint64_t>(triton::amdgpu::kDefaultBufferSizeBytes)};
     if (std::holds_alternative<CBufferDesc>(ec.env[o.getPtr()])) {
       base = std::get<CBufferDesc>(ec.env[o.getPtr()]).base;
       nrec = std::get<CBufferDesc>(ec.env[o.getPtr()]).numRecords;
@@ -403,12 +513,19 @@ template <> struct OpEval<triton::amdgpu::BufferStoreOp> {
     for (size_t i = 0; i < ot.elems.size(); ++i) {
       bool m = true;
       if (mt) {
-        if (mt->elems[i].poison) { ec.st.setUB("buffer_store poison mask"); return true; }
+        if (mt->elems[i].poison) {
+          ec.st.setUB("buffer_store poison mask");
+          return true;
+        }
         m = (mt->elems[i].bits & 1) != 0;
       }
-      if (!m) continue;
+      if (!m)
+        continue;
       CElem es = stT ? ((stT->elems.size() == 1) ? stT->elems[0] : stT->elems[i]) : CElem{false, 0};
-      if (base.poison || nrec.poison || ot.elems[i].poison || es.poison) { ec.st.setUB("buffer_store poison operand"); return true; }
+      if (base.poison || nrec.poison || ot.elems[i].poison || es.poison) {
+        ec.st.setUB("buffer_store poison operand");
+        return true;
+      }
       uint64_t tot = static_cast<uint64_t>(static_cast<uint32_t>(ot.elems[i].bits) * nb) +
                      static_cast<uint64_t>(static_cast<uint32_t>(es.bits) * nb);
       if (tot + nb <= static_cast<uint32_t>(nrec.bits))

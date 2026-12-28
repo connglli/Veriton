@@ -1,7 +1,7 @@
 #pragma once
 
-#include "veriton/Semantics.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "veriton/Semantics.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -43,8 +43,7 @@ struct VerifyOptions {
 };
 
 // Verify refinement: tgtFunc refines srcFunc
-VerifyResult verifyFunctions(mlir::Operation *srcFunc,
-                             mlir::Operation *tgtFunc,
+VerifyResult verifyFunctions(mlir::Operation *srcFunc, mlir::Operation *tgtFunc,
                              const VerifyOptions &opts);
 
 // Directly verify soundness of Triton's ModuleAxisInfoAnalysis on every SSA value
@@ -58,19 +57,12 @@ struct AxisInfoCheckResult {
   double elapsedSec = 0.0;
 };
 
-AxisInfoCheckResult verifyAxisInfoSoundness(mlir::ModuleOp mod,
-                                            const VerifyOptions &opts);
+AxisInfoCheckResult verifyAxisInfoSoundness(mlir::ModuleOp mod, const VerifyOptions &opts);
 
 // Symbolic single-function execution in Z3 (in the spirit of alive-exec):
 // checks definedness, UB reachability, return poison reachability, and prints
 // concrete witnesses / counterexamples.
-enum class ExecOutcome {
-  DefinedAndUBFree,
-  UBReachable,
-  AlwaysUB,
-  Unknown,
-  Error
-};
+enum class ExecOutcome { DefinedAndUBFree, UBReachable, AlwaysUB, Unknown, Error };
 
 struct ExecOptions {
   unsigned maxUnroll = 8;

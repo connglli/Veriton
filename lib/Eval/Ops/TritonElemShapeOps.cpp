@@ -39,11 +39,10 @@ template <> struct OpEval<triton::MulhiUIOp> {
 
 template <> struct OpEval<triton::PreciseDivFOp> {
   static bool eval(triton::PreciseDivFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, arith::FastMathFlags::none,
-                       [](llvm::APFloat a, const llvm::APFloat &b) {
-                         a.divide(b, llvm::APFloat::rmNearestTiesToEven);
-                         return a;
-                       });
+    return ec.runFPBin(*o, arith::FastMathFlags::none, [](llvm::APFloat a, const llvm::APFloat &b) {
+      a.divide(b, llvm::APFloat::rmNearestTiesToEven);
+      return a;
+    });
   }
 };
 
@@ -53,7 +52,10 @@ template <> struct OpEval<triton::PreciseSqrtOp> {
     Type dstEt = getElemType(o.getType());
     CTensor out{a.shape, dstEt, {}};
     for (const auto &e : a.elems) {
-      if (e.poison) { out.elems.push_back({true, 0}); continue; }
+      if (e.poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       llvm::APFloat orig = toAPF(e.bits, a.elemTy), fr(0.0);
       if (isa<Float32Type>(dstEt) && isa<Float32Type>(a.elemTy)) {
         fr = llvm::APFloat(std::sqrt(orig.convertToFloat()));
@@ -104,7 +106,10 @@ template <> struct OpEval<triton::FpToFpOp> {
                   : llvm::APFloat::rmNearestTiesToEven;
     CTensor out{a.shape, dstEt, {}};
     for (const auto &e : a.elems) {
-      if (e.poison) { out.elems.push_back({true, 0}); continue; }
+      if (e.poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       llvm::APFloat f = toAPF(e.bits, a.elemTy);
       bool loses = false;
       f.convert(fpSem(dstEt), rm, &loses);
@@ -149,7 +154,10 @@ template <> struct OpEval<triton::AddPtrOp> {
     unsigned obw = mlirScalarBitWidth(ot.elemTy);
     CTensor out{pt.shape, pt.elemTy, {}};
     for (size_t i = 0; i < pt.elems.size(); ++i) {
-      if (pt.elems[i].poison || ot.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
+      if (pt.elems[i].poison || ot.elems[i].poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       uint64_t addr = pt.elems[i].bits + static_cast<uint64_t>(toS(ot.elems[i].bits, obw)) * eb;
       out.elems.push_back({false, addr});
     }
@@ -281,9 +289,15 @@ template <> struct OpEval<triton::GatherOp> {
     llvm::SmallVector<int64_t, 4> dc;
     for (size_t df = 0; df < numelFromShape(dsh); ++df) {
       coordsFromFlat(df, dsh, dc);
-      if (idx.elems[df].poison) { out.elems.push_back({true, 0}); continue; }
+      if (idx.elems[df].poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       int64_t k = toS(idx.elems[df].bits, ibw);
-      if (k < 0 || k >= axLen) { out.elems.push_back({true, 0}); continue; }
+      if (k < 0 || k >= axLen) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       dc[ax] = k;
       out.elems.push_back(src.elems[flatFromCoords(dc, src.shape)]);
     }
@@ -303,11 +317,19 @@ template <> struct OpEval<triton::HistogramOp> {
     std::vector<uint64_t> counts(static_cast<size_t>(nbins), 0);
     bool anyPoison = false;
     for (size_t i = 0; i < src.elems.size(); ++i) {
-      if (mask && mask->elems[i].poison) { anyPoison = true; continue; }
-      if (mask && (mask->elems[i].bits & 1) == 0) continue;
-      if (src.elems[i].poison) { anyPoison = true; continue; }
+      if (mask && mask->elems[i].poison) {
+        anyPoison = true;
+        continue;
+      }
+      if (mask && (mask->elems[i].bits & 1) == 0)
+        continue;
+      if (src.elems[i].poison) {
+        anyPoison = true;
+        continue;
+      }
       uint64_t v = maskU(src.elems[i].bits, sbw);
-      if (v < static_cast<uint64_t>(nbins)) counts[v] = maskU(counts[v] + 1, bw);
+      if (v < static_cast<uint64_t>(nbins))
+        counts[v] = maskU(counts[v] + 1, bw);
     }
     CTensor out{dsh, ety, {}};
     for (int64_t b = 0; b < nbins; ++b)
@@ -319,14 +341,17 @@ template <> struct OpEval<triton::HistogramOp> {
 
 template <> struct OpEval<triton::GetProgramIdOp> {
   static bool eval(triton::GetProgramIdOp o, EvalContext &ec) {
-    ec.setR(*o, 0, CTensor{{}, o.getType(), {{false, ec.st.progId[static_cast<unsigned>(o.getAxis())]}}});
+    ec.setR(*o, 0,
+            CTensor{{}, o.getType(), {{false, ec.st.progId[static_cast<unsigned>(o.getAxis())]}}});
     return true;
   }
 };
 
 template <> struct OpEval<triton::GetNumProgramsOp> {
   static bool eval(triton::GetNumProgramsOp o, EvalContext &ec) {
-    ec.setR(*o, 0, CTensor{{}, o.getType(), {{false, ec.st.numProgs[static_cast<unsigned>(o.getAxis())]}}});
+    ec.setR(
+        *o, 0,
+        CTensor{{}, o.getType(), {{false, ec.st.numProgs[static_cast<unsigned>(o.getAxis())]}}});
     return true;
   }
 };
@@ -371,7 +396,8 @@ template <> struct OpEval<triton::ExternElementwiseOp> {
 template <> struct OpEval<triton::AssertOp> {
   static bool eval(triton::AssertOp o, EvalContext &ec) {
     for (const auto &e : std::get<CTensor>(ec.env[o.getCondition()]).elems)
-      if (e.poison || (e.bits & 1) == 0) ec.st.setUB("tt.assert false");
+      if (e.poison || (e.bits & 1) == 0)
+        ec.st.setUB("tt.assert false");
     return true;
   }
 };
@@ -379,7 +405,8 @@ template <> struct OpEval<triton::AssertOp> {
 template <> struct OpEval<LLVM::AssumeOp> {
   static bool eval(LLVM::AssumeOp o, EvalContext &ec) {
     CElem c = std::get<CTensor>(ec.env[o.getCond()]).elems[0];
-    if (c.poison || (c.bits & 1) == 0) ec.st.setUB("llvm.intr.assume false");
+    if (c.poison || (c.bits & 1) == 0)
+      ec.st.setUB("llvm.intr.assume false");
     return true;
   }
 };

@@ -29,8 +29,7 @@ static bool fpRoundToSMT(Operation &op, ExecContext &ec, arith::FastMathFlags fm
   return true;
 }
 
-static bool unaryMathUFToSMT(Operation &op, ExecContext &ec,
-                             arith::FastMathFlags fmf) {
+static bool unaryMathUFToSMT(Operation &op, ExecContext &ec, arith::FastMathFlags fmf) {
   Z3Ctx &ctx = ec.ctx();
   const auto &a = std::get<TensorVal>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
@@ -87,7 +86,8 @@ template <> struct OpSMT<math::AbsFOp> {
         Z3Expr r = e.val.bvand(ctx.bvVal(0x7F, 8));
         Z3Expr np = e.np;
         ec.checkFMF1(*o, fmf, fp8E4M3FNToF16(ctx, e.val), fp8E4M3FNToF16(ctx, r), np);
-        std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : std::nullopt;
+        std::optional<Z3Expr> az =
+            hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : std::nullopt;
         return Elem{r, np, std::nullopt, az};
       });
       ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
@@ -124,30 +124,44 @@ template <> struct OpSMT<math::FmaOp> {
     FP8OverflowMode ovMode = FP8OverflowMode::NaN;
     if (auto rmode = o.getRoundingmode()) {
       switch (*rmode) {
-      case arith::RoundingMode::toward_zero: rm = ctx.rtz(); ovMode = FP8OverflowMode::SatBoth; break;
-      case arith::RoundingMode::downward: rm = ctx.rtn(); ovMode = FP8OverflowMode::SatPosOnly; break;
-      case arith::RoundingMode::upward: rm = ctx.rtp(); ovMode = FP8OverflowMode::SatNegOnly; break;
-      case arith::RoundingMode::to_nearest_away: rm = ctx.rna(); break;
-      default: rm = ctx.rne(); break;
+      case arith::RoundingMode::toward_zero:
+        rm = ctx.rtz();
+        ovMode = FP8OverflowMode::SatBoth;
+        break;
+      case arith::RoundingMode::downward:
+        rm = ctx.rtn();
+        ovMode = FP8OverflowMode::SatPosOnly;
+        break;
+      case arith::RoundingMode::upward:
+        rm = ctx.rtp();
+        ovMode = FP8OverflowMode::SatNegOnly;
+        break;
+      case arith::RoundingMode::to_nearest_away:
+        rm = ctx.rna();
+        break;
+      default:
+        rm = ctx.rne();
+        break;
       }
     }
-    auto elems = mapTernaryElems(a.elems, b.elems, c.elems, false,
-                                 [&](const Elem &ea, const Elem &eb, const Elem &ecv) {
-      Z3Expr fa = isE4 ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, f32) : ea.val;
-      Z3Expr fb = isE4 ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, f32) : eb.val;
-      Z3Expr fc = isE4 ? fp8E4M3FNToSort(ctx, ctx.rne(), ecv.val, f32) : ecv.val;
-      Z3Expr rf = ctx.fpFMA(rm, fa, fb, fc);
-      Z3Expr r = isE4 ? fpToFP8E4M3FN(ctx, rm, rf, ovMode) : rf;
-      Z3Expr resFP = isE4 ? fp8E4M3FNToF16(ctx, r) : rf;
-      Z3Expr np = ea.np.land(eb.np).land(ecv.np);
-      ec.checkFMF3(*o, fmf, fa, fb, fc, resFP, np);
-      if (!hasNsz && ((ea.anyZero && !ea.anyZero->isFalse()) ||
-                      (eb.anyZero && !eb.anyZero->isFalse()) ||
-                      (ecv.anyZero && !ecv.anyZero->isFalse())))
-        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
-      std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero()) : std::nullopt;
-      return Elem{r, np, std::nullopt, az};
-    });
+    auto elems = mapTernaryElems(
+        a.elems, b.elems, c.elems, false, [&](const Elem &ea, const Elem &eb, const Elem &ecv) {
+          Z3Expr fa = isE4 ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, f32) : ea.val;
+          Z3Expr fb = isE4 ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, f32) : eb.val;
+          Z3Expr fc = isE4 ? fp8E4M3FNToSort(ctx, ctx.rne(), ecv.val, f32) : ecv.val;
+          Z3Expr rf = ctx.fpFMA(rm, fa, fb, fc);
+          Z3Expr r = isE4 ? fpToFP8E4M3FN(ctx, rm, rf, ovMode) : rf;
+          Z3Expr resFP = isE4 ? fp8E4M3FNToF16(ctx, r) : rf;
+          Z3Expr np = ea.np.land(eb.np).land(ecv.np);
+          ec.checkFMF3(*o, fmf, fa, fb, fc, resFP, np);
+          if (!hasNsz &&
+              ((ea.anyZero && !ea.anyZero->isFalse()) || (eb.anyZero && !eb.anyZero->isFalse()) ||
+               (ecv.anyZero && !ecv.anyZero->isFalse())))
+            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+          std::optional<Z3Expr> az =
+              hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero()) : std::nullopt;
+          return Elem{r, np, std::nullopt, az};
+        });
     ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
     return true;
   }
@@ -170,7 +184,8 @@ template <> struct OpSMT<math::SqrtOp> {
       ec.checkFMF1(*o, fmf, fv, resFP, np);
       std::optional<Z3Expr> az =
           hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero())
-                 : (e.anyZero ? std::optional<Z3Expr>(resFP.fpIsZero().land(*e.anyZero)) : std::nullopt);
+                 : (e.anyZero ? std::optional<Z3Expr>(resFP.fpIsZero().land(*e.anyZero))
+                              : std::nullopt);
       return Elem{r, np, std::nullopt, az};
     });
     ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
@@ -179,19 +194,29 @@ template <> struct OpSMT<math::SqrtOp> {
 };
 
 template <> struct OpSMT<math::FloorOp> {
-  static bool toSMT(math::FloorOp o, ExecContext &ec) { return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rtn()); }
+  static bool toSMT(math::FloorOp o, ExecContext &ec) {
+    return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rtn());
+  }
 };
 template <> struct OpSMT<math::CeilOp> {
-  static bool toSMT(math::CeilOp o, ExecContext &ec) { return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rtp()); }
+  static bool toSMT(math::CeilOp o, ExecContext &ec) {
+    return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rtp());
+  }
 };
 template <> struct OpSMT<math::TruncOp> {
-  static bool toSMT(math::TruncOp o, ExecContext &ec) { return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rtz()); }
+  static bool toSMT(math::TruncOp o, ExecContext &ec) {
+    return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rtz());
+  }
 };
 template <> struct OpSMT<math::RoundOp> {
-  static bool toSMT(math::RoundOp o, ExecContext &ec) { return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rna()); }
+  static bool toSMT(math::RoundOp o, ExecContext &ec) {
+    return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rna());
+  }
 };
 template <> struct OpSMT<math::RoundEvenOp> {
-  static bool toSMT(math::RoundEvenOp o, ExecContext &ec) { return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rne()); }
+  static bool toSMT(math::RoundEvenOp o, ExecContext &ec) {
+    return fpRoundToSMT(*o, ec, o.getFastmath(), ec.ctx().rne());
+  }
 };
 
 template <> struct OpSMT<math::CopySignOp> {
@@ -209,7 +234,8 @@ template <> struct OpSMT<math::CopySignOp> {
         Z3Expr np = ea.np.land(eb.np);
         ec.checkFMF2(*o, fmf, fp8E4M3FNToF16(ctx, ea.val), fp8E4M3FNToF16(ctx, eb.val),
                      fp8E4M3FNToF16(ctx, r), np);
-        std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : std::nullopt;
+        std::optional<Z3Expr> az =
+            hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : std::nullopt;
         return Elem{r, np, std::nullopt, az};
       });
       ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
@@ -287,11 +313,11 @@ template <> struct OpSMT<math::CountTrailingZerosOp> {
   }
 };
 
-#define DEFINE_UNARY_MATH_UF_SMT(OpType)                                       \
-  template <> struct OpSMT<OpType> {                                           \
-    static bool toSMT(OpType o, ExecContext &ec) {                             \
-      return unaryMathUFToSMT(*o, ec, o.getFastmath());                        \
-    }                                                                          \
+#define DEFINE_UNARY_MATH_UF_SMT(OpType)                                                           \
+  template <> struct OpSMT<OpType> {                                                               \
+    static bool toSMT(OpType o, ExecContext &ec) {                                                 \
+      return unaryMathUFToSMT(*o, ec, o.getFastmath());                                            \
+    }                                                                                              \
   };
 DEFINE_UNARY_MATH_UF_SMT(math::ExpOp)
 DEFINE_UNARY_MATH_UF_SMT(math::Exp2Op)

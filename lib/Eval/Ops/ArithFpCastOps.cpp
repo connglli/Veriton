@@ -9,27 +9,36 @@ namespace veriton {
 
 namespace {
 
-static bool evalIntWidthCast(Operation &op, EvalContext &ec, bool isU,
-                             bool nneg = false, bool truncNsw = false,
-                             bool truncNuw = false) {
+static bool evalIntWidthCast(Operation &op, EvalContext &ec, bool isU, bool nneg = false,
+                             bool truncNsw = false, bool truncNuw = false) {
   const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
   unsigned sbw = mlirScalarBitWidth(a.elemTy), dbw = mlirScalarBitWidth(dstEt);
   CTensor out{a.shape, dstEt, {}};
   for (const auto &e : a.elems) {
-    if (e.poison) { out.elems.push_back({true, 0}); continue; }
+    if (e.poison) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     uint64_t srcU = maskU(e.bits, sbw);
-    if (nneg && toS(srcU, sbw) < 0) { out.elems.push_back({true, 0}); continue; }
+    if (nneg && toS(srcU, sbw) < 0) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     if (dbw < sbw) {
       uint64_t v = maskU(srcU, dbw);
-      if (truncNuw && v != srcU) { out.elems.push_back({true, 0}); continue; }
+      if (truncNuw && v != srcU) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       if (truncNsw && maskU(static_cast<uint64_t>(toS(v, dbw)), sbw) != srcU) {
         out.elems.push_back({true, 0});
         continue;
       }
       out.elems.push_back({false, v});
     } else {
-      uint64_t v = (dbw > sbw) ? (isU ? srcU : maskU(static_cast<uint64_t>(toS(srcU, sbw)), dbw)) : srcU;
+      uint64_t v =
+          (dbw > sbw) ? (isU ? srcU : maskU(static_cast<uint64_t>(toS(srcU, sbw)), dbw)) : srcU;
       out.elems.push_back({false, v});
     }
   }
@@ -44,11 +53,21 @@ static bool evalFPWidthCast(Operation &op, EvalContext &ec, arith::FastMathFlags
   auto rm = llvm::APFloat::rmNearestTiesToEven;
   if (rmode) {
     switch (*rmode) {
-    case arith::RoundingMode::toward_zero: rm = llvm::APFloat::rmTowardZero; break;
-    case arith::RoundingMode::downward: rm = llvm::APFloat::rmTowardNegative; break;
-    case arith::RoundingMode::upward: rm = llvm::APFloat::rmTowardPositive; break;
-    case arith::RoundingMode::to_nearest_away: rm = llvm::APFloat::rmNearestTiesToAway; break;
-    default: rm = llvm::APFloat::rmNearestTiesToEven; break;
+    case arith::RoundingMode::toward_zero:
+      rm = llvm::APFloat::rmTowardZero;
+      break;
+    case arith::RoundingMode::downward:
+      rm = llvm::APFloat::rmTowardNegative;
+      break;
+    case arith::RoundingMode::upward:
+      rm = llvm::APFloat::rmTowardPositive;
+      break;
+    case arith::RoundingMode::to_nearest_away:
+      rm = llvm::APFloat::rmNearestTiesToAway;
+      break;
+    default:
+      rm = llvm::APFloat::rmNearestTiesToEven;
+      break;
     }
   }
   const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
@@ -56,7 +75,10 @@ static bool evalFPWidthCast(Operation &op, EvalContext &ec, arith::FastMathFlags
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
   CTensor out{a.shape, dstEt, {}};
   for (const auto &e : a.elems) {
-    if (e.poison) { out.elems.push_back({true, 0}); continue; }
+    if (e.poison) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     llvm::APFloat orig = toAPF(e.bits, a.elemTy), f = orig;
     bool loses = false;
     f.convert(fpSem(dstEt), rm, &loses);
@@ -74,8 +96,14 @@ static bool evalIntToFP(Operation &op, EvalContext &ec, bool isS, bool nneg = fa
   unsigned sbw = mlirScalarBitWidth(a.elemTy);
   CTensor out{a.shape, dstEt, {}};
   for (const auto &e : a.elems) {
-    if (e.poison) { out.elems.push_back({true, 0}); continue; }
-    if (nneg && toS(maskU(e.bits, sbw), sbw) < 0) { out.elems.push_back({true, 0}); continue; }
+    if (e.poison) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
+    if (nneg && toS(maskU(e.bits, sbw), sbw) < 0) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     llvm::APFloat f(fpSem(dstEt));
     f.convertFromAPInt(llvm::APInt(sbw, e.bits), isS, llvm::APFloat::rmNearestTiesToEven);
     out.elems.push_back({false, fromAPFCanon(f)});
@@ -90,13 +118,22 @@ static bool evalFPToInt(Operation &op, EvalContext &ec, bool isS) {
   unsigned dbw = mlirScalarBitWidth(dstEt);
   CTensor out{a.shape, dstEt, {}};
   for (const auto &e : a.elems) {
-    if (e.poison) { out.elems.push_back({true, 0}); continue; }
+    if (e.poison) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     llvm::APFloat f = toAPF(e.bits, a.elemTy);
-    if (f.isNaN() || f.isInfinity()) { out.elems.push_back({true, 0}); continue; }
+    if (f.isNaN() || f.isInfinity()) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     llvm::APSInt res(dbw, !isS);
     bool isExact = false;
     auto status = f.convertToInteger(res, llvm::APFloat::rmTowardZero, &isExact);
-    if (status & llvm::APFloat::opInvalidOp) { out.elems.push_back({true, 0}); continue; }
+    if (status & llvm::APFloat::opInvalidOp) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
     out.elems.push_back({false, maskU(res.getZExtValue(), dbw)});
   }
   ec.setR(op, 0, std::move(out));
@@ -107,47 +144,79 @@ static bool evalFPToInt(Operation &op, EvalContext &ec, bool isS) {
 
 template <> struct OpEval<arith::AddFOp> {
   static bool eval(arith::AddFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.add(b, llvm::APFloat::rmNearestTiesToEven); return a; });
+    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) {
+      a.add(b, llvm::APFloat::rmNearestTiesToEven);
+      return a;
+    });
   }
 };
 template <> struct OpEval<arith::SubFOp> {
   static bool eval(arith::SubFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.subtract(b, llvm::APFloat::rmNearestTiesToEven); return a; });
+    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) {
+      a.subtract(b, llvm::APFloat::rmNearestTiesToEven);
+      return a;
+    });
   }
 };
 template <> struct OpEval<arith::MulFOp> {
   static bool eval(arith::MulFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.multiply(b, llvm::APFloat::rmNearestTiesToEven); return a; }, EvalContext::FPBinKind::Mul);
+    return ec.runFPBin(
+        *o, o.getFastmath(),
+        [](llvm::APFloat a, const llvm::APFloat &b) {
+          a.multiply(b, llvm::APFloat::rmNearestTiesToEven);
+          return a;
+        },
+        EvalContext::FPBinKind::Mul);
   }
 };
 template <> struct OpEval<arith::DivFOp> {
   static bool eval(arith::DivFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.divide(b, llvm::APFloat::rmNearestTiesToEven); return a; }, EvalContext::FPBinKind::Div);
+    return ec.runFPBin(
+        *o, o.getFastmath(),
+        [](llvm::APFloat a, const llvm::APFloat &b) {
+          a.divide(b, llvm::APFloat::rmNearestTiesToEven);
+          return a;
+        },
+        EvalContext::FPBinKind::Div);
   }
 };
 template <> struct OpEval<arith::RemFOp> {
   static bool eval(arith::RemFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, o.getFastmath(), [](llvm::APFloat a, const llvm::APFloat &b) { a.mod(b); return a; }, EvalContext::FPBinKind::Rem);
+    return ec.runFPBin(
+        *o, o.getFastmath(),
+        [](llvm::APFloat a, const llvm::APFloat &b) {
+          a.mod(b);
+          return a;
+        },
+        EvalContext::FPBinKind::Rem);
   }
 };
 template <> struct OpEval<arith::MinimumFOp> {
   static bool eval(arith::MinimumFOp o, EvalContext &ec) {
-    return ec.runFPMinMax(*o, o.getFastmath(), /*isMin=*/true, [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimum(a, b); });
+    return ec.runFPMinMax(
+        *o, o.getFastmath(), /*isMin=*/true,
+        [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimum(a, b); });
   }
 };
 template <> struct OpEval<arith::MaximumFOp> {
   static bool eval(arith::MaximumFOp o, EvalContext &ec) {
-    return ec.runFPMinMax(*o, o.getFastmath(), /*isMin=*/false, [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximum(a, b); });
+    return ec.runFPMinMax(
+        *o, o.getFastmath(), /*isMin=*/false,
+        [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximum(a, b); });
   }
 };
 template <> struct OpEval<arith::MinNumFOp> {
   static bool eval(arith::MinNumFOp o, EvalContext &ec) {
-    return ec.runFPMinMax(*o, o.getFastmath(), /*isMin=*/true, [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimumnum(a, b); });
+    return ec.runFPMinMax(
+        *o, o.getFastmath(), /*isMin=*/true,
+        [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::minimumnum(a, b); });
   }
 };
 template <> struct OpEval<arith::MaxNumFOp> {
   static bool eval(arith::MaxNumFOp o, EvalContext &ec) {
-    return ec.runFPMinMax(*o, o.getFastmath(), /*isMin=*/false, [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximumnum(a, b); });
+    return ec.runFPMinMax(
+        *o, o.getFastmath(), /*isMin=*/false,
+        [](const llvm::APFloat &a, const llvm::APFloat &b) { return llvm::maximumnum(a, b); });
   }
 };
 
@@ -160,7 +229,10 @@ template <> struct OpEval<arith::NegFOp> {
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     CTensor out{a.shape, a.elemTy, {}};
     for (const auto &e : a.elems) {
-      if (e.poison) { out.elems.push_back({true, 0}); continue; }
+      if (e.poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       llvm::APFloat fa = toAPF(e.bits, a.elemTy), fr = -fa;
       if (fmfViol(fmf, fa) || fmfViol(fmf, fr))
         out.elems.push_back({true, 0});
@@ -181,10 +253,16 @@ template <> struct OpEval<arith::CmpFOp> {
       ec.st.approxHit = true;
     CTensor out{a.shape, getElemType(o.getType()), {}};
     for (size_t i = 0; i < a.elems.size(); ++i) {
-      if (a.elems[i].poison || b.elems[i].poison) { out.elems.push_back({true, 0}); continue; }
+      if (a.elems[i].poison || b.elems[i].poison) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
       llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
-      if (fmfViol(fmf, fa) || fmfViol(fmf, fb)) { out.elems.push_back({true, 0}); continue; }
+      if (fmfViol(fmf, fa) || fmfViol(fmf, fb)) {
+        out.elems.push_back({true, 0});
+        continue;
+      }
       auto cmp = fa.compare(fb);
       bool uno = (cmp == llvm::APFloat::cmpUnordered);
       bool eq = (cmp == llvm::APFloat::cmpEqual);
@@ -192,22 +270,54 @@ template <> struct OpEval<arith::CmpFOp> {
       bool gt = (cmp == llvm::APFloat::cmpGreaterThan);
       bool r = false;
       switch (o.getPredicate()) {
-      case arith::CmpFPredicate::AlwaysFalse: r = false; break;
-      case arith::CmpFPredicate::AlwaysTrue: r = true; break;
-      case arith::CmpFPredicate::ORD: r = !uno; break;
-      case arith::CmpFPredicate::UNO: r = uno; break;
-      case arith::CmpFPredicate::OEQ: r = eq; break;
-      case arith::CmpFPredicate::OGT: r = gt; break;
-      case arith::CmpFPredicate::OGE: r = gt || eq; break;
-      case arith::CmpFPredicate::OLT: r = lt; break;
-      case arith::CmpFPredicate::OLE: r = lt || eq; break;
-      case arith::CmpFPredicate::ONE: r = !uno && !eq; break;
-      case arith::CmpFPredicate::UEQ: r = uno || eq; break;
-      case arith::CmpFPredicate::UGT: r = uno || gt; break;
-      case arith::CmpFPredicate::UGE: r = uno || gt || eq; break;
-      case arith::CmpFPredicate::ULT: r = uno || lt; break;
-      case arith::CmpFPredicate::ULE: r = uno || lt || eq; break;
-      case arith::CmpFPredicate::UNE: r = uno || !eq; break;
+      case arith::CmpFPredicate::AlwaysFalse:
+        r = false;
+        break;
+      case arith::CmpFPredicate::AlwaysTrue:
+        r = true;
+        break;
+      case arith::CmpFPredicate::ORD:
+        r = !uno;
+        break;
+      case arith::CmpFPredicate::UNO:
+        r = uno;
+        break;
+      case arith::CmpFPredicate::OEQ:
+        r = eq;
+        break;
+      case arith::CmpFPredicate::OGT:
+        r = gt;
+        break;
+      case arith::CmpFPredicate::OGE:
+        r = gt || eq;
+        break;
+      case arith::CmpFPredicate::OLT:
+        r = lt;
+        break;
+      case arith::CmpFPredicate::OLE:
+        r = lt || eq;
+        break;
+      case arith::CmpFPredicate::ONE:
+        r = !uno && !eq;
+        break;
+      case arith::CmpFPredicate::UEQ:
+        r = uno || eq;
+        break;
+      case arith::CmpFPredicate::UGT:
+        r = uno || gt;
+        break;
+      case arith::CmpFPredicate::UGE:
+        r = uno || gt || eq;
+        break;
+      case arith::CmpFPredicate::ULT:
+        r = uno || lt;
+        break;
+      case arith::CmpFPredicate::ULE:
+        r = uno || lt || eq;
+        break;
+      case arith::CmpFPredicate::UNE:
+        r = uno || !eq;
+        break;
       }
       out.elems.push_back({false, r ? 1ULL : 0ULL});
     }
@@ -217,7 +327,9 @@ template <> struct OpEval<arith::CmpFOp> {
 };
 
 template <> struct OpEval<arith::ExtUIOp> {
-  static bool eval(arith::ExtUIOp o, EvalContext &ec) { return evalIntWidthCast(*o, ec, true, o.getNonNeg()); }
+  static bool eval(arith::ExtUIOp o, EvalContext &ec) {
+    return evalIntWidthCast(*o, ec, true, o.getNonNeg());
+  }
 };
 template <> struct OpEval<arith::ExtSIOp> {
   static bool eval(arith::ExtSIOp o, EvalContext &ec) { return evalIntWidthCast(*o, ec, false); }
@@ -231,10 +343,14 @@ template <> struct OpEval<arith::TruncIOp> {
   }
 };
 template <> struct OpEval<arith::IndexCastOp> {
-  static bool eval(arith::IndexCastOp o, EvalContext &ec) { return evalIntWidthCast(*o, ec, false); }
+  static bool eval(arith::IndexCastOp o, EvalContext &ec) {
+    return evalIntWidthCast(*o, ec, false);
+  }
 };
 template <> struct OpEval<arith::IndexCastUIOp> {
-  static bool eval(arith::IndexCastUIOp o, EvalContext &ec) { return evalIntWidthCast(*o, ec, true); }
+  static bool eval(arith::IndexCastUIOp o, EvalContext &ec) {
+    return evalIntWidthCast(*o, ec, true);
+  }
 };
 
 template <> struct OpEval<arith::BitcastOp> {
@@ -268,7 +384,9 @@ template <> struct OpEval<arith::SIToFPOp> {
   static bool eval(arith::SIToFPOp o, EvalContext &ec) { return evalIntToFP(*o, ec, true); }
 };
 template <> struct OpEval<arith::UIToFPOp> {
-  static bool eval(arith::UIToFPOp o, EvalContext &ec) { return evalIntToFP(*o, ec, false, o.getNonNeg()); }
+  static bool eval(arith::UIToFPOp o, EvalContext &ec) {
+    return evalIntToFP(*o, ec, false, o.getNonNeg());
+  }
 };
 template <> struct OpEval<arith::FPToSIOp> {
   static bool eval(arith::FPToSIOp o, EvalContext &ec) { return evalFPToInt(*o, ec, true); }

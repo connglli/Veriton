@@ -15,7 +15,8 @@ static Elem makeDescPadElem(ExecContext &ec, const TensorDescVal &td, Type ety) 
   std::optional<Z3Expr> zeroRB;
   if (needRB)
     zeroRB = ctx.bvVal(0, mlirScalarBitWidth(ety));
-  Elem zeroElem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(true), zeroRB, std::nullopt};
+  Elem zeroElem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(true), zeroRB,
+                std::nullopt};
   if (auto ft = dyn_cast<FloatType>(ety); ft && !td.padNaN.isFalse()) {
     llvm::APFloat nanF = llvm::APFloat::getNaN(ft.getFloatSemantics());
     std::optional<Z3Expr> nanRB;
@@ -28,9 +29,8 @@ static Elem makeDescPadElem(ExecContext &ec, const TensorDescVal &td, Type ety) 
 }
 
 template <typename Fn>
-static void forEachDescElem(ExecContext &ec, const TensorDescVal &td,
-                            ValueRange indices, llvm::ArrayRef<int64_t> bsh,
-                            Type ety, Fn &&fn) {
+static void forEachDescElem(ExecContext &ec, const TensorDescVal &td, ValueRange indices,
+                            llvm::ArrayRef<int64_t> bsh, Type ety, Fn &&fn) {
   Z3Ctx &ctx = ec.ctx();
   unsigned nbytes = mlirScalarByteWidth(ety);
   unsigned ptrBits = ec.st.mem.ptrBits();
@@ -81,7 +81,8 @@ static void forEachDescElem(ExecContext &ec, const TensorDescVal &td,
       totalOff64 = totalOff64.bvadd(dimTerm[d][c]);
     }
     Z3Expr byteOff = totalOff64.bvmul(elemBytes64);
-    if (ptrBits < 64) byteOff = byteOff.extract(ptrBits - 1, 0);
+    if (ptrBits < 64)
+      byteOff = byteOff.extract(ptrBits - 1, 0);
     Z3Expr active = ec.pathCond.land(inBounds);
     ec.st.addUB(active.land(strideOk.lnot()));
     fn(f, td.base.val.bvadd(byteOff), inBounds, active);
@@ -89,9 +90,8 @@ static void forEachDescElem(ExecContext &ec, const TensorDescVal &td,
 }
 
 template <typename Fn>
-static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td,
-                                     Value xOffV, Value yOffV,
-                                     llvm::ArrayRef<int64_t> bsh, Type ety,
+static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td, Value xOffV,
+                                     Value yOffV, llvm::ArrayRef<int64_t> bsh, Type ety,
                                      const char *opLabel, Fn &&fn) {
   if (bsh.size() != 2 || td.shape.size() != 2) {
     ec.st.errorMsg = std::string(opLabel) + " requires 2D descriptor";
@@ -128,7 +128,8 @@ static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td,
       size_t cu = static_cast<size_t>(c);
       Z3Expr inBounds = rowOk.land(colOk[cu]);
       Z3Expr byteOff = rowTerm.bvadd(colTerm[cu]).bvmul(elemBytes64);
-      if (ptrBits < 64) byteOff = byteOff.extract(ptrBits - 1, 0);
+      if (ptrBits < 64)
+        byteOff = byteOff.extract(ptrBits - 1, 0);
       Z3Expr active = ec.pathCond.land(inBounds);
       ec.st.addUB(active.land(strideOk.lnot()));
       fn(static_cast<size_t>(r * bsh[1] + c), td.base.val.bvadd(byteOff), inBounds, active);
@@ -138,8 +139,8 @@ static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td,
 }
 
 template <typename Fn>
-static void forEachBufferElem(ExecContext &ec, Value ptrV, Value offsV,
-                              Value maskV, Value soffV, Type ety, Fn &&fn) {
+static void forEachBufferElem(ExecContext &ec, Value ptrV, Value offsV, Value maskV, Value soffV,
+                              Type ety, Fn &&fn) {
   Z3Ctx &ctx = ec.ctx();
   const SymVal &baseSym = ec.env[ptrV];
   Elem basePtr{ctx.bvVal(0, 64), ctx.boolVal(true)};
@@ -175,8 +176,10 @@ static void forEachBufferElem(ExecContext &ec, Value ptrV, Value offsV,
       const Elem &es = (soffT->numel() == 1) ? soffT->elems[0] : soffT->elems[i];
       offNp = offNp.land(es.np);
       Z3Expr sv = es.val;
-      if (sv.bvSize() > 32) sv = sv.extract(31, 0);
-      else if (sv.bvSize() < 32) sv = sv.sext(32 - sv.bvSize());
+      if (sv.bvSize() > 32)
+        sv = sv.extract(31, 0);
+      else if (sv.bvSize() < 32)
+        sv = sv.sext(32 - sv.bvSize());
       sOffBytes32 = sv.bvmul(elemBytes32);
     }
     ec.st.addUB(active.land(basePtr.np.lnot().lor(numRec.np.lnot()).lor(offNp.lnot())));
@@ -219,9 +222,9 @@ template <> struct OpSMT<triton::DescriptorLoadOp> {
     out.elems.reserve(numelFromShape(bsh));
     forEachDescElem(ec, td, o.getIndices(), bsh, ety,
                     [&](size_t, const Z3Expr &addr, const Z3Expr &inBounds, const Z3Expr &active) {
-      Elem loaded = ec.st.loadBytes(addr, nbytes, ety, active);
-      out.elems.push_back(iteElem(ctx, inBounds, loaded, padElem));
-    });
+                      Elem loaded = ec.st.loadBytes(addr, nbytes, ety, active);
+                      out.elems.push_back(iteElem(ctx, inBounds, loaded, padElem));
+                    });
     ec.setRes(*o, 0, std::move(out));
     return true;
   }
@@ -233,8 +236,8 @@ template <> struct OpSMT<triton::DescriptorStoreOp> {
     const auto &valT = std::get<TensorVal>(ec.env[o.getSrc()]);
     forEachDescElem(ec, td, o.getIndices(), valT.shape, valT.elemType,
                     [&](size_t f, const Z3Expr &addr, const Z3Expr &, const Z3Expr &active) {
-      ec.st.storeBytes(addr, valT.elems[f], valT.elemType, active);
-    });
+                      ec.st.storeBytes(addr, valT.elems[f], valT.elemType, active);
+                    });
     return true;
   }
 };
@@ -267,8 +270,7 @@ template <> struct OpSMT<triton::DescriptorScatterOp> {
     const auto &td = std::get<TensorDescVal>(ec.env[o.getDesc()]);
     const auto &valT = std::get<TensorVal>(ec.env[o.getSrc()]);
     return forEachGatherScatterElem(
-        ec, td, o.getXOffsets(), o.getYOffset(), valT.shape, valT.elemType,
-        "tt.descriptor_scatter",
+        ec, td, o.getXOffsets(), o.getYOffset(), valT.shape, valT.elemType, "tt.descriptor_scatter",
         [&](size_t f, const Z3Expr &addr, const Z3Expr &, const Z3Expr &active) {
           ec.st.storeBytes(addr, valT.elems[f], valT.elemType, active);
         });
@@ -296,17 +298,17 @@ template <> struct OpSMT<triton::amdgpu::BufferLoadOp> {
     TensorVal out{getShapeVec(rty), ety, {}};
     out.elems.reserve(numelFromShape(out.shape));
     forEachBufferElem(ec, o.getPtr(), o.getOffsets(), o.getMask(), o.getSoffset(), ety,
-                      [&](size_t i, const Z3Expr &addr, const Z3Expr &m,
-                          const Z3Expr &inBounds, const Z3Expr &active) {
-      Elem loaded = ec.st.loadBytes(addr, nbytes, ety, active);
-      Elem resActive = iteElem(ctx, inBounds, loaded, zeroVal);
-      if (hasMask) {
-        Elem fb = otherT ? otherT->elems[i] : zeroVal;
-        out.elems.push_back(iteElem(ctx, m, resActive, fb));
-      } else {
-        out.elems.push_back(resActive);
-      }
-    });
+                      [&](size_t i, const Z3Expr &addr, const Z3Expr &m, const Z3Expr &inBounds,
+                          const Z3Expr &active) {
+                        Elem loaded = ec.st.loadBytes(addr, nbytes, ety, active);
+                        Elem resActive = iteElem(ctx, inBounds, loaded, zeroVal);
+                        if (hasMask) {
+                          Elem fb = otherT ? otherT->elems[i] : zeroVal;
+                          out.elems.push_back(iteElem(ctx, m, resActive, fb));
+                        } else {
+                          out.elems.push_back(resActive);
+                        }
+                      });
     ec.setRes(*o, 0, std::move(out));
     return true;
   }
@@ -315,11 +317,11 @@ template <> struct OpSMT<triton::amdgpu::BufferLoadOp> {
 template <> struct OpSMT<triton::amdgpu::BufferStoreOp> {
   static bool toSMT(triton::amdgpu::BufferStoreOp o, ExecContext &ec) {
     const auto &valT = std::get<TensorVal>(ec.env[o.getValue()]);
-    forEachBufferElem(ec, o.getPtr(), o.getOffsets(), o.getMask(), o.getSoffset(), valT.elemType,
-                      [&](size_t i, const Z3Expr &addr, const Z3Expr &,
-                          const Z3Expr &, const Z3Expr &active) {
-      ec.st.storeBytes(addr, valT.elems[i], valT.elemType, active);
-    });
+    forEachBufferElem(
+        ec, o.getPtr(), o.getOffsets(), o.getMask(), o.getSoffset(), valT.elemType,
+        [&](size_t i, const Z3Expr &addr, const Z3Expr &, const Z3Expr &, const Z3Expr &active) {
+          ec.st.storeBytes(addr, valT.elems[i], valT.elemType, active);
+        });
     return true;
   }
 };
