@@ -42,8 +42,8 @@ static llvm::cl::opt<unsigned>
                  llvm::cl::desc("Override loop unroll depth for target (0 = use --unroll)"),
                  llvm::cl::init(0), llvm::cl::cat(VeritonCategory));
 
-static llvm::cl::opt<unsigned> TimeoutArg("timeout", llvm::cl::desc("Z3 solver timeout in ms"),
-                                          llvm::cl::init(15000), llvm::cl::cat(VeritonCategory));
+static llvm::cl::opt<unsigned> SmtTimeoutArg("smt-to", llvm::cl::desc("Z3 solver timeout in ms"),
+                                             llvm::cl::init(15000), llvm::cl::cat(VeritonCategory));
 
 static llvm::cl::opt<bool>
     AllowPoisonInput("allow-poison-input", llvm::cl::desc("Allow poison values on function inputs"),
@@ -77,7 +77,7 @@ static llvm::cl::opt<bool>
                 llvm::cl::desc("Print SMT solver statistics and memory abstraction metadata"),
                 llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
 
-static llvm::cl::opt<bool> DumpSmtArg("dump-smt",
+static llvm::cl::opt<bool> SmtDumpArg("smt-dump",
                                       llvm::cl::desc("Dump issued SMT-LIB2 solver queries"),
                                       llvm::cl::init(false), llvm::cl::cat(VeritonCategory));
 
@@ -131,7 +131,7 @@ static void printVerifyResult(const std::string &label, const veriton::VerifyRes
     if (!res.stats.z3Stats.empty())
       llvm::outs() << res.stats.z3Stats << "\n";
   }
-  if (DumpSmtArg) {
+  if (SmtDumpArg) {
     for (const auto &[qname, qtext] : res.smtQueries)
       llvm::outs() << "; === SMT query: " << qname << " ===\n" << qtext << "\n";
   }
@@ -163,7 +163,7 @@ printJsonResults(const std::vector<std::pair<std::string, veriton::VerifyResult>
                    << ", \"mem_granularity\": " << r.stats.memGranularity
                    << ", \"ptr_bits\": " << r.stats.ptrBits << "}";
     }
-    if (DumpSmtArg && !r.smtQueries.empty()) {
+    if (SmtDumpArg && !r.smtQueries.empty()) {
       llvm::outs() << ",\n      \"smt_queries\": [";
       for (size_t q = 0; q < r.smtQueries.size(); ++q) {
         if (q)
@@ -246,12 +246,12 @@ int main(int argc, char **argv) {
   opts.maxUnroll = UnrollArg;
   opts.srcUnroll = SrcUnrollArg;
   opts.tgtUnroll = TgtUnrollArg;
-  opts.timeoutMs = TimeoutArg;
+  opts.timeoutMs = SmtTimeoutArg;
   opts.allowPoisonInput = AllowPoisonInput;
   opts.checkMemory = !NoCheckMemory;
   opts.cexFull = CexFull;
   opts.smtStats = SmtStatsArg;
-  opts.dumpSMT = DumpSmtArg;
+  opts.dumpSMT = SmtDumpArg;
   opts.funcFilter = FuncArg;
 
   std::string err;

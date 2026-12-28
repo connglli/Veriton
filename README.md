@@ -53,7 +53,7 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 ./build/veriton-tv src.mlir tgt.mlir
 ./build/veriton-tv --src-unroll=4 --tgt-unroll=8 pair.srctgt.mlir
 ./build/veriton-tv --concrete-precheck --smt-stats --json pair.srctgt.mlir
-./build/veriton-tv --dump-smt --cex-full pair.srctgt.mlir
+./build/veriton-tv --smt-dump --cex-full pair.srctgt.mlir
 ./build/veriton-tv --check-axis-info kernel.mlir
 ./build/veriton-tv --list-ops
 

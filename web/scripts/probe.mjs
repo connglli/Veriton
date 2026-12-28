@@ -170,7 +170,7 @@ const cases = [
   },
   {
     name: "tv-polling-timeout",
-    args: ["veriton-tv", "--timeout=50", "/work/input.mlir"],
+    args: ["veriton-tv", "--smt-to=50", "/work/input.mlir"],
     files: { "/work/input.mlir": HARD_TIMEOUT },
     expectExit: 2,
     expectOut: "UNKNOWN:",

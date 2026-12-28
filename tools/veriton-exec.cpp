@@ -35,9 +35,9 @@ static llvm::cl::list<std::string>
 static llvm::cl::opt<unsigned> UnrollArg("unroll", llvm::cl::desc("Maximum loop unroll depth"),
                                          llvm::cl::init(8), llvm::cl::cat(VeritonExecCategory));
 
-static llvm::cl::opt<unsigned> TimeoutArg("timeout", llvm::cl::desc("Z3 solver timeout in ms"),
-                                          llvm::cl::init(15000),
-                                          llvm::cl::cat(VeritonExecCategory));
+static llvm::cl::opt<unsigned> SmtTimeoutArg("smt-to", llvm::cl::desc("Z3 solver timeout in ms"),
+                                             llvm::cl::init(15000),
+                                             llvm::cl::cat(VeritonExecCategory));
 
 static llvm::cl::opt<bool>
     AllowPoisonInput("allow-poison-input", llvm::cl::desc("Allow poison values on function inputs"),
@@ -99,7 +99,7 @@ int main(int argc, char **argv) {
 
   veriton::ExecOptions opts;
   opts.maxUnroll = UnrollArg;
-  opts.timeoutMs = TimeoutArg;
+  opts.timeoutMs = SmtTimeoutArg;
   opts.allowPoisonInput = AllowPoisonInput;
   opts.cexFull = CexFull;
   if (!veriton::parseArgAssignments(ArgVals, opts.pinnedArgs, err)) {

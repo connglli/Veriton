@@ -1,6 +1,6 @@
 // Verify dead-store elimination across a pure scf.if uses the pure-BV Check 3
 // store-replay path (scalar mem_probe_init_val, no init_mem Array).
-// RUN: bash -c 'out=$(%veriton-tv --dump-smt %s); echo "$out" | grep -q "mem_probe_init_val" && ! echo "$out" | grep -q "init_mem"'
+// RUN: bash -c 'out=$(%veriton-tv --smt-dump %s); echo "$out" | grep -q "mem_probe_init_val" && ! echo "$out" | grep -q "init_mem"'
 // RUN: %veriton-tv %s | grep -q "Transformation seems to be correct!"
 module {
   tt.func @src(%p: !tt.ptr<i32>, %x: i32, %y: i32, %cond: i1) -> i32 {
