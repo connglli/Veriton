@@ -32,10 +32,11 @@ static llvm::cl::list<std::string> InputFiles(llvm::cl::Positional,
                                               llvm::cl::desc("<input .mlir file(s)>"),
                                               llvm::cl::ZeroOrMore,
                                               llvm::cl::cat(VeritonEvalCategory));
-static llvm::cl::opt<std::string>
-    PassesArg("passes",
-              llvm::cl::desc("MLIR pass pipeline to run on input (e.g. 'triton-combine')"),
-              llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<std::string> PassesArg(
+    "passes",
+    llvm::cl::desc("MLIR pass pipeline to run on input (default: Triton TTIR pipeline when a "
+                   "single file lacks @src/@tgt)"),
+    llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
 static llvm::cl::opt<std::string> FuncArg("func",
                                           llvm::cl::desc("Evaluate only the named function"),
                                           llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
@@ -556,11 +557,6 @@ int main(int argc, char **argv) {
     llvm::errs() << "EVAL_ERROR: cannot combine --eval/--check-axis-info with --passes\n";
     return 2;
   }
-  if (!EvalSingle && !CheckAxisInfo && InputFiles.size() == 1 && PassesArg.empty() &&
-      !FuncArg.empty()) {
-    llvm::errs() << "EVAL_ERROR: cannot use --func in single-file @src/@tgt mode\n";
-    return 2;
-  }
   if (UnrollArg == 0) {
     llvm::errs() << "EVAL_ERROR: --unroll must be >= 1\n";
     return 2;
@@ -631,15 +627,28 @@ int main(int argc, char **argv) {
     return runAxisInfoCheck(*mod, argMap);
   }
 
-  auto compareModules = [&](ModuleOp sMod, ModuleOp tMod) -> int {
+  auto compareModules = [&](ModuleOp sMod, ModuleOp tMod, bool skipDeletedPrivate = false) -> int {
     auto funcs = veriton::listDefinedFuncs(sMod, FuncArg);
     if (funcs.empty()) {
       llvm::errs() << "EVAL_ERROR: No matching defined functions found\n";
       return 2;
     }
-    if (!validateArgIndices(funcs))
-      return 2;
+    std::vector<std::pair<std::string, Operation *>> activeFuncs;
     for (const auto &[nm, sf] : funcs) {
+      Operation *tf = veriton::findFuncByName(tMod, nm);
+      if (!tf && skipDeletedPrivate && FuncArg.empty()) {
+        if (auto sym = dyn_cast<SymbolOpInterface>(sf); sym && sym.isPrivate())
+          continue;
+      }
+      activeFuncs.emplace_back(nm, sf);
+    }
+    if (activeFuncs.empty()) {
+      llvm::errs() << "EVAL_ERROR: No matching defined functions found\n";
+      return 2;
+    }
+    if (!validateArgIndices(activeFuncs))
+      return 2;
+    for (const auto &[nm, sf] : activeFuncs) {
       Operation *tf = veriton::findFuncByName(tMod, nm);
       if (!tf) {
         llvm::errs() << "EVAL_ERROR: missing @" << nm << "\n";
@@ -651,6 +660,20 @@ int main(int argc, char **argv) {
     }
     llvm::outs() << "DISAGREE_EQUAL\n";
     return 0;
+  };
+
+  auto compareWithPipeline = [&](ModuleOp sMod, llvm::StringRef pipeline) -> int {
+    OwningOpRef<ModuleOp> tMod = cast<ModuleOp>(sMod.clone());
+    bool verifierFailed = false;
+    if (!veriton::runPassPipeline(ctx, *tMod, pipeline, err, verifierFailed)) {
+      if (verifierFailed) {
+        llvm::outs() << "CONFIRMED_INVALID_MLIR: " << err << "\n";
+        return 1;
+      }
+      llvm::errs() << "EVAL_ERROR: " << err << "\n";
+      return 2;
+    }
+    return compareModules(sMod, *tMod, /*skipDeletedPrivate=*/true);
   };
 
   if (InputFiles.size() == 2) {
@@ -673,17 +696,7 @@ int main(int argc, char **argv) {
       llvm::errs() << "EVAL_ERROR: " << err << "\n";
       return 2;
     }
-    OwningOpRef<ModuleOp> tMod = cast<ModuleOp>(sMod->clone());
-    bool verifierFailed = false;
-    if (!veriton::runPassPipeline(ctx, *tMod, PassesArg, err, verifierFailed)) {
-      if (verifierFailed) {
-        llvm::outs() << "CONFIRMED_INVALID_MLIR: " << err << "\n";
-        return 1;
-      }
-      llvm::errs() << "EVAL_ERROR: " << err << "\n";
-      return 2;
-    }
-    return compareModules(*sMod, *tMod);
+    return compareWithPipeline(*sMod, PassesArg);
   }
 
   auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
@@ -693,14 +706,17 @@ int main(int argc, char **argv) {
   }
   Operation *sf = veriton::findFuncByName(*mod, "src");
   Operation *tf = veriton::findFuncByName(*mod, "tgt");
-  if (!sf || !tf) {
-    llvm::errs() << "EVAL_ERROR: missing @src/@tgt\n";
-    return 2;
+  if (sf && tf) {
+    if (!FuncArg.empty()) {
+      llvm::errs() << "EVAL_ERROR: cannot use --func in single-file @src/@tgt mode\n";
+      return 2;
+    }
+    if (!validateArgIndices({{"src", sf}}))
+      return 2;
+    int rc = comparePair(sf, tf, argMap);
+    if (rc == 0)
+      llvm::outs() << "DISAGREE_EQUAL\n";
+    return rc;
   }
-  if (!validateArgIndices({{"src", sf}}))
-    return 2;
-  int rc = comparePair(sf, tf, argMap);
-  if (rc == 0)
-    llvm::outs() << "DISAGREE_EQUAL\n";
-  return rc;
+  return compareWithPipeline(*mod, veriton::kDefaultPassPipeline);
 }

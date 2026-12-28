@@ -21,10 +21,11 @@ static llvm::cl::list<std::string> InputFiles(llvm::cl::Positional,
                                               llvm::cl::desc("<input .mlir file(s)>"),
                                               llvm::cl::ZeroOrMore, llvm::cl::cat(VeritonCategory));
 
-static llvm::cl::opt<std::string>
-    PassesArg("passes",
-              llvm::cl::desc("MLIR pass pipeline to run on input (e.g. 'triton-combine')"),
-              llvm::cl::init(""), llvm::cl::cat(VeritonCategory));
+static llvm::cl::opt<std::string> PassesArg(
+    "passes",
+    llvm::cl::desc("MLIR pass pipeline to run on input (default: Triton TTIR pipeline when a "
+                   "single file lacks @src/@tgt)"),
+    llvm::cl::init(""), llvm::cl::cat(VeritonCategory));
 
 static llvm::cl::opt<std::string> FuncArg("func", llvm::cl::desc("Verify only the named function"),
                                           llvm::cl::init(""), llvm::cl::cat(VeritonCategory));
@@ -234,8 +235,6 @@ int main(int argc, char **argv) {
     return emitEarlyError("cannot combine --check-axis-info with 2 input files", 2);
   if (CheckAxisInfo && !PassesArg.empty())
     return emitEarlyError("cannot combine --check-axis-info with --passes", 2);
-  if (!CheckAxisInfo && InputFiles.size() == 1 && PassesArg.empty() && !FuncArg.empty())
-    return emitEarlyError("cannot use --func in single-file @src/@tgt mode", 2);
   if (UnrollArg == 0)
     return emitEarlyError("--unroll must be >= 1", 2);
 
@@ -346,24 +345,41 @@ int main(int argc, char **argv) {
     return veriton::verifyFunctions(sf, tf, opts);
   };
 
-  auto verifyPairModules = [&](ModuleOp srcMod, ModuleOp tgtMod) -> bool {
+  auto verifyPairModules = [&](ModuleOp srcMod, ModuleOp tgtMod,
+                               bool skipDeletedPrivate = false) -> bool {
     auto funcs = veriton::listDefinedFuncs(srcMod, FuncArg);
-    if (funcs.empty()) {
+    if (funcs.empty())
       return false;
-    }
+    bool verifiedAny = false;
     for (const auto &[nm, sf] : funcs) {
       Operation *tf = veriton::findFuncByName(tgtMod, nm);
       if (!tf) {
+        if (skipDeletedPrivate && FuncArg.empty()) {
+          if (auto sym = dyn_cast<SymbolOpInterface>(sf); sym && sym.isPrivate())
+            continue;
+        }
         veriton::VerifyResult vr;
         vr.status = veriton::VerifyStatus::Error;
         vr.reason = "Function missing in tgt";
         vr.hasSmtStats = false;
         tally(nm, std::move(vr));
+        verifiedAny = true;
         continue;
       }
       tally(nm, verifyPair(sf, tf));
+      verifiedAny = true;
     }
-    return true;
+    return verifiedAny;
+  };
+
+  auto verifyWithPipeline = [&](ModuleOp srcMod, llvm::StringRef pipeline) -> int {
+    OwningOpRef<ModuleOp> tgtMod = cast<ModuleOp>(srcMod.clone());
+    bool verifierFailed = false;
+    if (!veriton::runPassPipeline(ctx, *tgtMod, pipeline, err, verifierFailed))
+      return emitEarlyError(err, verifierFailed ? 1 : 2);
+    if (!verifyPairModules(srcMod, *tgtMod, /*skipDeletedPrivate=*/true))
+      return emitEarlyError("No matching defined functions found", 2);
+    return -1;
   };
 
   if (InputFiles.size() == 2) {
@@ -379,21 +395,22 @@ int main(int argc, char **argv) {
     auto srcMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
     if (!srcMod)
       return emitEarlyError(err, 2);
-    OwningOpRef<ModuleOp> tgtMod = cast<ModuleOp>(srcMod->clone());
-    bool verifierFailed = false;
-    if (!veriton::runPassPipeline(ctx, *tgtMod, PassesArg, err, verifierFailed))
-      return emitEarlyError(err, verifierFailed ? 1 : 2);
-    if (!verifyPairModules(*srcMod, *tgtMod))
-      return emitEarlyError("No matching defined functions found", 2);
+    if (int rc = verifyWithPipeline(*srcMod, PassesArg); rc >= 0)
+      return rc;
   } else {
     auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
     if (!mod)
       return emitEarlyError(err, 2);
     Operation *sf = veriton::findFuncByName(*mod, "src");
     Operation *tf = veriton::findFuncByName(*mod, "tgt");
-    if (!sf || !tf)
-      return emitEarlyError("Expected @src and @tgt in " + InputFiles[0], 2);
-    tally("src => tgt", verifyPair(sf, tf));
+    if (sf && tf) {
+      if (!FuncArg.empty())
+        return emitEarlyError("cannot use --func in single-file @src/@tgt mode", 2);
+      tally("src => tgt", verifyPair(sf, tf));
+    } else {
+      if (int rc = verifyWithPipeline(*mod, veriton::kDefaultPassPipeline); rc >= 0)
+        return rc;
+    }
   }
 
   if (JsonOutput) {

@@ -111,13 +111,13 @@ function updateEditorHint() {
   const tool = currentTool();
   if (tool === "veriton-tv") {
     el.editorHint.textContent =
-      "Define @src and @tgt, or pass --passes=<pipeline> / --check-axis-info.";
+      "Define @src/@tgt, or enter a single function (runs Triton's default TTIR pipeline without --passes).";
   } else if (tool === "veriton-exec") {
     el.editorHint.textContent =
       "Symbolically execute Triton MLIR with Z3 (use --arg=<idx>=<val> to pin inputs).";
   } else {
     el.editorHint.textContent =
-      "Zero-Z3 concrete evaluator: check @src/@tgt or pass --eval with --arg=<idx>=<val>.";
+      "Zero-Z3 evaluator: check @src/@tgt, optimize a single program, or pass --eval with --arg=<idx>=<val>.";
   }
 }
 

@@ -49,6 +49,7 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 
 ```bash
 # 1. Translation validation & AxisInfo soundness (veriton-tv)
+./build/veriton-tv kernel.mlir                         # default Triton TTIR pipeline
 ./build/veriton-tv --passes="triton-combine" kernel.mlir
 ./build/veriton-tv src.mlir tgt.mlir
 ./build/veriton-tv --src-unroll=4 --tgt-unroll=8 pair.srctgt.mlir

@@ -30,6 +30,12 @@ mlir::Operation *findFuncByName(mlir::ModuleOp mod, llvm::StringRef name);
 std::vector<std::pair<std::string, mlir::Operation *>>
 listDefinedFuncs(mlir::ModuleOp mod, llvm::StringRef filter = "");
 
+// Default Triton TTIR optimization pipeline (matching Triton's make_ttir) used
+// when a single input file does not define an @src/@tgt pair and --passes is omitted.
+inline constexpr const char *kDefaultPassPipeline =
+    "inline,canonicalize,triton-combine,triton-reorder-broadcast,cse,"
+    "triton-licm,symbol-dce,triton-loop-unroll";
+
 // Runs an MLIR pass pipeline on `mod` (stripping an outer `builtin.module(...)`
 // wrapper if present) and verifies the resulting module.
 // Returns true iff pipeline ran and MLIR verification succeeded.

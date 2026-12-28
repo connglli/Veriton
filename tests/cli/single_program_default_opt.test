@@ -1,0 +1,19 @@
+// Verify Alive2-style single-program default optimization pipeline when --passes is omitted.
+// RUN: %veriton-tv %s | grep -q "Transformation seems to be correct!"
+// RUN: %veriton-tv --func=kernel %s | grep -q "Transformation seems to be correct!"
+// RUN: %veriton-eval --arg=0=7 %s | grep -q "DISAGREE_EQUAL"
+// RUN: bash -c 'echo "module {}" > %t.empty.mlir; %veriton-tv %t.empty.mlir >/dev/null 2>&1; test $? -eq 2'
+// RUN: bash -c 'echo "module {}" > %t.empty.mlir; %veriton-eval %t.empty.mlir >/dev/null 2>&1; test $? -eq 2'
+
+module {
+  tt.func private @helper(%x: i32) -> i32 {
+    %c0 = arith.constant 0 : i32
+    %r = arith.addi %x, %c0 : i32
+    tt.return %r : i32
+  }
+
+  tt.func @kernel(%a: i32) -> i32 {
+    %r = tt.call @helper(%a) : (i32) -> i32
+    tt.return %r : i32
+  }
+}

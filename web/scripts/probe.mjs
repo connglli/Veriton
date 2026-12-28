@@ -141,6 +141,13 @@ const cases = [
     expectOut: "Transformation doesn't verify!",
   },
   {
+    name: "tv-default-opt",
+    args: ["veriton-tv", "/work/input.mlir"],
+    files: { "/work/input.mlir": TRITON_COMBINE },
+    expectExit: 0,
+    expectOut: "Transformation seems to be correct!",
+  },
+  {
     name: "tv-passes",
     args: ["veriton-tv", "--passes=canonicalize", "/work/input.mlir"],
     files: { "/work/input.mlir": PASS_INPUT },
