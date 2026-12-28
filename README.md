@@ -1,5 +1,8 @@
 # Veriton
 
+> [!WARNING]
+> This is a just-for-fun project to test Gemini's ability to build translation validation tools for Triton. Triton's semantics are underspecified, and Gemini makes many assumptions about them, so use it at your own risk. Every single line (except lines of this block) is written by Gemini 4 Neon.
+
 **Veriton** is a formal translation validator, symbolic executor, and concrete evaluator for [OpenAI Triton](https://github.com/triton-lang/triton) MLIR programs. It ships four command-line tools under `build/`:
 
 - **`veriton-tv`** — Z3 SMT translation validator for Triton MLIR passes and soundness checker for Triton's `ModuleAxisInfoAnalysis`.
