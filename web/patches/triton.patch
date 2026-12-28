@@ -1,0 +1,43 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -295 +295,3 @@
+-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wno-covered-switch-default ")
++  if(NOT EMSCRIPTEN)
++    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror -Wno-covered-switch-default ")
++  endif()
+@@ -322 +324 @@
+-if (NOT WIN32 AND NOT APPLE AND NOT BSD)
++if (NOT WIN32 AND NOT APPLE AND NOT BSD AND NOT EMSCRIPTEN)
+@@ -550 +552,3 @@
+-  add_subdirectory(third_party/proton/Dialect)
++  if(NOT EMSCRIPTEN)
++    add_subdirectory(third_party/proton/Dialect)
++  endif()
+@@ -556,2 +560,4 @@
+-add_subdirectory(bin)
+-add_subdirectory(test)
++if(NOT EMSCRIPTEN)
++  add_subdirectory(bin)
++  add_subdirectory(test)
++endif()
+diff --git a/third_party/amd/CMakeLists.txt b/third_party/amd/CMakeLists.txt
+--- a/third_party/amd/CMakeLists.txt
++++ b/third_party/amd/CMakeLists.txt
+@@ -50 +50,3 @@
+-add_subdirectory(test)
++if(NOT EMSCRIPTEN)
++  add_subdirectory(test)
++endif()
+diff --git a/third_party/amd/lib/TritonAMDGPUToLLVM/BufferOpsEmitter.h b/third_party/amd/lib/TritonAMDGPUToLLVM/BufferOpsEmitter.h
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/BufferOpsEmitter.h
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/BufferOpsEmitter.h
+@@ -112 +112 @@
+-                      SmallVector<Value> &args);
++                      SmallVectorImpl<Value> &args);
+diff --git a/third_party/amd/lib/TritonAMDGPUToLLVM/BufferOpsEmitter.cpp b/third_party/amd/lib/TritonAMDGPUToLLVM/BufferOpsEmitter.cpp
+--- a/third_party/amd/lib/TritonAMDGPUToLLVM/BufferOpsEmitter.cpp
++++ b/third_party/amd/lib/TritonAMDGPUToLLVM/BufferOpsEmitter.cpp
+@@ -301 +301 @@
+-                                   SmallVector<Value> &args) {
++                                   SmallVectorImpl<Value> &args) {

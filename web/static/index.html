@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Veriton: Triton MLIR translation validator, symbolic executor, and concrete evaluator running in WebAssembly.">
+  <title>Veriton</title>
+  <link rel="icon"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%230f766e'/%3E%3Cpath d='M7 8l9 17 9-17h-4.2L16 17.5 11.2 8H7z' fill='%23ffffff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <a class="brand" href="./">Veriton</a>
+      <span class="rev-tag" title="Git revision">__REVISION__</span>
+    </div>
+
+    <div class="topbar-right">
+      <span id="wasm-badge" class="wasm-badge" data-state="idle">WASM Idle</span>
+      <a class="repo-link" href="https://github.com/connglli/Veriton" target="_blank" rel="noreferrer">GitHub ↗</a>
+    </div>
+  </header>
+
+  <main id="workspace">
+    <section class="pane input-pane" aria-label="Triton MLIR input">
+      <div class="pane-bar">
+        <span class="pane-title">Triton MLIR</span>
+        <label class="sr-only" for="examples">Load example</label>
+        <select id="examples" class="example-select" title="Load a Triton MLIR example">
+          <option value="">Examples…</option>
+        </select>
+      </div>
+
+      <div class="editor-wrap">
+        <pre id="lines" class="gutter" aria-hidden="true">1</pre>
+        <pre id="highlight" class="code-overlay" aria-hidden="true"></pre>
+        <textarea id="ir" class="code-input" aria-label="Triton MLIR source"
+          wrap="off" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+      </div>
+
+      <footer class="pane-foot">
+        <span id="editor-hint">Define @src and @tgt, or pass --passes=&lt;pipeline&gt; / --check-axis-info.</span>
+        <span id="editor-metrics" class="mono">Ln 1, Col 1</span>
+      </footer>
+    </section>
+
+    <div id="splitter" role="separator" aria-label="Resize input and output panes"
+      aria-orientation="vertical" aria-valuemin="25" aria-valuemax="75" aria-valuenow="50" tabindex="0"></div>
+
+    <section class="pane output-pane" aria-label="Tool, arguments, and output">
+      <div class="args-bar">
+        <label class="sr-only" for="tool">Veriton tool</label>
+        <select id="tool" class="tool-select mono" title="Select Veriton tool">
+          <option value="veriton-tv" selected>veriton-tv</option>
+          <option value="veriton-exec">veriton-exec</option>
+          <option value="veriton-eval">veriton-eval</option>
+        </select>
+        <label class="sr-only" for="args">CLI arguments</label>
+        <input type="text" id="args" class="args-input mono"
+          placeholder="CLI args, e.g. --passes=triton-combine"
+          spellcheck="false" autocomplete="off">
+        <label class="sr-only" for="timeout">Wall timeout</label>
+        <select id="timeout" class="timeout-select" title="Browser worker wall timeout">
+          <option value="15">15s</option>
+          <option value="30" selected>30s</option>
+          <option value="60">60s</option>
+          <option value="120">120s</option>
+          <option value="0">∞</option>
+        </select>
+        <button type="button" id="run" class="run-btn" title="Run (Ctrl/⌘ + Enter)">▶ Run</button>
+        <button type="button" id="stop" class="stop-btn" disabled title="Terminate worker">■ Stop</button>
+      </div>
+
+      <div id="status" class="status-strip" data-kind="ready" role="status" aria-live="polite">
+        <span id="verdict" class="verdict-pill">READY</span>
+        <code id="cmd-preview" class="cmd-preview">veriton-tv input.mlir</code>
+        <span id="elapsed" class="elapsed mono">Ctrl/⌘ + Enter</span>
+      </div>
+
+      <div class="output-scroll">
+        <pre id="output" class="output-pre">// Ready.
+//
+// Write or paste Triton MLIR on the left, choose a tool and arguments above,
+// and press Run (or Ctrl/Cmd + Enter).
+//
+// Runs locally in your browser via WebAssembly.</pre>
+      </div>
+
+      <footer class="pane-foot">
+        <span>Client-side WebAssembly · no server upload</span>
+        <a href="./third-party-licenses.txt" target="_blank" rel="noreferrer">Licenses</a>
+      </footer>
+    </section>
+  </main>
+</body>
+
+</html>

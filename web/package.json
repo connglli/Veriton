@@ -1,0 +1,11 @@
+{
+  "name": "veriton-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bundle": "bun scripts/bundle-site.ts",
+    "probe": "node scripts/probe.mjs",
+    "test:args": "bun test test/args.test.ts",
+    "test:browser": "node test/browser.mjs"
+  }
+}
