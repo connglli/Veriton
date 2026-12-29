@@ -56,6 +56,8 @@ static uint64_t seedBitsForType(Type ety, unsigned probeIdx, unsigned argIdx, si
       uint64_t mix = (lane * 0x9E3779B97F4A7C15ULL) ^ ((argIdx + 1ULL) * 0xBF58476D1CE4E5B9ULL);
       int signedBucket = static_cast<int>((mix >> 24) % 129ULL) - 64;
       d = static_cast<double>(signedBucket) * 0.25 + ((lane == 1) ? 32.0 : 0.0);
+    } else if (probeIdx == 3) {
+      d = -(1.25 + static_cast<double>((argIdx + lane) % 5) * 0.5);
     }
     llvm::APFloat f(d);
     bool loses = false;
@@ -67,6 +69,8 @@ static uint64_t seedBitsForType(Type ety, unsigned probeIdx, unsigned argIdx, si
     return 0;
   if (probeIdx == 1)
     return maskU(1ULL + lane, bw);
+  if (probeIdx == 3)
+    return maskU(static_cast<uint64_t>(-static_cast<int64_t>(1 + argIdx + lane)), bw);
   uint64_t mix = (0x5A3C19ULL * (argIdx + 1) + 17ULL * lane + 3ULL);
   return maskU(mix, bw);
 }
@@ -184,7 +188,7 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
     }
   }
 
-  for (unsigned probe = 0; probe < 3; ++probe) {
+  for (unsigned probe = 0; probe < 4; ++probe) {
     std::vector<CVal> args;
     args.reserve(argTys.size());
     for (unsigned i = 0; i < argTys.size(); ++i) {
