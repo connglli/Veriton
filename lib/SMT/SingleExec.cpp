@@ -448,9 +448,30 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     }
   }
 
+  bool nonUBHitBound = false;
+  if (!res.definedReachable && !st.hitUnrollBound.isFalse() && !st.ub.isTrue()) {
+    Z3Sort slotSort = ctx.bvSort(shared.mem.ptrBits - shared.mem.granShift);
+    Z3Expr allValid = ctx.constArray(slotSort, ctx.boolVal(true));
+    Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
+    for (const auto &p : preconds)
+      if (!p.isTrue())
+        defSolver.add(p);
+    defSolver.add(shared.mem.validRead.eq(allValid));
+    defSolver.add(shared.mem.validWrite.eq(allValid));
+    if (!st.ub.isFalse())
+      defSolver.add(st.ub.lnot());
+    nonUBHitBound = (defSolver.check() != Z3_L_FALSE);
+  }
+
   if (!res.definedReachable && res.ubReachable) {
-    res.outcome = ExecOutcome::AlwaysUB;
-    res.reason = "Function unconditionally triggers UB (within unroll bound)";
+    if (nonUBHitBound) {
+      res.outcome = ExecOutcome::Unknown;
+      res.reason = "All non-UB executions exceed --unroll=" + std::to_string(opts.maxUnroll) +
+                   " (UB reachable on some inputs)";
+    } else {
+      res.outcome = ExecOutcome::AlwaysUB;
+      res.reason = "Function unconditionally triggers UB (within unroll bound)";
+    }
   } else if (!res.definedReachable && !res.ubReachable) {
     res.outcome = ExecOutcome::Unknown;
     res.reason = "No terminating path within --unroll=" + std::to_string(opts.maxUnroll);

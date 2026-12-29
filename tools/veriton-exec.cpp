@@ -152,6 +152,11 @@ int main(int argc, char **argv) {
       break;
     case veriton::ExecOutcome::Unknown:
       llvm::outs() << "UNKNOWN: " << r.reason << "\n";
+      if (r.ubReachable) {
+        printModel("UB counterexample", r.ubCounterexample);
+        if (CheckUB)
+          anyFail = true;
+      }
       anyErr = true;
       break;
     case veriton::ExecOutcome::Error:

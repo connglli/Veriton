@@ -99,6 +99,10 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
   bool needsFPRawBits = false;
   __uint128_t maxFuncDisp = 0;
   uint64_t maxPtrDiv = 1;
+  uint64_t maxElemBytes = 8;
+  auto recordElemBytes = [&](unsigned b) {
+    maxElemBytes = std::max<uint64_t>(maxElemBytes, std::max(1u, b));
+  };
 
   // Expand transitively across intra-module tt.call / func.call callees so
   // memory ops, pointer escapes, and FP bitcasts in helpers are analyzed.
@@ -141,8 +145,13 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
       if (isa<triton::PointerType>(getElemType(rt)))
         ptrEscapes = true;
 
+    __uint128_t fnDisp = 0;
+
     for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
-      Type argElemTy = getElemType(fi.getArgumentTypes()[i]);
+      Type argTy = fi.getArgumentTypes()[i];
+      Type argElemTy = getElemType(argTy);
+      if (auto pt = dyn_cast<triton::PointerType>(argElemTy))
+        recordElemBytes(mlirScalarByteWidth(pt.getPointeeType()));
       DictionaryAttr attrs = fi.getArgAttrDict(i);
       if (!attrs)
         continue;
@@ -151,8 +160,10 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
           if (c > 1)
             needsFPRawBits = true;
       }
-      if (!isa<triton::PointerType>(argElemTy))
+      auto pt = dyn_cast<triton::PointerType>(argElemTy);
+      if (!pt)
         continue;
+      unsigned elemBytes = mlirScalarByteWidth(pt.getPointeeType());
       auto handleDivVal = [&](int64_t dk) {
         if (dk > 1) {
           uint64_t u = static_cast<uint64_t>(dk);
@@ -170,10 +181,30 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
           for (int64_t v : vals)
             handleDivVal(v);
       }
+      if (Attribute ca = attrs.get("tt.contiguity")) {
+        auto vals = parseHintIntVec(ca);
+        if (vals.empty()) {
+          ptrEscapes = true;
+        } else {
+          auto st = dyn_cast<ShapedType>(argTy);
+          for (size_t d = 0; d < vals.size(); ++d) {
+            if (vals[d] > 1) {
+              int64_t dimSz = (st && st.hasRank() && d < static_cast<size_t>(st.getRank()))
+                                  ? st.getShape()[d]
+                                  : 1;
+              if (dimSz <= 0) {
+                ptrEscapes = true;
+              } else {
+                int64_t spanElems = std::min<int64_t>(vals[d] - 1, dimSz - 1);
+                fnDisp += static_cast<__uint128_t>(spanElems) * elemBytes;
+              }
+            }
+          }
+        }
+      }
     }
 
     bool multiBlockFn = (fn->getNumRegions() > 0 && !fn->getRegion(0).hasOneBlock());
-    __uint128_t fnDisp = 0;
 
     fn->walk([&](Operation *op) {
       if (auto o = dyn_cast<triton::LoadOp>(op)) {
@@ -184,7 +215,9 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
           ptrEscapes = true;
           return;
         }
-        mergeGcd(mlirScalarByteWidth(ety));
+        unsigned eb = mlirScalarByteWidth(ety);
+        recordElemBytes(eb);
+        mergeGcd(eb);
       } else if (auto o = dyn_cast<triton::StoreOp>(op)) {
         hasGlobalMemOp = true;
         Type ety = getElemType(o.getValue().getType());
@@ -192,7 +225,9 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
           ptrEscapes = true;
         if (isa<FloatType>(ety))
           needsFPRawBits = true;
-        mergeGcd(mlirScalarByteWidth(ety));
+        unsigned eb = mlirScalarByteWidth(ety);
+        recordElemBytes(eb);
+        mergeGcd(eb);
       } else if (auto o = dyn_cast<triton::AtomicStoreOp>(op)) {
         hasGlobalMemOp = true;
         Type ety = getElemType(o.getValue().getType());
@@ -200,7 +235,9 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
           ptrEscapes = true;
         if (isa<FloatType>(ety))
           needsFPRawBits = true;
-        mergeGcd(mlirScalarByteWidth(ety));
+        unsigned eb = mlirScalarByteWidth(ety);
+        recordElemBytes(eb);
+        mergeGcd(eb);
       } else if (auto o = dyn_cast<triton::AtomicRMWOp>(op)) {
         hasGlobalMemOp = true;
         Type ety = getElemType(o.getVal().getType());
@@ -211,7 +248,9 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
         }
         if (isa<FloatType>(ety))
           needsFPRawBits = true;
-        mergeGcd(mlirScalarByteWidth(ety));
+        unsigned eb = mlirScalarByteWidth(ety);
+        recordElemBytes(eb);
+        mergeGcd(eb);
       } else if (auto o = dyn_cast<triton::AtomicLoadOp>(op)) {
         hasGlobalMemOp = true;
         Type ety = getElemType(o.getType());
@@ -220,7 +259,9 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
           ptrEscapes = true;
           return;
         }
-        mergeGcd(mlirScalarByteWidth(ety));
+        unsigned eb = mlirScalarByteWidth(ety);
+        recordElemBytes(eb);
+        mergeGcd(eb);
       } else if (auto o = dyn_cast<triton::AtomicCASOp>(op)) {
         hasGlobalMemOp = true;
         Type ety = getElemType(o.getVal().getType());
@@ -231,7 +272,9 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
         }
         if (isa<FloatType>(ety))
           needsFPRawBits = true;
-        mergeGcd(mlirScalarByteWidth(ety));
+        unsigned eb = mlirScalarByteWidth(ety);
+        recordElemBytes(eb);
+        mergeGcd(eb);
       } else if (auto o = dyn_cast<triton::gpu::AsyncCopyGlobalToLocalOp>(op)) {
         hasGlobalMemOp = true;
         auto mdTy = cast<triton::gpu::MemDescType>(o.getResult().getType());
@@ -240,7 +283,9 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
           ptrEscapes = true;
           return;
         }
-        mergeGcd(mlirScalarByteWidth(mdTy.getElementType()));
+        unsigned eb = mlirScalarByteWidth(mdTy.getElementType());
+        recordElemBytes(eb);
+        mergeGcd(eb);
       } else if (isa<triton::MakeTensorDescOp>(op)) {
         ptrEscapes = true;
       } else if (auto o = dyn_cast<triton::DescriptorLoadOp>(op)) {
@@ -385,7 +430,7 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
       if (isa<triton::PointerType>(st.getElementType())) {
         anyTensorPtrArg = true;
         size_t n = 0;
-        if (!numelFromShapeChecked(st.getShape(), n)) {
+        if (!st.hasRank() || !numelFromShapeChecked(st.getShape(), n)) {
           ptrEscapes = true;
           unsafeGranPtrOrigin = true;
         } else {
@@ -427,7 +472,7 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
 
   // 2b: Compact pointer bitwidth for non-escaping pointers.
   if (!ptrEscapes && totalPtrElems > 0 && totalPtrElems <= 64) {
-    __uint128_t R = maxFuncDisp + 8;
+    __uint128_t R = maxFuncDisp + maxElemBytes;
     __uint128_t req = std::max<__uint128_t>(static_cast<__uint128_t>(4) * totalPtrElems * R +
                                                 static_cast<__uint128_t>(totalPtrElems) * maxPtrDiv,
                                             static_cast<__uint128_t>(2) * R + 1);
