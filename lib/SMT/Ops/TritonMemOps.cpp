@@ -172,6 +172,9 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
         break;
       }
       Z3Expr newNp = (rmwOp == triton::RMWOp::XCHG) ? ev.np : old.np.land(ev.np);
+      if (isFP && rmwOp != triton::RMWOp::XCHG &&
+          ((old.anyZero && !old.anyZero->isFalse()) || (ev.anyZero && !ev.anyZero->isFalse())))
+        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
       std::optional<Z3Expr> newRB = (rmwOp == triton::RMWOp::XCHG) ? ev.rawBits : std::nullopt;
       std::optional<Z3Expr> newAZ = (rmwOp == triton::RMWOp::XCHG) ? ev.anyZero : std::nullopt;
       ec.st.storeBytes(ep.val, Elem{nv, newNp, newRB, newAZ}, ety, active);
@@ -234,6 +237,9 @@ template <> struct OpSMT<triton::AtomicCASOp> {
       ec.st.addUB(ec.pathCond.land(ep.np.lnot().lor(ecmp.np.lnot())));
       Elem old = ec.st.loadBytes(ep.val, nbytes, ety, ec.pathCond);
       ec.st.addUB(ec.pathCond.land(old.np.lnot()));
+      if (isa<FloatType>(ety) &&
+          ((old.anyZero && !old.anyZero->isFalse()) || (ecmp.anyZero && !ecmp.anyZero->isFalse())))
+        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
       Z3Expr doSwap = elemToBV(ctx, old).eq(elemToBV(ctx, ecmp));
       ec.st.storeBytes(ep.val, ev, ety, ec.pathCond.land(doSwap));
       out.elems.push_back(old);

@@ -58,6 +58,19 @@ template <> struct OpSMT<triton::DotOp> {
       return false;
     }
     bool isFP = isa<FloatType>(c.elemType);
+    if (isFP) {
+      auto checkAZ = [&](const TensorVal &tv) {
+        for (const auto &e : tv.elems) {
+          if (e.anyZero && !e.anyZero->isFalse()) {
+            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+            return;
+          }
+        }
+      };
+      checkAZ(a);
+      checkAZ(b);
+      checkAZ(c);
+    }
     TensorVal out{getShapeVec(o.getType()), c.elemType, {}};
     size_t totalOut = static_cast<size_t>(batch * M * N);
     out.elems.reserve(totalOut);

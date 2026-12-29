@@ -320,6 +320,14 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
           (o.getRedOp() && *o.getRedOp() == triton::nvidia_gpu::TMEMLoadReduceModifier::MIN);
       bool doAbs = o.getAbs().value_or(false);
       bool propNaN = o.getNaN().value_or(false);
+      if (isa<FloatType>(md.elemType) && !doAbs) {
+        for (const auto &e : out.elems) {
+          if (e.anyZero && !e.anyZero->isFalse()) {
+            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+            break;
+          }
+        }
+      }
       TensorVal redOut{getShapeVec(o.getRed().getType()), md.elemType, {}};
       redOut.elems.reserve(static_cast<size_t>(M));
       std::unordered_map<std::vector<Z3_ast>, Elem, AstVecHash> rowCache;
@@ -442,6 +450,19 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     if (!tyB)
       tyB = mdB.elemType;
     bool isFP = isa<FloatType>(mdD.elemType);
+    if (isFP) {
+      auto checkAZ = [&](const std::vector<Elem> &es) {
+        for (const auto &e : es) {
+          if (e.anyZero && !e.anyZero->isFalse()) {
+            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+            return;
+          }
+        }
+      };
+      checkAZ(elemsA);
+      checkAZ(elemsB);
+      checkAZ(elemsD);
+    }
     if (isFP) {
       if (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) || !mlirScalarToZ3Sort(ctx, tyA) ||
           !mlirScalarToZ3Sort(ctx, tyB)) {

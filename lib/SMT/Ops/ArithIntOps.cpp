@@ -184,7 +184,7 @@ template <> struct OpSMT<arith::DivSIOp> {
             np = x.bvsrem(y).eq(ctx.bvVal(0, x.bvSize()));
           return x.bvsdiv(y);
         },
-        false, false, /*divPoisonUB=*/true);
+        false, false, /*divPoisonUB=*/true, /*signedDivUB=*/true);
   }
 };
 
@@ -197,7 +197,7 @@ template <> struct OpSMT<arith::RemSIOp> {
           ub = bvSDivSafe(ctx, x, y).lnot();
           return x.bvsrem(y);
         },
-        false, false, /*divPoisonUB=*/true);
+        false, false, /*divPoisonUB=*/true, /*signedDivUB=*/true);
   }
 };
 
@@ -259,7 +259,7 @@ template <> struct OpSMT<arith::CeilDivSIOp> {
               x.bvsgt(zero).land(y.bvsgt(zero)).lor(x.bvslt(zero).land(y.bvslt(zero)));
           return ctx.ite(r.ne(zero).land(sameSign), q.bvadd(ctx.bvVal(1, bw)), q);
         },
-        false, false, /*divPoisonUB=*/true);
+        false, false, /*divPoisonUB=*/true, /*signedDivUB=*/true);
   }
 };
 
@@ -277,7 +277,7 @@ template <> struct OpSMT<arith::FloorDivSIOp> {
               x.bvsgt(zero).land(y.bvslt(zero)).lor(x.bvslt(zero).land(y.bvsgt(zero)));
           return ctx.ite(r.ne(zero).land(diffSign), q.bvsub(ctx.bvVal(1, bw)), q);
         },
-        false, false, /*divPoisonUB=*/true);
+        false, false, /*divPoisonUB=*/true, /*signedDivUB=*/true);
   }
 };
 

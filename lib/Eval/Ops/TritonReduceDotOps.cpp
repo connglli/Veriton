@@ -45,6 +45,8 @@ template <> struct OpEval<triton::DotOp> {
               continue;
             }
             if (isFP) {
+              if (acc.anyZero || ea.anyZero || eb.anyZero)
+                ec.st.approxHit = true;
               llvm::APFloat fa = toAPF(ea.bits, a.elemTy), fb = toAPF(eb.bits, b.elemTy),
                             fc = toAPF(acc.bits, c.elemTy);
               bool l = false;

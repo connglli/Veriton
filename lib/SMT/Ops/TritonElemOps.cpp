@@ -300,6 +300,9 @@ template <> struct OpSMT<triton::ExternElementwiseOp> {
       args.reserve(srcs.size());
       Z3Expr np = ctx.boolVal(true);
       for (const auto *tv : srcs) {
+        if (isa<FloatType>(tv->elemType) && tv->elems[i].anyZero &&
+            !tv->elems[i].anyZero->isFalse())
+          ec.st.approxs.push_back("fastmath_nsz_sign_observable");
         Z3Expr argVal = tv->elems[i].val;
         if (isFP8E4M3FN(tv->elemType))
           argVal = ctx.ite(fp8E4M3FNIsNaN(ctx, argVal), ctx.bvVal(0x7F, 8), argVal);

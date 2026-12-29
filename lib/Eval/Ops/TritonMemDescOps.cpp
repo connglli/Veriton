@@ -117,6 +117,8 @@ template <> struct OpEval<triton::AtomicRMWOp> {
         CElem ev = vt.elems[i];
         CElem nv{(rmwOp == triton::RMWOp::XCHG) ? ev.poison : (old.poison || ev.poison), 0,
                  (rmwOp == triton::RMWOp::XCHG) ? ev.anyZero : false};
+        if (isFP && rmwOp != triton::RMWOp::XCHG && (old.anyZero || ev.anyZero))
+          ec.st.approxHit = true;
         if (!nv.poison) {
           switch (rmwOp) {
           case triton::RMWOp::ADD:
@@ -217,6 +219,8 @@ template <> struct OpEval<triton::AtomicCASOp> {
         ec.st.setUB("atomic_cas poison mem");
         return true;
       }
+      if (isa<FloatType>(vt.elemTy) && (old.anyZero || ct.elems[i].anyZero))
+        ec.st.approxHit = true;
       if (maskU(old.bits, bw) == maskU(ct.elems[i].bits, bw))
         ec.st.storeBytes(pt.elems[i].bits, vt.elems[i], vt.elemTy);
       out.elems.push_back(old);

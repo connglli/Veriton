@@ -84,7 +84,7 @@ static bool evalFPWidthCast(Operation &op, EvalContext &ec, arith::FastMathFlags
     f.convert(fpSem(dstEt), rm, &loses);
     out.elems.push_back((fmfViol(fmf, orig) || fmfViol(fmf, f))
                             ? CElem{true, 0}
-                            : CElem{false, fromAPFCanon(f), hasNsz && f.isZero()});
+                            : CElem{false, fromAPFCanon(f), (hasNsz || e.anyZero) && f.isZero()});
   }
   ec.setR(op, 0, std::move(out));
   return true;

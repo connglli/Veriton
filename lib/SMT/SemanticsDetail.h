@@ -315,7 +315,7 @@ struct ExecContext {
 
   template <typename Fn>
   bool runIntBinOp(mlir::Operation &op, Fn &&fn, bool nsw = false, bool nuw = false,
-                   bool divPoisonUB = false) const {
+                   bool divPoisonUB = false, bool signedDivUB = false) const {
     Z3Ctx &c = ctx();
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
@@ -325,6 +325,10 @@ struct ExecContext {
       Z3Expr v = fn(ea.val, eb.val, nsw, nuw, npC, ubC);
       if (divPoisonUB)
         ubC = ubC.lor(eb.np.lnot());
+      if (signedDivUB) {
+        Z3Expr neg1 = c.bvVal(0, eb.val.bvSize()).bvnot();
+        ubC = ubC.lor(ea.np.lnot().land(eb.val.eq(neg1)));
+      }
       if (!ubC.isFalse())
         st.addUB(pathCond.land(ubC));
       return Elem{v, ea.np.land(eb.np).land(npC)};

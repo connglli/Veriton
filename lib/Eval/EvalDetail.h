@@ -98,17 +98,30 @@ struct EvalContext {
     return exec.execRegion(reg, std::move(initEnv), rets, rec);
   }
 
+  enum class DivUBKind { None, Unsigned, Signed };
+
   template <typename Fn>
-  bool runIntBin(mlir::Operation &op, Fn &&fn, bool divPoisonUB = false) const {
+  bool runIntBin(mlir::Operation &op, Fn &&fn, DivUBKind divUB = DivUBKind::None) const {
     const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
     const auto &b = std::get<CTensor>(env[op.getOperand(1)]);
     unsigned bw = mlirScalarBitWidth(a.elemTy);
     CTensor out{a.shape, a.elemTy, {}};
     out.elems.reserve(a.elems.size());
     for (size_t i = 0; i < a.elems.size(); ++i) {
-      if (divPoisonUB && b.elems[i].poison) {
-        st.setUB("division by poison");
-        return true;
+      if (divUB != DivUBKind::None) {
+        if (b.elems[i].poison) {
+          st.setUB("division by poison");
+          return true;
+        }
+        uint64_t bv = maskU(b.elems[i].bits, bw);
+        if (bv == 0) {
+          st.setUB("division by zero");
+          return true;
+        }
+        if (divUB == DivUBKind::Signed && a.elems[i].poison && bv == maskU(~0ULL, bw)) {
+          st.setUB("signed division of poison by -1");
+          return true;
+        }
       }
       if (a.elems[i].poison || b.elems[i].poison) {
         out.elems.push_back({true, 0});

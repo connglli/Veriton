@@ -39,10 +39,13 @@ template <> struct OpEval<triton::MulhiUIOp> {
 
 template <> struct OpEval<triton::PreciseDivFOp> {
   static bool eval(triton::PreciseDivFOp o, EvalContext &ec) {
-    return ec.runFPBin(*o, arith::FastMathFlags::none, [](llvm::APFloat a, const llvm::APFloat &b) {
-      a.divide(b, llvm::APFloat::rmNearestTiesToEven);
-      return a;
-    });
+    return ec.runFPBin(
+        *o, arith::FastMathFlags::none,
+        [](llvm::APFloat a, const llvm::APFloat &b) {
+          a.divide(b, llvm::APFloat::rmNearestTiesToEven);
+          return a;
+        },
+        EvalContext::FPBinKind::Div);
   }
 };
 
@@ -66,7 +69,7 @@ template <> struct OpEval<triton::PreciseSqrtOp> {
         fr = llvm::APFloat(std::sqrt(fa.convertToDouble()));
         fr.convert(fpSem(dstEt), llvm::APFloat::rmNearestTiesToEven, &loses);
       }
-      out.elems.push_back({false, fromAPFCanon(fr)});
+      out.elems.push_back({false, fromAPFCanon(fr), e.anyZero && fr.isZero()});
     }
     ec.setR(*o, 0, std::move(out));
     return true;
@@ -113,7 +116,7 @@ template <> struct OpEval<triton::FpToFpOp> {
       llvm::APFloat f = toAPF(e.bits, a.elemTy);
       bool loses = false;
       f.convert(fpSem(dstEt), rm, &loses);
-      out.elems.push_back({false, fromAPFCanon(f)});
+      out.elems.push_back({false, fromAPFCanon(f), e.anyZero && f.isZero()});
     }
     ec.setR(*o, 0, std::move(out));
     return true;
@@ -379,8 +382,11 @@ template <> struct OpEval<triton::ExternElementwiseOp> {
         if (tv.elems[i].poison)
           p = true;
         uint64_t b = tv.elems[i].bits;
-        if (isa<FloatType>(tv.elemTy))
+        if (isa<FloatType>(tv.elemTy)) {
+          if (tv.elems[i].anyZero)
+            ec.st.approxHit = true;
           b = fromAPFCanon(toAPF(b, tv.elemTy));
+        }
         h = (h * 1315423911ULL) ^ b;
       }
       uint64_t res = maskU(h, dbw);

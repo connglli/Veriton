@@ -27,7 +27,7 @@ static bool evalFPRound(Operation &op, EvalContext &ec, arith::FastMathFlags fmf
     if (fmfViol(fmf, orig) || fmfViol(fmf, f))
       out.elems.push_back({true, 0});
     else
-      out.elems.push_back({false, fromAPFCanon(f), hasNsz && f.isZero()});
+      out.elems.push_back({false, fromAPFCanon(f), (hasNsz || e.anyZero) && f.isZero()});
   }
   ec.setR(op, 0, std::move(out));
   return true;
@@ -40,12 +40,16 @@ static bool evalUnaryDoubleMath(Operation &op, EvalContext &ec, double (*fn)(dou
   const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
+  if (hasNsz && isa<math::RsqrtOp>(op))
+    ec.st.approxHit = true;
   CTensor out{a.shape, dstEt, {}};
   for (const auto &e : a.elems) {
     if (e.poison) {
       out.elems.push_back({true, 0});
       continue;
     }
+    if (e.anyZero)
+      ec.st.approxHit = true;
     llvm::APFloat orig = toAPF(e.bits, a.elemTy), fa = orig;
     bool loses = false;
     fa.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven, &loses);
@@ -139,6 +143,8 @@ template <> struct OpEval<math::FmaOp> {
         out.elems.push_back({true, 0});
         continue;
       }
+      if (!hasNsz && (a.elems[i].anyZero || b.elems[i].anyZero || c.elems[i].anyZero))
+        ec.st.approxHit = true;
       llvm::APFloat fa = toAPF(a.elems[i].bits, a.elemTy);
       llvm::APFloat fb = toAPF(b.elems[i].bits, a.elemTy);
       llvm::APFloat fc = toAPF(c.elems[i].bits, a.elemTy);
@@ -181,7 +187,7 @@ template <> struct OpEval<math::SqrtOp> {
       if (fmfViol(fmf, orig) || fmfViol(fmf, fr))
         out.elems.push_back({true, 0});
       else
-        out.elems.push_back({false, fromAPFCanon(fr), hasNsz && fr.isZero()});
+        out.elems.push_back({false, fromAPFCanon(fr), (hasNsz || e.anyZero) && fr.isZero()});
     }
     ec.setR(*o, 0, std::move(out));
     return true;

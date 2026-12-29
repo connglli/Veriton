@@ -356,6 +356,14 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMLoadOp> {
       bool doAbs = o.getAbs().value_or(false);
       bool propNaN = o.getNaN().value_or(false);
       bool redIsFP = isa<FloatType>(md.elemTy);
+      if (redIsFP && !doAbs) {
+        for (const auto &e : out.elems) {
+          if (e.anyZero) {
+            ec.st.approxHit = true;
+            break;
+          }
+        }
+      }
       unsigned rbw = mlirScalarBitWidth(md.elemTy);
       CTensor redOut{getShapeVec(o.getRed().getType()), md.elemTy, {}};
       for (int64_t m = 0; m < M; ++m) {
@@ -490,6 +498,8 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
             bool p = false;
             for (int64_t k = 0; k < K; ++k) {
               CElem ea = safeRead(bufA, ixA[m * K + k]), eb = safeRead(bufB, ixB[k * N + n]);
+              if (ea.anyZero || eb.anyZero)
+                ec.st.approxHit = true;
               if (ea.poison || eb.poison) {
                 p = true;
                 continue;
@@ -512,6 +522,8 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
             bool p = false;
             for (int64_t k = 0; k < K; ++k) {
               CElem ea = safeRead(bufA, ixA[m * K + k]), eb = safeRead(bufB, ixB[k * N + n]);
+              if (ea.anyZero || eb.anyZero)
+                ec.st.approxHit = true;
               if (ea.poison || eb.poison) {
                 p = true;
                 continue;
@@ -523,6 +535,8 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
             prod = p ? CElem{true, 0} : CElem{false, acc};
           }
           CElem ed = safeRead(bufD, ixD[m * N + n]);
+          if (isFP && ed.anyZero)
+            ec.st.approxHit = true;
           CElem res = prod;
           if (ue.poison) {
             res = {true, 0};

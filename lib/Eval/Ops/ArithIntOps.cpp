@@ -140,7 +140,7 @@ template <> struct OpEval<arith::DivSIOp> {
           llvm::APInt q = ax.sdiv(ay), r = ax.srem(ay);
           return {exact && !r.isZero(), q.getZExtValue()};
         },
-        /*divPoisonUB=*/true);
+        EvalContext::DivUBKind::Signed);
   }
 };
 
@@ -156,7 +156,7 @@ template <> struct OpEval<arith::RemSIOp> {
           }
           return {false, ax.srem(ay).getZExtValue()};
         },
-        /*divPoisonUB=*/true);
+        EvalContext::DivUBKind::Signed);
   }
 };
 
@@ -175,7 +175,7 @@ template <> struct OpEval<arith::CeilDivSIOp> {
             q += 1;
           return {false, q.getZExtValue()};
         },
-        /*divPoisonUB=*/true);
+        EvalContext::DivUBKind::Signed);
   }
 };
 
@@ -194,7 +194,7 @@ template <> struct OpEval<arith::FloorDivSIOp> {
             q -= 1;
           return {false, q.getZExtValue()};
         },
-        /*divPoisonUB=*/true);
+        EvalContext::DivUBKind::Signed);
   }
 };
 
@@ -211,7 +211,7 @@ template <> struct OpEval<arith::DivUIOp> {
           llvm::APInt ax(bw, x), ay(bw, y);
           return {exact && !ax.urem(ay).isZero(), ax.udiv(ay).getZExtValue()};
         },
-        /*divPoisonUB=*/true);
+        EvalContext::DivUBKind::Unsigned);
   }
 };
 
@@ -226,7 +226,7 @@ template <> struct OpEval<arith::RemUIOp> {
           }
           return {false, llvm::APInt(bw, x).urem(llvm::APInt(bw, y)).getZExtValue()};
         },
-        /*divPoisonUB=*/true);
+        EvalContext::DivUBKind::Unsigned);
   }
 };
 
@@ -245,7 +245,7 @@ template <> struct OpEval<arith::CeilDivUIOp> {
             q += 1;
           return {false, q.getZExtValue()};
         },
-        /*divPoisonUB=*/true);
+        EvalContext::DivUBKind::Unsigned);
   }
 };
 
