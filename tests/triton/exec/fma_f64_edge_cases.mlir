@@ -1,0 +1,11 @@
+// Upstream Triton executable test: python/test/unit/language/test_core.py (test_math_fma_op_edge_cases, float64)
+// Checks f64 midpoint ties, overflow cancellation (max*2 - max = max), NaN propagation,
+// signed zeros, and subnormal underflow ties-to-even across veriton-eval and veriton-exec.
+// RUN: %veriton-eval --eval --cex-full --arg=0="[0x41a0000002000000,0x41a0000002000000,0x7fefffffffffffff,0x8000000000000000,0x3ff0000000000000,0x0000000000000001,0x8000000000000001,0x0000000000000001]" --arg=1="[0x41a0000004000000,0x41a0000004000000,0x4000000000000000,0x3ff0000000000000,0x3ff0000000000000,0x3ff0000000000000,0x3fe0000000000000,0x3fe0000000000000]" --arg=2="[0x3e10000000000000,0xbe10000000000000,0xffefffffffffffff,0x8000000000000000,0xbff0000000000000,0x0000000000000000,0x0000000000000000,0x0000000000000001]" %s | grep -qF "18014398912135172 (0x4350000006000001), 18014398912135168 (0x4350000006000000), 1.7976931348623157E+308 (0x7fefffffffffffff), -0 (0x8000000000000000), 0 (0x0), 4.9406564584124654E-324 (0x1), -0 (0x8000000000000000), 9.8813129168249309E-324 (0x2)"
+// RUN: %veriton-exec --cex-full --arg=0="[0x7fefffffffffffff,0x8000000000000000,0x0000000000000001,0x8000000000000001,0x0,0x0,0x0,0x0]" --arg=1="[0x4000000000000000,0x3ff0000000000000,0x3fe0000000000000,0x3fe0000000000000,0x0,0x0,0x0,0x0]" --arg=2="[0xffefffffffffffff,0x8000000000000000,0x0000000000000001,0x0000000000000000,0x0,0x0,0x0,0x0]" %s | grep -qF "(_ -zero 11 53)"
+module {
+  tt.func public @fma_f64_edges(%x: tensor<8xf64>, %y: tensor<8xf64>, %w: tensor<8xf64>) -> tensor<8xf64> {
+    %z = math.fma %x, %y, %w : tensor<8xf64>
+    tt.return %z : tensor<8xf64>
+  }
+}
