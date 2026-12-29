@@ -100,6 +100,10 @@ static bool parseMemInits(const llvm::cl::list<std::string> &rawList, MemInitLis
     }
     if (hexStr.starts_with("0x") || hexStr.starts_with("0X"))
       hexStr = hexStr.drop_front(2);
+    if (hexStr.empty()) {
+      err = "empty hex byte string in --mem: " + raw;
+      return false;
+    }
     if ((hexStr.size() & 1U) != 0) {
       err = "odd-length hex byte string in --mem: " + raw;
       return false;
@@ -216,28 +220,29 @@ static bool buildArgs(FunctionOpInterface fi, const std::map<unsigned, std::stri
   return true;
 }
 
-static int comparePair(Operation *sf, Operation *tf, const std::map<unsigned, std::string> &argMap,
-                       const MemInitList &memInits, const GridConfig &grid) {
+static int comparePair(Operation *sf, Operation *tf, llvm::StringRef fnName,
+                       const std::map<unsigned, std::string> &argMap, const MemInitList &memInits,
+                       const GridConfig &grid) {
   auto sFI = cast<FunctionOpInterface>(sf);
   auto tFI = cast<FunctionOpInterface>(tf);
   if (sFI.getNumArguments() != tFI.getNumArguments()) {
-    llvm::outs() << "EVAL_ERROR: argument count mismatch\n";
+    llvm::errs() << "EVAL_ERROR: argument count mismatch (in @" << fnName << ")\n";
     return 2;
   }
   for (unsigned i = 0; i < sFI.getNumArguments(); ++i) {
     if (!veriton::typesStructurallyCompatible(sFI.getArgumentTypes()[i],
                                               tFI.getArgumentTypes()[i])) {
-      llvm::outs() << "EVAL_ERROR: argument " << i << " type mismatch\n";
+      llvm::errs() << "EVAL_ERROR: argument " << i << " type mismatch (in @" << fnName << ")\n";
       return 2;
     }
   }
   if (sFI.getNumResults() != tFI.getNumResults()) {
-    llvm::outs() << "EVAL_ERROR: return count mismatch\n";
+    llvm::errs() << "EVAL_ERROR: return count mismatch (in @" << fnName << ")\n";
     return 2;
   }
   for (unsigned i = 0; i < sFI.getNumResults(); ++i) {
     if (!veriton::typesStructurallyCompatible(sFI.getResultTypes()[i], tFI.getResultTypes()[i])) {
-      llvm::outs() << "EVAL_ERROR: return " << i << " type mismatch\n";
+      llvm::errs() << "EVAL_ERROR: return " << i << " type mismatch (in @" << fnName << ")\n";
       return 2;
     }
   }
@@ -250,37 +255,48 @@ static int comparePair(Operation *sf, Operation *tf, const std::map<unsigned, st
   tSt.maxUnroll = TgtUnrollArg ? TgtUnrollArg : UnrollArg;
   applyGridAndMem(sSt, memInits, grid);
   applyGridAndMem(tSt, memInits, grid);
+  for (unsigned i = 0; i < args.size(); ++i) {
+    if (!std::holds_alternative<veriton::CTensor>(args[i]))
+      continue;
+    const auto &tv = std::get<veriton::CTensor>(args[i]);
+    veriton::checkConcreteArgHintsUB(tv, sFI.getArgAttrDict(i), sSt, "src");
+    veriton::checkConcreteArgHintsUB(tv, tFI.getArgAttrDict(i), tSt, "tgt");
+  }
   std::vector<veriton::CVal> sRets, tRets;
-  if (!veriton::ConcreteExec(sSt).execFunc(sf, args, sRets)) {
-    llvm::outs() << "EVAL_UNSUPPORTED: src: " << sSt.err << "\n";
+  if (!sSt.ub && !veriton::ConcreteExec(sSt).execFunc(sf, args, sRets)) {
+    llvm::outs() << "EVAL_UNSUPPORTED: src (@" << fnName << "): " << sSt.err << "\n";
     return 2;
   }
-  if (!veriton::ConcreteExec(tSt).execFunc(tf, args, tRets)) {
-    llvm::outs() << "EVAL_UNSUPPORTED: tgt: " << tSt.err << "\n";
+  if (!tSt.ub && !veriton::ConcreteExec(tSt).execFunc(tf, args, tRets)) {
+    llvm::outs() << "EVAL_UNSUPPORTED: tgt (@" << fnName << "): " << tSt.err << "\n";
     return 2;
   }
   if (sSt.boundHit || tSt.boundHit) {
-    llvm::outs() << "EVAL_BOUND_HIT\n";
+    llvm::outs() << "EVAL_BOUND_HIT (in @" << fnName << ")\n";
+    return 2;
+  }
+  if (sSt.approxHit || tSt.approxHit) {
+    llvm::outs() << "EVAL_APPROX: unmodeled approximation encountered (in @" << fnName << ")\n";
     return 2;
   }
   if (sSt.ub) {
-    llvm::outs() << "DISAGREE_SRC_UB: " << sSt.ubReason << "\n";
+    llvm::outs() << "DISAGREE_SRC_UB: " << sSt.ubReason << " (in @" << fnName << ")\n";
     return 3;
   }
   if (tSt.ub) {
-    llvm::outs() << "CONFIRMED_UB: " << tSt.ubReason << "\n";
+    llvm::outs() << "CONFIRMED_UB: " << tSt.ubReason << " (in @" << fnName << ")\n";
     return 1;
   }
 
   if (sRets.size() != tRets.size()) {
-    llvm::outs() << "EVAL_ERROR: return count mismatch\n";
+    llvm::errs() << "EVAL_ERROR: return count mismatch (in @" << fnName << ")\n";
     return 2;
   }
   Type i32Ty = IntegerType::get(sf->getContext(), 32);
   Type i64Ty = IntegerType::get(sf->getContext(), 64);
   for (size_t i = 0; i < sRets.size(); ++i) {
     if (sRets[i].index() != tRets[i].index()) {
-      llvm::outs() << "EVAL_ERROR: ret[" << i << "] value kind mismatch\n";
+      llvm::errs() << "EVAL_ERROR: ret[" << i << "] value kind mismatch (in @" << fnName << ")\n";
       return 2;
     }
     if (std::holds_alternative<veriton::CTensor>(sRets[i])) {
@@ -442,7 +458,19 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
         if (e.poison)
           anyPoison = true;
       llvm::outs() << "  ret_" << i << " = {base=" << veriton::fmtEvalElem(td.base, i64Ty)
-                   << ", pad=" << (td.padNaN ? "nan" : "zero") << "}\n";
+                   << ", shape=[";
+      for (size_t d = 0; d < td.shape.size(); ++d) {
+        if (d)
+          llvm::outs() << ", ";
+        llvm::outs() << veriton::fmtEvalElem(td.shape[d], i32Ty);
+      }
+      llvm::outs() << "], strides=[";
+      for (size_t d = 0; d < td.strides.size(); ++d) {
+        if (d)
+          llvm::outs() << ", ";
+        llvm::outs() << veriton::fmtEvalElem(td.strides[d], i64Ty);
+      }
+      llvm::outs() << "], pad=" << (td.padNaN ? "nan" : "zero") << "}\n";
     } else if (std::holds_alternative<veriton::CBufferDesc>(rets[i])) {
       const auto &bd = std::get<veriton::CBufferDesc>(rets[i]);
       Type i32Ty = IntegerType::get(fn->getContext(), 32);
@@ -472,25 +500,7 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
   return 0;
 }
 
-static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> &argMap,
-                            const MemInitList &memInits, const GridConfig &grid) {
-  llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> origArgAttrs;
-  for (Operation &op : mod.getBody()->getOperations()) {
-    auto fi = dyn_cast<FunctionOpInterface>(op);
-    if (!fi || fi.isExternal())
-      continue;
-    std::vector<DictionaryAttr> attrs;
-    attrs.reserve(fi.getNumArguments());
-    for (unsigned i = 0; i < fi.getNumArguments(); ++i)
-      attrs.push_back(fi.getArgAttrDict(i));
-    origArgAttrs[&op] = std::move(attrs);
-  }
-  triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
-  for (auto &[op, attrs] : origArgAttrs) {
-    if (auto fi = dyn_cast<FunctionOpInterface>(op))
-      for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
-        fi.setArgAttrs(i, attrs[i]);
-  }
+static llvm::SmallPtrSet<Operation *, 16> collectCalledPrivate(ModuleOp mod) {
   llvm::SmallPtrSet<Operation *, 16> calledPrivate;
   mod.walk([&](Operation *op) {
     StringRef calleeName;
@@ -504,6 +514,39 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
           calledPrivate.insert(callee.getOperation());
     }
   });
+  return calledPrivate;
+}
+
+static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> &argMap,
+                            const MemInitList &memInits, const GridConfig &grid) {
+  llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> origArgAttrs;
+  for (Operation &op : mod.getBody()->getOperations()) {
+    auto fi = dyn_cast<FunctionOpInterface>(op);
+    if (!fi || fi.isExternal())
+      continue;
+    std::vector<DictionaryAttr> attrs;
+    attrs.reserve(fi.getNumArguments());
+    for (unsigned i = 0; i < fi.getNumArguments(); ++i)
+      attrs.push_back(fi.getArgAttrDict(i));
+    origArgAttrs[&op] = std::move(attrs);
+  }
+  struct RestoreArgAttrs {
+    llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> &saved;
+    ~RestoreArgAttrs() {
+      for (auto &[op, attrs] : saved) {
+        if (auto fi = dyn_cast<FunctionOpInterface>(op))
+          for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
+            fi.setArgAttrs(i, attrs[i]);
+      }
+    }
+  } restoreGuard{origArgAttrs};
+  triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
+  for (auto &[op, attrs] : origArgAttrs) {
+    if (auto fi = dyn_cast<FunctionOpInterface>(op))
+      for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
+        fi.setArgAttrs(i, attrs[i]);
+  }
+  auto calledPrivate = collectCalledPrivate(mod);
   bool matchedAny = false;
   for (Operation &op : mod.getBody()->getOperations()) {
     auto fi = dyn_cast<FunctionOpInterface>(op);
@@ -522,19 +565,29 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
     veriton::EvalState st;
     st.maxUnroll = UnrollArg;
     applyGridAndMem(st, memInits, grid);
+    const auto &savedAttrs = origArgAttrs[&op];
+    for (unsigned i = 0; i < args.size() && i < savedAttrs.size(); ++i) {
+      if (std::holds_alternative<veriton::CTensor>(args[i]))
+        veriton::checkConcreteArgHintsUB(std::get<veriton::CTensor>(args[i]), savedAttrs[i], st,
+                                         "entry");
+    }
     std::vector<veriton::CVal> rets;
     std::vector<std::pair<Value, veriton::CVal>> rec;
-    if (!veriton::ConcreteExec(st).execFunc(&op, args, rets, &rec)) {
+    if (!st.ub && !veriton::ConcreteExec(st).execFunc(&op, args, rets, &rec)) {
       llvm::outs() << "EVAL_UNSUPPORTED: " << st.err << "\n";
+      return 2;
+    }
+    if (st.boundHit) {
+      llvm::outs() << "EVAL_BOUND_HIT: loop/recursion unroll bound reached\n";
+      return 2;
+    }
+    if (st.approxHit) {
+      llvm::outs() << "EVAL_APPROX: unmodeled approximation encountered\n";
       return 2;
     }
     if (st.ub) {
       llvm::outs() << "DISAGREE_SRC_UB: " << st.ubReason << "\n";
       return 3;
-    }
-    if (st.boundHit) {
-      llvm::outs() << "EVAL_BOUND_HIT: loop/recursion unroll bound reached\n";
-      return 2;
     }
     for (auto &[val, cv] : rec) {
       if (!std::holds_alternative<veriton::CTensor>(cv))
@@ -685,9 +738,14 @@ int main(int argc, char **argv) {
       return 2;
     }
     if (grid.progId[d] >= grid.numProgs[d]) {
-      if (NumProgramsArg.empty())
+      if (NumProgramsArg.empty()) {
+        if (grid.progId[d] >= 0x7fffffffU) {
+          llvm::errs() << "EVAL_ERROR: --program-id=" << grid.progId[d]
+                       << " exceeds maximum valid i32 grid size\n";
+          return 2;
+        }
         grid.numProgs[d] = grid.progId[d] + 1;
-      else {
+      } else {
         llvm::errs() << "EVAL_ERROR: --program-id must be < --num-programs\n";
         return 2;
       }
@@ -740,6 +798,15 @@ int main(int argc, char **argv) {
       return 2;
     }
     auto funcs = veriton::listDefinedFuncs(*mod, FuncArg);
+    if (FuncArg.empty()) {
+      auto calledPrivate = collectCalledPrivate(*mod);
+      funcs.erase(std::remove_if(funcs.begin(), funcs.end(),
+                                 [&](const auto &p) {
+                                   auto fi = cast<FunctionOpInterface>(p.second);
+                                   return fi.isPrivate() && calledPrivate.contains(p.second);
+                                 }),
+                  funcs.end());
+    }
     if (funcs.empty()) {
       llvm::errs() << "EVAL_ERROR: No matching defined functions found\n";
       return 2;
@@ -770,16 +837,21 @@ int main(int argc, char **argv) {
     }
     if (!validateArgIndices(activeFuncs))
       return 2;
+    bool sawSrcUB = false;
     for (const auto &[nm, sf] : activeFuncs) {
       Operation *tf = veriton::findFuncByName(tMod, nm);
       if (!tf) {
         llvm::errs() << "EVAL_ERROR: missing @" << nm << "\n";
         return 2;
       }
-      int rc = comparePair(sf, tf, argMap, memInits, grid);
-      if (rc != 0)
+      int rc = comparePair(sf, tf, nm, argMap, memInits, grid);
+      if (rc == 1 || rc == 2)
         return rc;
+      if (rc == 3)
+        sawSrcUB = true;
     }
+    if (sawSrcUB)
+      return 3;
     llvm::outs() << "DISAGREE_EQUAL\n";
     return 0;
   };
@@ -835,7 +907,7 @@ int main(int argc, char **argv) {
     }
     if (!validateArgIndices({{"src", sf}}))
       return 2;
-    int rc = comparePair(sf, tf, argMap, memInits, grid);
+    int rc = comparePair(sf, tf, "src => tgt", argMap, memInits, grid);
     if (rc == 0)
       llvm::outs() << "DISAGREE_EQUAL\n";
     return rc;

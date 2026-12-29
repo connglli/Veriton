@@ -26,16 +26,15 @@ bool isSupportedEvalType(Type ty) {
   }
   Type ety = getElemType(ty);
   if (auto it = dyn_cast<IntegerType>(ety))
-    return it.getWidth() <= 64;
+    return it.getWidth() >= 1 && it.getWidth() <= 64;
   if (isa<FloatType>(ety))
     return isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type,
                Float8E4M3FNType>(ety);
   if (auto pt = dyn_cast<triton::PointerType>(ety)) {
     Type pty = pt.getPointeeType();
-    if (isa<FloatType>(pty))
-      return isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type,
-                 Float8E4M3FNType>(pty);
-    return true;
+    if (isa<ShapedType, triton::TensorDescType>(pty))
+      return false;
+    return isSupportedEvalType(pty);
   }
   return isa<IndexType>(ety);
 }
@@ -153,6 +152,14 @@ static std::optional<CElem> parseAtom(std::string s, Type ty) {
         return std::nullopt;
       return CElem{false, (sv << (eb + mb)) | (ev << mb) | mv};
     }
+    if (isa<Float8E4M3FNType>(ty)) {
+      std::string lo = s;
+      std::transform(lo.begin(), lo.end(), lo.begin(),
+                     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+      if (lo == "inf" || lo == "+inf" || lo == "-inf" || lo == "infinity" || lo == "+infinity" ||
+          lo == "-infinity")
+        return std::nullopt;
+    }
     llvm::APFloat f(fpSem(ty));
     auto res = f.convertFromString(s, llvm::APFloat::rmNearestTiesToEven);
     if (res)
@@ -160,10 +167,20 @@ static std::optional<CElem> parseAtom(std::string s, Type ty) {
     llvm::consumeError(res.takeError());
     return std::nullopt;
   }
+  if (s.rfind("-0x", 0) == 0 || s.rfind("-0X", 0) == 0) {
+    if (!parseU64(llvm::StringRef(s).substr(3), uval, 16))
+      return std::nullopt;
+    return CElem{false, maskU(0ULL - uval, bw)};
+  }
+  if (s.rfind("-0b", 0) == 0 || s.rfind("-0B", 0) == 0) {
+    if (!parseU64(llvm::StringRef(s).substr(3), uval, 2))
+      return std::nullopt;
+    return CElem{false, maskU(0ULL - uval, bw)};
+  }
   int64_t sval = 0;
-  if (parseI64(s, sval, 0))
+  if (parseI64(s, sval, 10))
     return CElem{false, maskU(static_cast<uint64_t>(sval), bw)};
-  if (parseU64(s, uval, 0))
+  if (parseU64(s, uval, 10))
     return CElem{false, maskU(uval, bw)};
   return std::nullopt;
 }
@@ -209,13 +226,17 @@ std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty, std::stri
   }
   int dep = 0;
   bool hasEllipsis = false;
+  bool sawComma = false;
   std::string cur;
   auto pushTok = [&]() -> bool {
-    if (cur.find("...") != std::string::npos) {
+    size_t ca = cur.find_first_not_of(" \t\r\n");
+    std::string trimmed =
+        (ca == std::string::npos) ? "" : cur.substr(ca, cur.find_last_not_of(" \t\r\n") - ca + 1);
+    if (trimmed == "...") {
       hasEllipsis = true;
       return true;
     }
-    auto e = parseAtom(cur, ety);
+    auto e = parseAtom(trimmed, ety);
     if (!e) {
       if (errOut)
         *errOut = "Invalid tensor element value: " + cur;
@@ -230,6 +251,7 @@ std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty, std::stri
     else if (c == ')')
       --dep;
     if (c == ',' && dep == 0) {
+      sawComma = true;
       if (!pushTok())
         return std::nullopt;
       cur.clear();
@@ -237,8 +259,10 @@ std::optional<CTensor> parseArgTensor(const std::string &raw, Type ty, std::stri
       cur.push_back(c);
     }
   }
-  if (!cur.empty() && !pushTok())
-    return std::nullopt;
+  if (sawComma || cur.find_first_not_of(" \t\r\n") != std::string::npos) {
+    if (!pushTok())
+      return std::nullopt;
+  }
   if (out.elems.empty()) {
     if (errOut)
       *errOut = "Empty tensor list argument: " + raw;
@@ -319,15 +343,22 @@ bool EvalState::hasPendingWrite(int bid) const {
 static bool flatIndicesOverlap(llvm::ArrayRef<int64_t> a, llvm::ArrayRef<int64_t> b) {
   if (a.empty() || b.empty())
     return false;
-  auto [aMinIt, aMaxIt] = std::minmax_element(a.begin(), a.end());
-  auto [bMinIt, bMaxIt] = std::minmax_element(b.begin(), b.end());
-  if (*aMaxIt < *bMinIt || *bMaxIt < *aMinIt)
+  std::vector<int64_t> sorted;
+  sorted.reserve(a.size());
+  for (int64_t v : a)
+    if (v >= 0)
+      sorted.push_back(v);
+  if (sorted.empty())
     return false;
-  std::vector<int64_t> sorted(a.begin(), a.end());
   std::sort(sorted.begin(), sorted.end());
-  for (int64_t v : b)
+  int64_t aMin = sorted.front();
+  int64_t aMax = sorted.back();
+  for (int64_t v : b) {
+    if (v < aMin || v > aMax)
+      continue;
     if (std::binary_search(sorted.begin(), sorted.end(), v))
       return true;
+  }
   return false;
 }
 

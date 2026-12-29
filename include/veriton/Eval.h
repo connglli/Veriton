@@ -120,6 +120,8 @@ bool elemRefines(const CElem &src, const CElem &tgt, mlir::Type ty);
 std::string fmtEvalElem(const CElem &e, mlir::Type ty);
 std::optional<CTensor> parseArgTensor(const std::string &raw, mlir::Type ty,
                                       std::string *errOut = nullptr);
+void checkConcreteArgHintsUB(const CTensor &tv, mlir::DictionaryAttr attrs, EvalState &st,
+                             llvm::StringRef role = "callee");
 std::vector<std::string> getSupportedEvalOps();
 
 // Fast concrete pre-check for translation validation: probes a few deterministic

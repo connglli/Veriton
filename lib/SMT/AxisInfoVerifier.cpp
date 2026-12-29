@@ -70,6 +70,15 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
 
   unsigned checked = 0;
   bool matchedAny = false;
+  SMTStats stats;
+  std::vector<std::pair<std::string, std::string>> smtQueries;
+  auto finish = [&](VerifyStatus status, std::string reason, std::string offendingOp = "",
+                    std::map<std::string, std::string> cex = {},
+                    bool hasStats = true) -> AxisInfoCheckResult {
+    return AxisInfoCheckResult{
+        status,    std::move(reason), std::move(offendingOp), std::move(cex), checked,
+        elapsed(), std::move(stats),  std::move(smtQueries),  hasStats};
+  };
 
   for (Operation &topOp : mod.getBody()->getOperations()) {
     auto fi = dyn_cast<FunctionOpInterface>(topOp);
@@ -97,7 +106,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], aa, opts.allowPoisonInput,
                                shared.mem.ptrBits, shared.mem.trackFPRawBits, preconds, errMsg);
       if (!v)
-        return {VerifyStatus::Error, errMsg, "", {}, checked, elapsed()};
+        return finish(VerifyStatus::Error, errMsg, "", {}, false);
       symArgs.push_back(std::move(*v));
     }
 
@@ -105,12 +114,12 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     std::vector<SymVal> rets;
     std::vector<RecordedVal> recorded;
     if (!SymbolicExecutor(st).execFunction(&topOp, symArgs, rets, &recorded))
-      return {VerifyStatus::Error, st.errorMsg, "", {}, checked, elapsed()};
+      return finish(VerifyStatus::Error, st.errorMsg, "", {}, false);
     if (!st.approxs.empty()) {
       std::string msg = "Approximations used:";
       for (const auto &a : st.approxs)
         msg += " " + a;
-      return {VerifyStatus::Unknown, msg, "", {}, checked, elapsed()};
+      return finish(VerifyStatus::Unknown, msg, "", {}, false);
     }
 
     Z3Solver solver(ctx, opts.timeoutMs);
@@ -209,7 +218,12 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         continue;
       prepareSolver();
       solver.add(query);
+      if (opts.dumpSMT)
+        smtQueries.emplace_back("axis_info_" + std::to_string(checked), solver.toSMTLIB2());
+      ++stats.solverChecks;
       Z3_lbool res = solver.check();
+      if (opts.smtStats)
+        stats.z3Stats = solver.statsString();
       if (res == Z3_L_TRUE) {
         Z3Model m = solver.model();
         auto cex = extractCex(ctx, m, symArgs, {}, {}, opts.cexFull, false, &shared, &usedGrid);
@@ -227,12 +241,8 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         }
         cex["claimed_axis_info"] = aiStr;
         cex["concrete_value"] = fmtTV(m, tv, false, opts.cexFull, 16);
-        return {VerifyStatus::Incorrect,
-                "Unsound AxisInfo claimed: " + aiStr,
-                opStr,
-                std::move(cex),
-                checked,
-                elapsed()};
+        return finish(VerifyStatus::Incorrect, "Unsound AxisInfo claimed: " + aiStr, opStr,
+                      std::move(cex));
       }
       if (res == Z3_L_UNDEF) {
         std::string opStr;
@@ -241,12 +251,8 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
           def->print(os);
         else
           val.print(os);
-        return {VerifyStatus::Unknown,
-                "Solver unknown on AxisInfo: " + solver.reasonUnknown(),
-                opStr,
-                {},
-                checked,
-                elapsed()};
+        return finish(VerifyStatus::Unknown,
+                      "Solver unknown on AxisInfo: " + solver.reasonUnknown(), opStr);
       }
     }
     if (!st.hitUnrollBound.isFalse() && !st.ub.isTrue()) {
@@ -257,6 +263,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       if (!st.ub.isFalse())
         boundSolver.add(st.ub.lnot());
       boundSolver.add(st.hitUnrollBound.lnot());
+      ++stats.solverChecks;
       if (boundSolver.check() != Z3_L_TRUE) {
         Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
         for (const auto &p : preconds)
@@ -264,22 +271,18 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
             defSolver.add(p);
         if (!st.ub.isFalse())
           defSolver.add(st.ub.lnot());
+        ++stats.solverChecks;
         if (defSolver.check() != Z3_L_FALSE)
-          return {VerifyStatus::Unknown,
-                  "All defined executions exceed unroll bound; increase --unroll",
-                  "",
-                  {},
-                  checked,
-                  elapsed()};
+          return finish(VerifyStatus::Unknown,
+                        "All defined executions exceed unroll bound; increase --unroll");
       }
     }
   }
 
   if (!opts.funcFilter.empty() && !matchedAny)
-    return {VerifyStatus::Error, "No matching defined functions found", "", {}, checked, elapsed()};
+    return finish(VerifyStatus::Error, "No matching defined functions found", "", {}, false);
 
-  return {
-      VerifyStatus::Correct, "All checked AxisInfo facts are sound!", "", {}, checked, elapsed()};
+  return finish(VerifyStatus::Correct, "All checked AxisInfo facts are sound!");
 }
 
 } // namespace veriton

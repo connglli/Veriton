@@ -162,7 +162,10 @@ printJsonResults(const std::vector<std::pair<std::string, veriton::VerifyResult>
                    << ", \"uf_fastpath\": " << r.stats.ufFastPathHits
                    << ", \"syntactic_fastpath\": " << (r.stats.syntacticFastPath ? "true" : "false")
                    << ", \"mem_granularity\": " << r.stats.memGranularity
-                   << ", \"ptr_bits\": " << r.stats.ptrBits << "}";
+                   << ", \"ptr_bits\": " << r.stats.ptrBits;
+      if (!r.stats.z3Stats.empty())
+        llvm::outs() << ", \"z3_stats\": \"" << veriton::jsonEscape(r.stats.z3Stats) << "\"";
+      llvm::outs() << "}";
     }
     if (SmtDumpArg && !r.smtQueries.empty()) {
       llvm::outs() << ",\n      \"smt_queries\": [";
@@ -267,7 +270,9 @@ int main(int argc, char **argv) {
       vr.reason = res.reason;
       vr.elapsedSec = res.elapsedSec;
       vr.counterexample = res.counterexample;
-      vr.hasSmtStats = false;
+      vr.stats = res.stats;
+      vr.smtQueries = res.smtQueries;
+      vr.hasSmtStats = res.hasSmtStats;
       if (!res.offendingOp.empty())
         vr.counterexample["offending_op"] = res.offendingOp;
       unsigned nC = (res.status == veriton::VerifyStatus::Correct) ? 1 : 0;
@@ -284,24 +289,36 @@ int main(int argc, char **argv) {
     llvm::outs() << "----------------------------------------\n";
     llvm::outs() << "AxisInfo check (" << res.checkedValues << " values, "
                  << llvm::format("%.2f", res.elapsedSec) << "s)\n";
+    int rc = 2;
     if (res.status == veriton::VerifyStatus::Correct) {
       llvm::outs() << res.reason << "\n";
-      return 0;
-    }
-    if (res.status == veriton::VerifyStatus::Incorrect) {
+      rc = 0;
+    } else if (res.status == veriton::VerifyStatus::Incorrect) {
       llvm::outs() << "Transformation doesn't verify!\n";
       llvm::outs() << "ERROR: " << res.reason << "\n";
       llvm::outs() << "Op: " << res.offendingOp << "\n";
       for (const auto &[k, v] : res.counterexample)
         llvm::outs() << "  " << k << " = " << v << "\n";
-      return 1;
-    }
-    if (res.status == veriton::VerifyStatus::Unknown) {
+      rc = 1;
+    } else if (res.status == veriton::VerifyStatus::Unknown) {
       llvm::outs() << "UNKNOWN: " << res.reason << "\n";
-      return 2;
+    } else {
+      llvm::outs() << "VERITON_ERROR: " << res.reason << "\n";
     }
-    llvm::outs() << "VERITON_ERROR: " << res.reason << "\n";
-    return 2;
+    if (SmtStatsArg && res.hasSmtStats) {
+      llvm::outs() << "SMT stats: checks=" << res.stats.solverChecks
+                   << " uf_fastpath=" << res.stats.ufFastPathHits
+                   << " syntactic_fastpath=" << (res.stats.syntacticFastPath ? "yes" : "no")
+                   << " mem_granularity=" << res.stats.memGranularity
+                   << " ptr_bits=" << res.stats.ptrBits << "\n";
+      if (!res.stats.z3Stats.empty())
+        llvm::outs() << res.stats.z3Stats << "\n";
+    }
+    if (SmtDumpArg) {
+      for (const auto &[qname, qtext] : res.smtQueries)
+        llvm::outs() << "; === SMT query: " << qname << " ===\n" << qtext << "\n";
+    }
+    return rc;
   }
 
   unsigned nCor = 0, nInc = 0, nUnk = 0, nErr = 0;

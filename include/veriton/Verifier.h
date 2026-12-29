@@ -55,6 +55,9 @@ struct AxisInfoCheckResult {
   std::map<std::string, std::string> counterexample;
   unsigned checkedValues = 0;
   double elapsedSec = 0.0;
+  SMTStats stats;
+  std::vector<std::pair<std::string, std::string>> smtQueries;
+  bool hasSmtStats = false;
 };
 
 AxisInfoCheckResult verifyAxisInfoSoundness(mlir::ModuleOp mod, const VerifyOptions &opts);

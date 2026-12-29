@@ -255,8 +255,8 @@ bool ConcreteExec::execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
       }
     }
     Type ety = getElemType(ty);
-    if (auto it = dyn_cast<IntegerType>(ety); it && it.getWidth() > 64) {
-      st_.err = "Unsupported integer width > 64";
+    if (auto it = dyn_cast<IntegerType>(ety); it && (it.getWidth() == 0 || it.getWidth() > 64)) {
+      st_.err = "Unsupported integer width";
       return false;
     }
     if (isa<FloatType>(ety) &&
@@ -322,12 +322,16 @@ static llvm::SmallVector<int64_t, 4> parseEvalHintVec(DictionaryAttr attrs, Stri
   return out;
 }
 
-static void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState &st) {
+void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState &st,
+                             llvm::StringRef role) {
+  if (!attrs)
+    return;
   auto contVec = parseEvalHintVec(attrs, "tt.contiguity");
   auto divVec = parseEvalHintVec(attrs, "tt.divisibility");
   auto consVec = parseEvalHintVec(attrs, "tt.constancy");
   if (contVec.empty() && divVec.empty() && consVec.empty())
     return;
+  std::string prefix = role.str() + " parameter ";
   bool isIntOrPtr = isa<IntegerType, IndexType, triton::PointerType>(tv.elemTy);
   unsigned bw = mlirScalarBitWidth(tv.elemTy);
   unsigned ptrStride = 1;
@@ -336,7 +340,7 @@ static void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, Eva
   if (tv.shape.empty()) {
     if (isIntOrPtr && !divVec.empty() && divVec[0] > 1 && !tv.elems[0].poison) {
       if ((maskU(tv.elems[0].bits, bw) % static_cast<uint64_t>(divVec[0])) != 0)
-        st.setUB("callee parameter tt.divisibility violated");
+        st.setUB(prefix + "tt.divisibility violated");
     }
     return;
   }
@@ -356,18 +360,18 @@ static void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, Eva
           uint64_t exp =
               maskU(tv.elems[bf].bits + static_cast<uint64_t>(cd % cont) * ptrStride, bw);
           if (maskU(tv.elems[f].bits, bw) != exp)
-            st.setUB("callee parameter tt.contiguity violated");
+            st.setUB(prefix + "tt.contiguity violated");
         }
       }
       if (isIntOrPtr && div > 1 && (cd % cont) == 0 && !tv.elems[f].poison) {
         if ((maskU(tv.elems[f].bits, bw) % static_cast<uint64_t>(div)) != 0)
-          st.setUB("callee parameter tt.divisibility violated");
+          st.setUB(prefix + "tt.divisibility violated");
       }
       if (cons > 1 && (cd % cons) != 0) {
         size_t bf = f - static_cast<size_t>(cd % cons) * strides[d];
         if (!tv.elems[bf].poison && !tv.elems[f].poison &&
             !elemEqual(tv.elems[bf], tv.elems[f], tv.elemTy))
-          st.setUB("callee parameter tt.constancy violated");
+          st.setUB(prefix + "tt.constancy violated");
       }
     }
   }

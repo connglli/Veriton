@@ -168,7 +168,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (anyErr)
-    return 2;
-  return anyFail ? 1 : 0;
+  if (anyFail)
+    return 1;
+  return anyErr ? 2 : 0;
 }
