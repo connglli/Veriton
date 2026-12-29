@@ -234,7 +234,8 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
       }
       Z3Expr active = ec.pathCond.land(m);
       ec.st.addUB(active.land(ep.np.lnot()));
-      Elem loaded = ec.st.loadBytes(ep.val, nbytes, md.elemType, active);
+      Elem loaded = o.getIsVolatile() ? ec.st.loadVolatileBytes(ep.val, nbytes, md.elemType, active)
+                                      : ec.st.loadBytes(ep.val, nbytes, md.elemType, active);
       if (maskT) {
         Elem fb = otherT ? otherT->elems[i]
                          : Elem{defaultScalarVal(ctx, md.elemType, ec.st.mem.ptrBits()),

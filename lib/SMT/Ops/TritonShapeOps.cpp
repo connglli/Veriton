@@ -118,6 +118,10 @@ template <> struct OpSMT<triton::GatherOp> {
     const auto &src = std::get<TensorVal>(ec.env[o.getSrc()]);
     const auto &idx = std::get<TensorVal>(ec.env[o.getIndices()]);
     int32_t axis = o.getAxis();
+    if (axis < 0 || static_cast<size_t>(axis) >= src.shape.size() || src.shape[axis] <= 0) {
+      ec.st.errorMsg = "Unsupported tt.gather axis";
+      return false;
+    }
     auto dstShape = getShapeVec(o.getType());
     int64_t axisLen = src.shape[axis];
     TensorVal out{dstShape, src.elemType, {}};
@@ -149,7 +153,10 @@ template <> struct OpSMT<triton::GatherOp> {
       }
       unsigned ibw = ei.val.bvSize();
       unsigned cmpBW = std::max(ibw, 64u);
-      Z3Expr idxW = (ibw < cmpBW) ? ei.val.sext(cmpBW - ibw) : ei.val;
+      // Match Triton's GatherOpToLLVM::convertIndexToI32: sub-32-bit indices are
+      // zero-extended (negative indices do not make sense for i1/i8/i16).
+      Z3Expr idxW = (ibw < 32) ? ei.val.zext(cmpBW - ibw)
+                               : ((ibw < cmpBW) ? ei.val.sext(cmpBW - ibw) : ei.val);
       Z3Expr inRng = idxW.bvsge(ctx.bvVal(0, cmpBW))
                          .land(idxW.bvslt(ctx.bvVal(static_cast<uint64_t>(axisLen), cmpBW)));
       Elem cur{defaultScalarVal(ctx, src.elemType, ec.st.mem.ptrBits()), ctx.boolVal(false)};

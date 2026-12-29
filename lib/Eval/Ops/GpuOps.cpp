@@ -252,7 +252,8 @@ template <> struct OpEval<triton::gpu::AsyncCopyGlobalToLocalOp> {
           ec.st.setUB("async_copy poison ptr");
           return true;
         }
-        vals.push_back(ec.st.loadBytes(pt.elems[i].bits, nb, md.elemTy));
+        vals.push_back(o.getIsVolatile() ? ec.st.loadVolatileBytes(pt.elems[i].bits, nb, md.elemTy)
+                                         : ec.st.loadBytes(pt.elems[i].bits, nb, md.elemTy));
       } else {
         vals.push_back(ot ? ot->elems[i] : CElem{false, 0});
       }

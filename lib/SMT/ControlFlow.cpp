@@ -564,9 +564,12 @@ static bool callOpToSMT(Operation &op, StringRef calleeName, ValueRange operands
     if (DictionaryAttr attrs = callee.getArgAttrDict(i)) {
       if (std::holds_alternative<TensorVal>(ec.env[operands[i]])) {
         std::vector<Z3Expr> hintUBs;
+        bool nszSignObs = false;
         verifier_detail::collectArgHintConstraints(
             ec.ctx(), std::get<TensorVal>(ec.env[operands[i]]), attrs,
-            /*isTargetUB=*/true, /*skipScalarDiv=*/false, hintUBs);
+            /*isTargetUB=*/true, /*skipScalarDiv=*/false, hintUBs, &nszSignObs);
+        if (nszSignObs)
+          ec.st.addApprox("fastmath_nsz_sign_observable");
         for (const auto &u : hintUBs)
           ec.st.addUB(ec.pathCond.land(u));
       }

@@ -323,7 +323,7 @@ static llvm::SmallVector<int64_t, 4> parseEvalHintVec(DictionaryAttr attrs, Stri
 }
 
 void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState &st,
-                             llvm::StringRef role) {
+                             llvm::StringRef role, bool isEntryPrecond) {
   if (!attrs)
     return;
   auto contVec = parseEvalHintVec(attrs, "tt.contiguity");
@@ -356,7 +356,9 @@ void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState 
       int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(tv.shape[d]));
       if (isIntOrPtr && cont > 1 && (cd % cont) != 0) {
         size_t bf = f - static_cast<size_t>(cd % cont) * strides[d];
-        if (!tv.elems[bf].poison && !tv.elems[f].poison) {
+        if (isEntryPrecond && tv.elems[bf].poison != tv.elems[f].poison) {
+          st.setUB(prefix + "tt.contiguity violated");
+        } else if (!tv.elems[bf].poison && !tv.elems[f].poison) {
           uint64_t exp =
               maskU(tv.elems[bf].bits + static_cast<uint64_t>(cd % cont) * ptrStride, bw);
           if (maskU(tv.elems[f].bits, bw) != exp)
@@ -369,9 +371,17 @@ void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState 
       }
       if (cons > 1 && (cd % cons) != 0) {
         size_t bf = f - static_cast<size_t>(cd % cons) * strides[d];
-        if (!tv.elems[bf].poison && !tv.elems[f].poison &&
-            !elemEqual(tv.elems[bf], tv.elems[f], tv.elemTy))
+        if (isa<FloatType>(tv.elemTy) && (tv.elems[bf].anyZero || tv.elems[f].anyZero))
+          st.approxHit = true;
+        if (isEntryPrecond && tv.elems[bf].poison != tv.elems[f].poison) {
           st.setUB(prefix + "tt.constancy violated");
+        } else if (!tv.elems[bf].poison && !tv.elems[f].poison) {
+          bool same = (isEntryPrecond && isa<FloatType>(tv.elemTy))
+                          ? (tv.elems[bf].bits == tv.elems[f].bits)
+                          : elemEqual(tv.elems[bf], tv.elems[f], tv.elemTy);
+          if (!same)
+            st.setUB(prefix + "tt.constancy violated");
+        }
       }
     }
   }

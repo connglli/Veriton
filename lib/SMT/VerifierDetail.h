@@ -72,7 +72,8 @@ inline llvm::SmallVector<int64_t, 4> parseHintDimVec(mlir::Attribute attr) {
 
 inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::DictionaryAttr attrs,
                                       bool isTargetUB, bool skipScalarDiv,
-                                      std::vector<Z3Expr> &outConds) {
+                                      std::vector<Z3Expr> &outConds,
+                                      bool *nszSignObsOut = nullptr) {
   if (!attrs || tv.elems.empty())
     return;
   auto contVec = parseHintDimVec(attrs.get("tt.contiguity"));
@@ -126,6 +127,11 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::Dic
       if (cons > 1 && (cd % cons) != 0) {
         int64_t baseCd = cd - (cd % cons);
         size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
+        if (isTargetUB && nszSignObsOut && mlir::isa<mlir::FloatType>(tv.elemType)) {
+          if ((tv.elems[f].anyZero && !tv.elems[f].anyZero->isFalse()) ||
+              (tv.elems[baseF].anyZero && !tv.elems[baseF].anyZero->isFalse()))
+            *nszSignObsOut = true;
+        }
         Z3Expr valEq = isFP8E4M3FN(tv.elemType)
                            ? fp8E4M3FNEqual(ctx, tv.elems[f].val, tv.elems[baseF].val)
                            : (mlir::isa<mlir::FloatType>(tv.elemType)

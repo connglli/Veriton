@@ -285,6 +285,10 @@ template <> struct OpEval<triton::GatherOp> {
     const auto &src = std::get<CTensor>(ec.env[o.getSrc()]);
     const auto &idx = std::get<CTensor>(ec.env[o.getIndices()]);
     int32_t ax = o.getAxis();
+    if (ax < 0 || static_cast<size_t>(ax) >= src.shape.size() || src.shape[ax] <= 0) {
+      ec.st.err = "Unsupported tt.gather axis";
+      return false;
+    }
     auto dsh = getShapeVec(o.getType());
     int64_t axLen = src.shape[ax];
     unsigned ibw = mlirScalarBitWidth(idx.elemTy);
@@ -296,7 +300,8 @@ template <> struct OpEval<triton::GatherOp> {
         out.elems.push_back({true, 0});
         continue;
       }
-      int64_t k = toS(idx.elems[df].bits, ibw);
+      int64_t k = (ibw < 32) ? static_cast<int64_t>(maskU(idx.elems[df].bits, ibw))
+                             : toS(idx.elems[df].bits, ibw);
       if (k < 0 || k >= axLen) {
         out.elems.push_back({true, 0});
         continue;
