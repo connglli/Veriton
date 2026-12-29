@@ -49,10 +49,14 @@ static uint64_t seedBitsForType(Type ety, unsigned probeIdx, unsigned argIdx, si
     return 0x10000ULL + (static_cast<uint64_t>(argIdx) * 0x10000ULL) +
            static_cast<uint64_t>(probeIdx * 0x1000ULL) + static_cast<uint64_t>(lane * 64);
   if (isa<FloatType>(ety)) {
-    static const double kFloats[3] = {0.0, 1.0, -2.5};
-    double d = kFloats[probeIdx % 3] + static_cast<double>((argIdx + lane) % 5) * 0.25;
-    if (probeIdx == 0)
-      d = 0.0;
+    double d = 0.0;
+    if (probeIdx == 1) {
+      d = 1.0 + static_cast<double>((argIdx + lane) % 5) * 0.25;
+    } else if (probeIdx == 2) {
+      uint64_t mix = (lane * 0x9E3779B97F4A7C15ULL) ^ ((argIdx + 1ULL) * 0xBF58476D1CE4E5B9ULL);
+      int signedBucket = static_cast<int>((mix >> 24) % 129ULL) - 64;
+      d = static_cast<double>(signedBucket) * 0.25 + ((lane == 1) ? 32.0 : 0.0);
+    }
     llvm::APFloat f(d);
     bool loses = false;
     f.convert(fpSem(ety), llvm::APFloat::rmNearestTiesToEven, &loses);
