@@ -88,7 +88,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     memCfg.allowPoisonInput = opts.allowPoisonInput;
     SharedEnv shared(ctx, memCfg);
     std::vector<Z3Expr> preconds;
-    collectUsedGridPreconds({&topOp}, shared, preconds);
+    std::array<bool, 3> usedGrid = collectUsedGridPreconds({&topOp}, shared, preconds);
     std::vector<SymVal> symArgs;
     std::string errMsg;
     const auto &savedAttrs = origArgAttrs[&topOp];
@@ -212,7 +212,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       Z3_lbool res = solver.check();
       if (res == Z3_L_TRUE) {
         Z3Model m = solver.model();
-        auto cex = extractCex(ctx, m, symArgs, {}, {}, opts.cexFull, false);
+        auto cex = extractCex(ctx, m, symArgs, {}, {}, opts.cexFull, false, &shared, &usedGrid);
         std::string opStr, aiStr;
         {
           llvm::raw_string_ostream os(opStr);

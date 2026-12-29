@@ -43,6 +43,15 @@ static llvm::cl::opt<std::string> FuncArg("func",
 static llvm::cl::list<std::string> ArgVals("arg",
                                            llvm::cl::desc("Concrete arg assignment: <idx>=<val>"),
                                            llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::list<std::string>
+    MemInitVals("mem", llvm::cl::desc("Initial global memory bytes: <addr>=<hexbytes>"),
+                llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<std::string>
+    ProgramIdArg("program-id", llvm::cl::desc("Concrete program_id triple: x[,y[,z]]"),
+                 llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
+static llvm::cl::opt<std::string>
+    NumProgramsArg("num-programs", llvm::cl::desc("Concrete num_programs triple: x[,y[,z]]"),
+                   llvm::cl::init(""), llvm::cl::cat(VeritonEvalCategory));
 static llvm::cl::opt<unsigned> UnrollArg("unroll", llvm::cl::desc("Max loop unroll bound"),
                                          llvm::cl::init(8), llvm::cl::cat(VeritonEvalCategory));
 static llvm::cl::opt<unsigned>
@@ -70,6 +79,88 @@ static llvm::cl::opt<bool>
 static llvm::cl::opt<bool>
     DumpMem("dump-mem", llvm::cl::desc("Print written global memory bytes in --eval mode"),
             llvm::cl::init(false), llvm::cl::cat(VeritonEvalCategory));
+
+using MemInitList = std::vector<std::pair<uint64_t, std::vector<uint8_t>>>;
+
+static bool parseMemInits(const llvm::cl::list<std::string> &rawList, MemInitList &out,
+                          std::string &err) {
+  out.clear();
+  for (const std::string &raw : rawList) {
+    size_t eq = raw.find('=');
+    if (eq == std::string::npos || eq == 0) {
+      err = "malformed --mem (expected <addr>=<hexbytes>): " + raw;
+      return false;
+    }
+    llvm::StringRef addrStr = llvm::StringRef(raw).substr(0, eq).trim();
+    llvm::StringRef hexStr = llvm::StringRef(raw).substr(eq + 1).trim();
+    uint64_t addr = 0;
+    if (addrStr.empty() || addrStr.starts_with("-") || addrStr.getAsInteger(0, addr)) {
+      err = "invalid --mem address: " + addrStr.str();
+      return false;
+    }
+    if (hexStr.starts_with("0x") || hexStr.starts_with("0X"))
+      hexStr = hexStr.drop_front(2);
+    if ((hexStr.size() & 1U) != 0) {
+      err = "odd-length hex byte string in --mem: " + raw;
+      return false;
+    }
+    std::vector<uint8_t> bytes;
+    bytes.reserve(hexStr.size() / 2);
+    for (size_t i = 0; i < hexStr.size(); i += 2) {
+      unsigned hi = llvm::hexDigitValue(hexStr[i]);
+      unsigned lo = llvm::hexDigitValue(hexStr[i + 1]);
+      if (hi == ~0U || lo == ~0U) {
+        err = "non-hex character in --mem: " + raw;
+        return false;
+      }
+      bytes.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    if (!bytes.empty() && addr > UINT64_MAX - (bytes.size() - 1)) {
+      err = "address overflow in --mem: " + raw;
+      return false;
+    }
+    out.emplace_back(addr, std::move(bytes));
+  }
+  return true;
+}
+
+struct GridConfig {
+  uint32_t progId[3] = {0, 0, 0};
+  uint32_t numProgs[3] = {1, 1, 1};
+};
+
+static bool parseGridTriple(llvm::StringRef raw, uint32_t out[3], llvm::StringRef flagName,
+                            std::string &err) {
+  if (raw.empty())
+    return true;
+  llvm::SmallVector<llvm::StringRef, 4> parts;
+  raw.split(parts, ',');
+  if (parts.empty() || parts.size() > 3) {
+    err = "invalid " + flagName.str() + " (expected x[,y[,z]]): " + raw.str();
+    return false;
+  }
+  for (size_t i = 0; i < parts.size(); ++i) {
+    llvm::StringRef p = parts[i].trim();
+    uint64_t v = 0;
+    if (p.empty() || p.starts_with("-") || p.getAsInteger(0, v) || v > 0x7fffffffULL) {
+      err = "invalid " + flagName.str() + " component: " + p.str();
+      return false;
+    }
+    out[i] = static_cast<uint32_t>(v);
+  }
+  return true;
+}
+
+static void applyGridAndMem(veriton::EvalState &st, const MemInitList &inits,
+                            const GridConfig &grid) {
+  for (int d = 0; d < 3; ++d) {
+    st.progId[d] = grid.progId[d];
+    st.numProgs[d] = grid.numProgs[d];
+  }
+  for (const auto &[base, bytes] : inits)
+    for (size_t k = 0; k < bytes.size(); ++k)
+      st.mem[base + k] = {false, bytes[k]};
+}
 
 static uint64_t maskU(uint64_t v, unsigned bw) {
   return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
@@ -125,8 +216,8 @@ static bool buildArgs(FunctionOpInterface fi, const std::map<unsigned, std::stri
   return true;
 }
 
-static int comparePair(Operation *sf, Operation *tf,
-                       const std::map<unsigned, std::string> &argMap) {
+static int comparePair(Operation *sf, Operation *tf, const std::map<unsigned, std::string> &argMap,
+                       const MemInitList &memInits, const GridConfig &grid) {
   auto sFI = cast<FunctionOpInterface>(sf);
   auto tFI = cast<FunctionOpInterface>(tf);
   if (sFI.getNumArguments() != tFI.getNumArguments()) {
@@ -157,6 +248,8 @@ static int comparePair(Operation *sf, Operation *tf,
   veriton::EvalState sSt, tSt;
   sSt.maxUnroll = SrcUnrollArg ? SrcUnrollArg : UnrollArg;
   tSt.maxUnroll = TgtUnrollArg ? TgtUnrollArg : UnrollArg;
+  applyGridAndMem(sSt, memInits, grid);
+  applyGridAndMem(tSt, memInits, grid);
   std::vector<veriton::CVal> sRets, tRets;
   if (!veriton::ConcreteExec(sSt).execFunc(sf, args, sRets)) {
     llvm::outs() << "EVAL_UNSUPPORTED: src: " << sSt.err << "\n";
@@ -289,13 +382,15 @@ static int comparePair(Operation *sf, Operation *tf,
 }
 
 static int evalSingleFunc(Operation *fn, const std::string &name,
-                          const std::map<unsigned, std::string> &argMap) {
+                          const std::map<unsigned, std::string> &argMap,
+                          const MemInitList &memInits, const GridConfig &grid) {
   std::vector<veriton::CVal> args;
   if (!buildArgs(cast<FunctionOpInterface>(fn), argMap, args))
     return 2;
 
   veriton::EvalState st;
   st.maxUnroll = UnrollArg;
+  applyGridAndMem(st, memInits, grid);
   std::vector<veriton::CVal> rets;
   if (!veriton::ConcreteExec(st).execFunc(fn, args, rets)) {
     llvm::outs() << "EVAL_UNSUPPORTED: " << st.err << "\n";
@@ -377,7 +472,8 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
   return 0;
 }
 
-static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> &argMap) {
+static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> &argMap,
+                            const MemInitList &memInits, const GridConfig &grid) {
   llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> origArgAttrs;
   for (Operation &op : mod.getBody()->getOperations()) {
     auto fi = dyn_cast<FunctionOpInterface>(op);
@@ -425,6 +521,7 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
       return 2;
     veriton::EvalState st;
     st.maxUnroll = UnrollArg;
+    applyGridAndMem(st, memInits, grid);
     std::vector<veriton::CVal> rets;
     std::vector<std::pair<Value, veriton::CVal>> rec;
     if (!veriton::ConcreteExec(st).execFunc(&op, args, rets, &rec)) {
@@ -571,6 +668,31 @@ int main(int argc, char **argv) {
     llvm::errs() << "EVAL_ERROR: " << err << "\n";
     return 2;
   }
+  MemInitList memInits;
+  if (!parseMemInits(MemInitVals, memInits, err)) {
+    llvm::errs() << "EVAL_ERROR: " << err << "\n";
+    return 2;
+  }
+  GridConfig grid;
+  if (!parseGridTriple(ProgramIdArg, grid.progId, "--program-id", err) ||
+      !parseGridTriple(NumProgramsArg, grid.numProgs, "--num-programs", err)) {
+    llvm::errs() << "EVAL_ERROR: " << err << "\n";
+    return 2;
+  }
+  for (int d = 0; d < 3; ++d) {
+    if (grid.numProgs[d] == 0) {
+      llvm::errs() << "EVAL_ERROR: --num-programs components must be >= 1\n";
+      return 2;
+    }
+    if (grid.progId[d] >= grid.numProgs[d]) {
+      if (NumProgramsArg.empty())
+        grid.numProgs[d] = grid.progId[d] + 1;
+      else {
+        llvm::errs() << "EVAL_ERROR: --program-id must be < --num-programs\n";
+        return 2;
+      }
+    }
+  }
 
   auto validateArgIndices =
       [&](const std::vector<std::pair<std::string, Operation *>> &funcs) -> bool {
@@ -602,7 +724,7 @@ int main(int argc, char **argv) {
       return 2;
     int worstRc = 0;
     for (const auto &[nm, fn] : funcs) {
-      int rc = evalSingleFunc(fn, nm, argMap);
+      int rc = evalSingleFunc(fn, nm, argMap, memInits, grid);
       if (rc == 2)
         return 2;
       if (rc != 0)
@@ -624,7 +746,7 @@ int main(int argc, char **argv) {
     }
     if (!validateArgIndices(funcs))
       return 2;
-    return runAxisInfoCheck(*mod, argMap);
+    return runAxisInfoCheck(*mod, argMap, memInits, grid);
   }
 
   auto compareModules = [&](ModuleOp sMod, ModuleOp tMod, bool skipDeletedPrivate = false) -> int {
@@ -654,7 +776,7 @@ int main(int argc, char **argv) {
         llvm::errs() << "EVAL_ERROR: missing @" << nm << "\n";
         return 2;
       }
-      int rc = comparePair(sf, tf, argMap);
+      int rc = comparePair(sf, tf, argMap, memInits, grid);
       if (rc != 0)
         return rc;
     }
@@ -713,7 +835,7 @@ int main(int argc, char **argv) {
     }
     if (!validateArgIndices({{"src", sf}}))
       return 2;
-    int rc = comparePair(sf, tf, argMap);
+    int rc = comparePair(sf, tf, argMap, memInits, grid);
     if (rc == 0)
       llvm::outs() << "DISAGREE_EQUAL\n";
     return rc;

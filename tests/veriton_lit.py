@@ -78,12 +78,43 @@ def _parse_directives(path):
   }
 
 
+def _grid_flags_from_map(pid_map, nprog_map):
+  flags = []
+  if pid_map:
+    flags.append(f"--program-id={pid_map.get('x', 0)},{pid_map.get('y', 0)},{pid_map.get('z', 0)}")
+  if nprog_map:
+    flags.append(
+      f"--num-programs={nprog_map.get('x', 1)},{nprog_map.get('y', 1)},{nprog_map.get('z', 1)}"
+    )
+  return flags
+
+
+def _parse_grid_int(tok):
+  tok = tok.strip()
+  if tok.startswith("#x"):
+    return int(tok[2:], 16)
+  if tok.startswith("#b"):
+    return int(tok[2:], 2)
+  return int(tok, 0)
+
+
 def _extract_cex_args(output):
   args = []
+  pid_map = {}
+  nprog_map = {}
   for line in output.splitlines():
     m = re.match(r"^\s+%arg(\d+)\s*=\s*(.+)$", line)
     if m:
       args.append(f"--arg={m.group(1)}={m.group(2).strip()}")
+      continue
+    mp = re.match(r"^\s+program_id\.([xyz])\s*=\s*(.+)$", line)
+    if mp:
+      pid_map[mp.group(1)] = _parse_grid_int(mp.group(2))
+      continue
+    mn = re.match(r"^\s+num_programs\.([xyz])\s*=\s*(.+)$", line)
+    if mn:
+      nprog_map[mn.group(1)] = _parse_grid_int(mn.group(2))
+  args.extend(_grid_flags_from_map(pid_map, nprog_map))
   return args
 
 
@@ -183,13 +214,13 @@ def _parse_exec_models(output):
       cur["status"] = line[len("Status:") :].strip()
       sec = None
     elif line.startswith("Sample defined execution:"):
-      cur["defined"] = {"args": [], "rets": {}}
+      cur["defined"] = {"args": [], "rets": {}, "pid": {}, "nprog": {}}
       sec = cur["defined"]
     elif line.startswith("UB counterexample:"):
-      cur["ub"] = {"args": [], "rets": {}}
+      cur["ub"] = {"args": [], "rets": {}, "pid": {}, "nprog": {}}
       sec = cur["ub"]
     elif line.startswith("Poison return counterexample:"):
-      cur["poison"] = {"args": [], "rets": {}}
+      cur["poison"] = {"args": [], "rets": {}, "pid": {}, "nprog": {}}
       sec = cur["poison"]
     elif line.startswith("Return poison:"):
       sec = None
@@ -198,12 +229,24 @@ def _parse_exec_models(output):
       if ma:
         sec["args"].append(f"--arg={ma.group(1)}={ma.group(2).strip()}")
         continue
+      mp = re.match(r"^\s+program_id\.([xyz])\s*=\s*(.+)$", line)
+      if mp:
+        sec["pid"][mp.group(1)] = _parse_grid_int(mp.group(2))
+        continue
+      mn = re.match(r"^\s+num_programs\.([xyz])\s*=\s*(.+)$", line)
+      if mn:
+        sec["nprog"][mn.group(1)] = _parse_grid_int(mn.group(2))
+        continue
       mr = re.match(r"^\s+ret_(\d+)\s*=\s*(.+)$", line)
       if mr:
         sec["rets"][int(mr.group(1))] = mr.group(2).strip()
         continue
       if line.strip() == "" or line.startswith("---"):
         sec = None
+  for fn in funcs:
+    for key in ("defined", "ub", "poison"):
+      if fn[key] is not None:
+        fn[key]["args"].extend(_grid_flags_from_map(fn[key]["pid"], fn[key]["nprog"]))
   return funcs
 
 

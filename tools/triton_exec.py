@@ -84,6 +84,41 @@ def _dtype_info(name: str):
   return np.dtype(dt), tag
 
 
+def _is_float_dtype(name: str) -> bool:
+  return name in ("f16", "bf16", "f32", "f64", "f8E4M3FN", "fp8e4nv", "f8E5M2", "fp8e5")
+
+
+def _is_nan_bits(raw: int, name: str) -> bool:
+  if name == "f16":
+    return (raw & 0x7C00) == 0x7C00 and (raw & 0x03FF) != 0
+  if name == "bf16":
+    return (raw & 0x7F80) == 0x7F80 and (raw & 0x007F) != 0
+  if name == "f32":
+    return (raw & 0x7F800000) == 0x7F800000 and (raw & 0x007FFFFF) != 0
+  if name == "f64":
+    return (raw & 0x7FF0000000000000) == 0x7FF0000000000000 and (raw & 0x000FFFFFFFFFFFFF) != 0
+  if name in ("f8E5M2", "fp8e5"):
+    return (raw & 0x7C) == 0x7C and (raw & 0x03) != 0
+  if name in ("f8E4M3FN", "fp8e4nv"):
+    return (raw & 0x7F) == 0x7F
+  return False
+
+
+def _buffers_equal(a0, a1, dt_name: str) -> bool:
+  b0, b1 = a0.tobytes(), a1.tobytes()
+  if b0 == b1:
+    return True
+  if len(b0) != len(b1) or not _is_float_dtype(dt_name):
+    return False
+  esz = a0.itemsize
+  for off in range(0, len(b0), esz):
+    r0 = int.from_bytes(b0[off : off + esz], "little")
+    r1 = int.from_bytes(b1[off : off + esz], "little")
+    if r0 != r1 and not (_is_nan_bits(r0, dt_name) and _is_nan_bits(r1, dt_name)):
+      return False
+  return True
+
+
 def _import_triton():
   """Import installed `triton`, ignoring any bare checkout dir named `triton/` in CWD."""
   cleaned = []
@@ -334,6 +369,13 @@ def parse_all_args(raw_args: list):
           for k in range(len(raw_bytes)):
             raw_bytes[k] &= 1
         arr = np.frombuffer(bytes(raw_bytes), dtype=dt).copy()
+      elif rest.startswith("[") and rest.endswith("]"):
+        inner = rest[1:-1].strip()
+        if not inner:
+          arr = np.zeros(0, dtype=dt)
+        else:
+          vals = [_parse_scalar_val(x, dt, tag) for x in inner.split(",")]
+          arr = np.array(vals, dtype=dt)
       elif "," in rest:
         vals = [_parse_scalar_val(x, dt, tag) for x in rest.split(",")]
         arr = np.array(vals, dtype=dt)
@@ -347,14 +389,14 @@ def parse_all_args(raw_args: list):
           arr = np.zeros(n, dtype=dt)
       span = max(0x10000, ((int(arr.nbytes) + 0xFFFF) // 0x10000) * 0x10000)
       next_base = base_addr + span
-      arg_specs[idx] = (arr, kind, f"0x{base_addr:x}", base_addr)
+      arg_specs[idx] = (arr, kind, f"0x{base_addr:x}", base_addr, dt_name)
     else:
       if len(parts) != 2:
         raise ValueError(f"Malformed scalar --arg {spec!r}; expected <dtype>:<val>")
       dt_name, raw_val = parts
       dt, tag = _dtype_info(dt_name)
       val = _parse_scalar_val(raw_val, dt, tag)
-      arg_specs[idx] = (val, "scalar", raw_val, None)
+      arg_specs[idx] = (val, "scalar", raw_val, None, dt_name)
   return arg_specs
 
 
@@ -401,7 +443,7 @@ def execute_ir(
   runtime_args = []
   bufs = {}
   for idx in ordered_idxs:
-    val, kind, _, base = arg_specs[idx]
+    val, kind, _, base, _ = arg_specs[idx]
     if kind in ("buf", "evalbuf"):
       cb = CudaBuf(val)
       bufs[idx] = (cb, base)
@@ -414,10 +456,15 @@ def execute_ir(
 
 
 def compare_with_eval(eval_bin: str, path: str, arg_specs: dict, gpu_bufs: dict) -> int:
-  """Return 0 on bit-exact match, 1 on mismatch, 2 on eval error."""
+  """Return 0 on bit-exact match (with IEEE NaN equivalence on floats), 1 on mismatch, 2 on eval error."""
   cmd = [eval_bin, "--eval", "--dump-mem"]
   for idx in sorted(arg_specs.keys()):
-    cmd.append(f"--arg={idx}={arg_specs[idx][2]}")
+    val, kind, eval_arg, base, dt_name = arg_specs[idx]
+    cmd.append(f"--arg={idx}={eval_arg}")
+    if kind == "buf" or (kind == "evalbuf" and dt_name == "i1"):
+      raw = val.tobytes()
+      if raw:
+        cmd.append(f"--mem=0x{base:x}={raw.hex()}")
   cmd.append(path)
   p = subprocess.run(cmd, capture_output=True, text=True)
   if p.returncode != 0:
@@ -433,27 +480,61 @@ def compare_with_eval(eval_bin: str, path: str, arg_specs: dict, gpu_bufs: dict)
   covered_ranges = []
   mismatches = 0
   for idx, (arr, base) in gpu_bufs.items():
+    init_arr, _, _, _, dt_name = arg_specs[idx]
     gpu_bytes = arr.tobytes()
-    is_bool = arr.dtype == _np().bool_
+    init_bytes = init_arr.tobytes()
     covered_ranges.append((base, base + len(gpu_bytes)))
-    for off, gb in enumerate(gpu_bytes):
-      addr = base + off
-      if addr in eval_mem:
-        eb = eval_mem[addr]
-        if eb is None or eb != gb:
-          eb_s = "poison" if eb is None else f"0x{eb:02x}"
-          print(f"MISMATCH buf[{idx}]+{off} (0x{addr:x}): gpu=0x{gb:02x} eval={eb_s}")
+    if _is_float_dtype(dt_name):
+      esz = arr.itemsize
+      for off in range(0, len(gpu_bytes), esz):
+        written = any((base + off + k) in eval_mem for k in range(esz))
+        eval_elem = bytearray(esz)
+        any_poison = False
+        for k in range(esz):
+          addr = base + off + k
+          if addr in eval_mem:
+            eb = eval_mem[addr]
+            if eb is None:
+              any_poison = True
+              break
+            eval_elem[k] = eb
+          else:
+            eval_elem[k] = init_bytes[off + k]
+        gpu_raw = int.from_bytes(gpu_bytes[off : off + esz], "little")
+        if any_poison:
+          print(f"MISMATCH buf[{idx}]+{off} (0x{base + off:x}): gpu=0x{gpu_raw:x} eval=poison")
           mismatches += 1
-      else:
-        init_b = eval_init_byte(addr) & (1 if is_bool else 0xFF)
-        if gb != init_b:
-          print(
-            f"MISMATCH unwritten buf[{idx}]+{off} (0x{addr:x}): "
-            f"gpu=0x{gb:02x} expected_init=0x{init_b:02x}"
-          )
-          mismatches += 1
-      if mismatches >= 8:
-        return 1
+        else:
+          eval_raw = int.from_bytes(eval_elem, "little")
+          if gpu_raw != eval_raw and not (
+            _is_nan_bits(gpu_raw, dt_name) and _is_nan_bits(eval_raw, dt_name)
+          ):
+            tag = "MISMATCH " if written else "MISMATCH unwritten "
+            print(
+              f"{tag}buf[{idx}]+{off} (0x{base + off:x}): gpu=0x{gpu_raw:x} eval=0x{eval_raw:x}"
+            )
+            mismatches += 1
+        if mismatches >= 8:
+          return 1
+    else:
+      for off, gb in enumerate(gpu_bytes):
+        addr = base + off
+        if addr in eval_mem:
+          eb = eval_mem[addr]
+          if eb is None or eb != gb:
+            eb_s = "poison" if eb is None else f"0x{eb:02x}"
+            print(f"MISMATCH buf[{idx}]+{off} (0x{addr:x}): gpu=0x{gb:02x} eval={eb_s}")
+            mismatches += 1
+        else:
+          init_b = init_bytes[off]
+          if gb != init_b:
+            print(
+              f"MISMATCH unwritten buf[{idx}]+{off} (0x{addr:x}): "
+              f"gpu=0x{gb:02x} expected_init=0x{init_b:02x}"
+            )
+            mismatches += 1
+        if mismatches >= 8:
+          return 1
 
   for addr, eb in sorted(eval_mem.items()):
     if not any(lo <= addr < hi for lo, hi in covered_ranges):
@@ -504,14 +585,6 @@ def _run(ns, ap) -> int:
   grid = parse_grid(ns.grid)
   arg_specs = parse_all_args(ns.arg)
 
-  if ns.compare_eval:
-    for idx, (_, kind, _, _) in arg_specs.items():
-      if kind == "buf":
-        raise ValueError(
-          f"--compare-eval requires evalbuf: (not buf:) for --arg={idx} "
-          "so initial GPU memory matches veriton-eval"
-        )
-
   if ns.diff:
     try:
       b0 = execute_ir(
@@ -534,7 +607,8 @@ def _run(ns, ap) -> int:
     diff = False
     for idx in sorted(b0.keys()):
       a0, a1 = b0[idx][0], b1[idx][0]
-      if a0.tobytes() != a1.tobytes():
+      dt_name = arg_specs[idx][4]
+      if not _buffers_equal(a0, a1, dt_name):
         print(f"GPU_DIFF buf[{idx}]: pre={a0.tolist()} != post={a1.tolist()}")
         diff = True
     if not diff:
@@ -571,7 +645,7 @@ def main():
     "--arg",
     action="append",
     default=[],
-    help="Typed arg: <idx>=<dtype>:<val> | <idx>=buf:<dtype>:<n|v0,v1> | <idx>=evalbuf:<dtype>:<n>",
+    help="Typed arg: <idx>=<dtype>:<val> | <idx>=buf:<dtype>:<n|v0,v1|[v0,...]> | <idx>=evalbuf:<dtype>:<n>",
   )
   ap.add_argument(
     "--compile-only", action="store_true", help="Compile for --profile without executing on GPU"

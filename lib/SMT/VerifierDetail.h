@@ -12,6 +12,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <map>
 #include <optional>
@@ -296,11 +297,26 @@ inline std::string fmtBD(const Z3Model &m, const BufferDescVal &bd) {
   return "{base=" + fmtElem(m, bd.base) + ", num_records=" + fmtElem(m, bd.numRecords) + "}";
 }
 
+inline void appendUsedGridToModel(const Z3Model &m, const SharedEnv &shared,
+                                  const std::array<bool, 3> &usedGrid,
+                                  std::map<std::string, std::string> &out) {
+  static constexpr const char *kAxes[3] = {"x", "y", "z"};
+  for (int i = 0; i < 3; ++i) {
+    if (!usedGrid[i])
+      continue;
+    out[std::string("program_id.") + kAxes[i]] = m.eval(shared.progId[i]).str();
+    out[std::string("num_programs.") + kAxes[i]] = m.eval(shared.numProgs[i]).str();
+  }
+}
+
 inline std::map<std::string, std::string>
 extractCex(Z3Ctx &ctx, const Z3Model &m, const std::vector<SymVal> &symArgs,
            const std::vector<SymVal> &srcRets, const std::vector<SymVal> &tgtRets,
-           bool fullTensors = false, bool includeMismatchLane = false) {
+           bool fullTensors = false, bool includeMismatchLane = false,
+           const SharedEnv *shared = nullptr, const std::array<bool, 3> *usedGrid = nullptr) {
   std::map<std::string, std::string> cex;
+  if (shared && usedGrid)
+    appendUsedGridToModel(m, *shared, *usedGrid, cex);
   for (size_t i = 0; i < symArgs.size(); ++i) {
     if (std::holds_alternative<TensorVal>(symArgs[i]))
       cex["%arg" + std::to_string(i)] =
@@ -360,9 +376,10 @@ extractCex(Z3Ctx &ctx, const Z3Model &m, const std::vector<SymVal> &symArgs,
   return cex;
 }
 
-inline void collectUsedGridPreconds(llvm::ArrayRef<mlir::Operation *> funcs, SharedEnv &shared,
-                                    std::vector<Z3Expr> &preconds) {
-  bool axisUsed[3] = {false, false, false};
+inline std::array<bool, 3> collectUsedGridPreconds(llvm::ArrayRef<mlir::Operation *> funcs,
+                                                   SharedEnv &shared,
+                                                   std::vector<Z3Expr> &preconds) {
+  std::array<bool, 3> axisUsed = {false, false, false};
   llvm::SmallPtrSet<mlir::Operation *, 16> visited;
   std::vector<mlir::Operation *> worklist;
   for (mlir::Operation *fn : funcs) {
@@ -401,6 +418,7 @@ inline void collectUsedGridPreconds(llvm::ArrayRef<mlir::Operation *> funcs, Sha
     preconds.push_back(shared.numProgs[i].bvsgt(z));
     preconds.push_back(shared.progId[i].bvsge(z).land(shared.progId[i].bvslt(shared.numProgs[i])));
   }
+  return axisUsed;
 }
 
 } // namespace verifier_detail

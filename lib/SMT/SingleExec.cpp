@@ -232,11 +232,12 @@ static std::optional<std::vector<PinnedAtom>> parsePinnedTensor(Z3Ctx &ctx, cons
   return std::vector<PinnedAtom>(n, *atom);
 }
 
-static std::map<std::string, std::string> extractSingleExecModel(const Z3Model &m,
-                                                                 const std::vector<SymVal> &symArgs,
-                                                                 const std::vector<SymVal> &rets,
-                                                                 bool fullTensors = false) {
+static std::map<std::string, std::string>
+extractSingleExecModel(const Z3Model &m, const SharedEnv &shared,
+                       const std::array<bool, 3> &usedGrid, const std::vector<SymVal> &symArgs,
+                       const std::vector<SymVal> &rets, bool fullTensors = false) {
   std::map<std::string, std::string> out;
+  appendUsedGridToModel(m, shared, usedGrid, out);
   for (size_t i = 0; i < symArgs.size(); ++i) {
     if (std::holds_alternative<TensorVal>(symArgs[i]))
       out["%arg" + std::to_string(i)] =
@@ -285,7 +286,7 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
       analyzeGlobalMem({funcOp}, opts.allowPoisonInput, opts.maxUnroll, hasPinnedPtrArg);
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
-  collectUsedGridPreconds({funcOp}, shared, preconds);
+  std::array<bool, 3> usedGrid = collectUsedGridPreconds({funcOp}, shared, preconds);
 
   std::vector<SymVal> symArgs;
   std::string errMsg;
@@ -379,7 +380,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     Z3_lbool rDef = solver.check();
     if (rDef == Z3_L_TRUE) {
       res.definedReachable = true;
-      res.definedExample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
+      res.definedExample =
+          extractSingleExecModel(solver.model(), shared, usedGrid, symArgs, rets, opts.cexFull);
     }
     if (rDef == Z3_L_UNDEF) {
       res.outcome = ExecOutcome::Unknown;
@@ -395,7 +397,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     Z3_lbool rUB = solver.check();
     if (rUB == Z3_L_TRUE) {
       res.ubReachable = true;
-      res.ubCounterexample = extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
+      res.ubCounterexample =
+          extractSingleExecModel(solver.model(), shared, usedGrid, symArgs, rets, opts.cexFull);
     }
     if (rUB == Z3_L_UNDEF) {
       res.outcome = ExecOutcome::Unknown;
@@ -434,7 +437,7 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
       if (rP == Z3_L_TRUE) {
         res.poisonReturnReachable = true;
         res.poisonCounterexample =
-            extractSingleExecModel(solver.model(), symArgs, rets, opts.cexFull);
+            extractSingleExecModel(solver.model(), shared, usedGrid, symArgs, rets, opts.cexFull);
       }
       if (rP == Z3_L_UNDEF) {
         res.outcome = ExecOutcome::Unknown;

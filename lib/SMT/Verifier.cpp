@@ -71,7 +71,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
       analyzeGlobalMem({srcFunc, tgtFunc}, opts.allowPoisonInput, std::max(srcUnroll, tgtUnroll));
   SharedEnv shared(ctx, memCfg);
   std::vector<Z3Expr> preconds;
-  collectUsedGridPreconds({srcFunc, tgtFunc}, shared, preconds);
+  std::array<bool, 3> usedGrid = collectUsedGridPreconds({srcFunc, tgtFunc}, shared, preconds);
 
   std::vector<SymVal> symArgs;
   std::string errMsg;
@@ -274,7 +274,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
     solver.add(tgtSt.ub);
     Z3_lbool rUB = runCheck("target_ub", solver);
     if (rUB == Z3_L_TRUE) {
-      auto cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, false);
+      auto cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, false,
+                            &shared, &usedGrid);
       return finish(VerifyStatus::Incorrect,
                     "Source is more defined than target (target triggered UB)", std::move(cex));
     }
@@ -307,7 +308,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
       }
       if (rVal == Z3_L_TRUE) {
         Z3Model m = solver.model();
-        auto cex = extractCex(ctx, m, symArgs, srcRets, tgtRets, opts.cexFull, true);
+        auto cex =
+            extractCex(ctx, m, symArgs, srcRets, tgtRets, opts.cexFull, true, &shared, &usedGrid);
         bool isPoison = false;
         auto checkElemPoison = [&](const Elem &se, const Elem &te) {
           if (m.eval(se.np).isTrue() && m.eval(te.np).isFalse())
@@ -340,7 +342,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
             prepareSolver(std::min<unsigned>(opts.timeoutMs, 500));
             solver.add(anyPoison);
             if (runCheck("return_poison_probe", solver) == Z3_L_TRUE) {
-              cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, true);
+              cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, true,
+                               &shared, &usedGrid);
               isPoison = true;
             }
           }
@@ -362,7 +365,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
     Z3_lbool rMem = runCheck("global_memory", solver);
     if (rMem == Z3_L_TRUE) {
       Z3Model m = solver.model();
-      auto cex = extractCex(ctx, m, symArgs, srcRets, tgtRets, opts.cexFull, false);
+      auto cex =
+          extractCex(ctx, m, symArgs, srcRets, tgtRets, opts.cexFull, false, &shared, &usedGrid);
       cex["mem_probe_addr"] = m.eval(mq.probeAddr).str();
       cex["src_mem_byte"] = m.eval(mq.srcByte).str();
       cex["tgt_mem_byte"] = m.eval(mq.tgtByte).str();
@@ -379,7 +383,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
     solver.add(volMismatch);
     Z3_lbool rVol = runCheck("volatile_trace", solver);
     if (rVol == Z3_L_TRUE) {
-      auto cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, false);
+      auto cex = extractCex(ctx, solver.model(), symArgs, srcRets, tgtRets, opts.cexFull, false,
+                            &shared, &usedGrid);
       return finish(VerifyStatus::Incorrect, "Volatile memory access mismatch", std::move(cex));
     }
     if (rVol == Z3_L_UNDEF)
