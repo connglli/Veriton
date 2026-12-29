@@ -136,6 +136,7 @@ target_link_libraries(veriton PRIVATE
   MLIRControlFlowDialect
   MLIRControlFlowToLLVM
   MLIRFuncDialect
+  MLIRFuncInlinerExtension
   MLIRFuncTransforms
   MLIRGPUDialect
   MLIRGPUTransforms

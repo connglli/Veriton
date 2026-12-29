@@ -24,6 +24,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Func/Transforms/Passes.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -88,6 +89,7 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerConSanAMDHooks();
 
   mlir::LLVM::registerInlinerInterface(registry);
+  mlir::func::registerInlinerExtension(registry);
 
   registry.insert<mlir::triton::TritonDialect, mlir::triton::gpu::TritonGPUDialect,
                   mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect,

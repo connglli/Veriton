@@ -4,6 +4,7 @@
 #include "veriton/Common.h"
 #include "veriton/Eval.h"
 
+#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -641,7 +642,9 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
       if (!std::holds_alternative<veriton::CTensor>(cv))
         continue;
       const auto &tv = std::get<veriton::CTensor>(cv);
-      if (!isa<IntegerType, IndexType, triton::PointerType>(tv.elemTy))
+      bool isIntOrPtr = isa<IntegerType, IndexType, triton::PointerType>(tv.elemTy);
+      bool isFloat = isa<FloatType>(tv.elemTy);
+      if ((!isIntOrPtr && !isFloat) || tv.elems.empty())
         continue;
       auto *ai = axisAnalysis.getAxisInfo(val);
       if (!ai || ai->getRank() == 0)
@@ -659,48 +662,92 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
       llvm::SmallVector<size_t, 4> strides(sh.size(), 1);
       for (int d = static_cast<int>(sh.size()) - 2; d >= 0; --d)
         strides[d] = strides[d + 1] * static_cast<size_t>(sh[d + 1]);
-      if (auto cval = ai->getConstantValue()) {
-        uint64_t exp = maskU(cval->getZExtValue(), bw);
-        for (size_t i = 0; i < tv.elems.size(); ++i)
-          if (!tv.elems[i].poison && maskU(tv.elems[i].bits, bw) != exp) {
-            llvm::outs() << "CONFIRMED_AXISINFO: constantValue mismatch at [" << i << "]\n";
-            return 1;
-          }
+      if (isIntOrPtr) {
+        if (auto cval = ai->getConstantValue()) {
+          uint64_t exp = maskU(cval->zextOrTrunc(bw).getZExtValue(), bw);
+          for (size_t i = 0; i < tv.elems.size(); ++i)
+            if (!tv.elems[i].poison && maskU(tv.elems[i].bits, bw) != exp) {
+              llvm::outs() << "CONFIRMED_AXISINFO: constantValue mismatch at [" << i << "]\n";
+              return 1;
+            }
+        }
       }
       for (size_t d = 0; d < sh.size(); ++d) {
         int64_t cont = std::max<int64_t>(1, ai->getContiguity(d));
         int64_t div = ai->getDivisibility(d);
         int64_t cons = std::max<int64_t>(1, ai->getConstancy(d));
-        for (size_t f = 0; f < tv.elems.size(); ++f) {
-          if (tv.elems[f].poison)
-            continue;
-          int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(sh[d]));
-          if (cont > 1 && (cd % cont) != 0) {
-            size_t bf = f - static_cast<size_t>(cd % cont) * strides[d];
-            uint64_t exp =
-                maskU(tv.elems[bf].bits + static_cast<uint64_t>(cd % cont) * ptrStride, bw);
-            if (!tv.elems[bf].poison && maskU(tv.elems[f].bits, bw) != exp) {
-              llvm::outs() << "CONFIRMED_AXISINFO: contiguity=" << cont << " violated at [" << f
-                           << "]: got 0x" << llvm::format_hex_no_prefix(tv.elems[f].bits, 1)
-                           << " != expected 0x" << llvm::format_hex_no_prefix(exp, 1) << "\n";
-              return 1;
+        int64_t dimSz = sh[d];
+        if (isIntOrPtr && (cont > 1 || div > 1)) {
+          for (size_t baseF = 0; baseF < tv.elems.size(); ++baseF) {
+            int64_t baseCd =
+                static_cast<int64_t>((baseF / strides[d]) % static_cast<size_t>(dimSz));
+            if ((baseCd % cont) != 0)
+              continue;
+            int64_t groupLen = std::min<int64_t>(cont, dimSz - baseCd);
+            bool hasDef = false;
+            uint64_t firstBase = 0;
+            for (int64_t k = 0; k < groupLen; ++k) {
+              size_t f = baseF + static_cast<size_t>(k) * strides[d];
+              if (tv.elems[f].poison)
+                continue;
+              uint64_t impliedBase =
+                  maskU(tv.elems[f].bits - static_cast<uint64_t>(k) * ptrStride, bw);
+              if (cont > 1) {
+                if (hasDef && impliedBase != firstBase) {
+                  uint64_t exp = maskU(firstBase + static_cast<uint64_t>(k) * ptrStride, bw);
+                  llvm::outs() << "CONFIRMED_AXISINFO: contiguity=" << cont << " violated at [" << f
+                               << "]: got 0x"
+                               << llvm::format_hex_no_prefix(maskU(tv.elems[f].bits, bw), 1)
+                               << " != expected 0x" << llvm::format_hex_no_prefix(exp, 1) << "\n";
+                  return 1;
+                }
+                if (!hasDef) {
+                  firstBase = impliedBase;
+                  hasDef = true;
+                }
+              }
+              if (div > 1 && (impliedBase % static_cast<uint64_t>(div)) != 0) {
+                llvm::outs() << "CONFIRMED_AXISINFO: divisibility=" << div << " violated at [" << f
+                             << "]: base=0x" << llvm::format_hex_no_prefix(impliedBase, 1) << "\n";
+                return 1;
+              }
             }
           }
-          if (div > 1 && (cd % cont) == 0) {
-            if ((maskU(tv.elems[f].bits, bw) % static_cast<uint64_t>(div)) != 0) {
-              llvm::outs() << "CONFIRMED_AXISINFO: divisibility=" << div << " violated at [" << f
-                           << "]: val=0x" << llvm::format_hex_no_prefix(tv.elems[f].bits, 1)
-                           << "\n";
-              return 1;
+        }
+        if (cons > 1) {
+          for (size_t baseF = 0; baseF < tv.elems.size(); ++baseF) {
+            int64_t baseCd =
+                static_cast<int64_t>((baseF / strides[d]) % static_cast<size_t>(dimSz));
+            if ((baseCd % cons) != 0)
+              continue;
+            int64_t groupLen = std::min<int64_t>(cons, dimSz - baseCd);
+            if (groupLen <= 1)
+              continue;
+            if (isFloat) {
+              for (int64_t k = 0; k < groupLen; ++k) {
+                size_t f = baseF + static_cast<size_t>(k) * strides[d];
+                if (!tv.elems[f].poison && tv.elems[f].anyZero) {
+                  llvm::outs() << "EVAL_APPROX: unmodeled approximation encountered\n";
+                  return 2;
+                }
+              }
             }
-          }
-          if (cons > 1 && (cd % cons) != 0) {
-            size_t bf = f - static_cast<size_t>(cd % cons) * strides[d];
-            if (!tv.elems[bf].poison &&
-                maskU(tv.elems[f].bits, bw) != maskU(tv.elems[bf].bits, bw)) {
-              llvm::outs() << "CONFIRMED_AXISINFO: constancy=" << cons << " violated at [" << f
-                           << "]\n";
-              return 1;
+            bool hasDef = false;
+            uint64_t firstBits = 0;
+            for (int64_t k = 0; k < groupLen; ++k) {
+              size_t f = baseF + static_cast<size_t>(k) * strides[d];
+              if (tv.elems[f].poison)
+                continue;
+              uint64_t curBits = maskU(tv.elems[f].bits, bw);
+              if (hasDef && curBits != firstBits) {
+                llvm::outs() << "CONFIRMED_AXISINFO: constancy=" << cons << " violated at [" << f
+                             << "]\n";
+                return 1;
+              }
+              if (!hasDef) {
+                firstBits = curBits;
+                hasDef = true;
+              }
             }
           }
         }
@@ -721,6 +768,8 @@ int main(int argc, char **argv) {
   llvm::InitLLVM y(argc, argv);
   DialectRegistry reg;
   registerTritonDialects(reg);
+  reg.insert<mlir::func::FuncDialect>();
+  mlir::func::registerInlinerExtension(reg);
   llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) { os << "Veriton-Eval (zero-Z3)\n"; });
   llvm::cl::HideUnrelatedOptions(VeritonEvalCategory);
   llvm::cl::ParseCommandLineOptions(argc, argv,

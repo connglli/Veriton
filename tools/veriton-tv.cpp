@@ -3,6 +3,8 @@
 #include "veriton/Eval.h"
 #include "veriton/Verifier.h"
 
+#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "llvm/Support/CommandLine.h"
@@ -205,6 +207,8 @@ int main(int argc, char **argv) {
 
   DialectRegistry registry;
   registerTritonDialects(registry);
+  registry.insert<mlir::func::FuncDialect>();
+  mlir::func::registerInlinerExtension(registry);
 
   llvm::cl::SetVersionPrinter(
       [](llvm::raw_ostream &os) { os << "Veriton (Z3 " << veriton::z3VersionString() << ")\n"; });

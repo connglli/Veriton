@@ -147,7 +147,9 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       if (!std::holds_alternative<TensorVal>(rv.sym))
         continue;
       const auto &tv = std::get<TensorVal>(rv.sym);
-      if (!isa<IntegerType, IndexType, triton::PointerType>(tv.elemType))
+      bool isIntOrPtr = isa<IntegerType, IndexType, triton::PointerType>(tv.elemType);
+      bool isFloat = isa<FloatType>(tv.elemType);
+      if ((!isIntOrPtr && !isFloat) || tv.elems.empty())
         continue;
       if (rv.reachCond.isFalse())
         continue;
@@ -155,7 +157,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       if (!ai || ai->getRank() == 0)
         continue;
 
-      unsigned bw = mlirScalarBitWidth(tv.elemType);
+      unsigned bw = isIntOrPtr ? tv.elems[0].val.bvSize() : mlirScalarBitWidth(tv.elemType);
       unsigned ptrStride = 1;
       if (auto pt = dyn_cast<triton::PointerType>(tv.elemType))
         ptrStride = mlirScalarByteWidth(pt.getPointeeType());
@@ -167,11 +169,14 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         continue;
 
       std::vector<Z3Expr> viols;
+      bool nszSignObs = false;
 
-      if (auto cv = ai->getConstantValue()) {
-        Z3Expr expVal = apIntToBV(ctx, cv->zextOrTrunc(bw));
-        for (size_t i = 0; i < tv.numel(); ++i)
-          viols.push_back(tv.elems[i].np.land(tv.elems[i].val.ne(expVal)));
+      if (isIntOrPtr) {
+        if (auto cv = ai->getConstantValue()) {
+          Z3Expr expVal = apIntToBV(ctx, cv->zextOrTrunc(bw));
+          for (size_t i = 0; i < tv.numel(); ++i)
+            viols.push_back(tv.elems[i].np.land(tv.elems[i].val.ne(expVal)));
+        }
       }
 
       size_t rank = shape.size();
@@ -179,38 +184,99 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
         strides[d] = strides[d + 1] * static_cast<size_t>(shape[d + 1]);
 
+      auto laneConstancyBits = [&](size_t idx) -> Z3Expr {
+        if (isFloat && !isFP8E4M3FN(tv.elemType))
+          return elemToBV(ctx, tv.elems[idx]);
+        return tv.elems[idx].val;
+      };
+
       for (size_t d = 0; d < rank; ++d) {
         int64_t cont = std::max<int64_t>(1, ai->getContiguity(d));
         int64_t div = ai->getDivisibility(d);
         int64_t cons = std::max<int64_t>(1, ai->getConstancy(d));
         int64_t dimSz = shape[d];
 
-        for (size_t f = 0; f < tv.numel(); ++f) {
-          int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(dimSz));
-
-          if (cont > 1 && (cd % cont) != 0) {
-            int64_t baseCd = cd - (cd % cont);
-            size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
-            uint64_t delta = static_cast<uint64_t>(cd - baseCd) * ptrStride;
-            Z3Expr expected = tv.elems[baseF].val.bvadd(ctx.bvVal(delta, bw));
-            viols.push_back(
-                tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(expected)));
-          }
-
-          if (div > 1 && (cd % cont) == 0) {
-            uint64_t modVal = static_cast<uint64_t>(div);
-            viols.push_back(
-                tv.elems[f].np.land(isDivisibleBy(ctx, tv.elems[f].val, modVal).lnot()));
-          }
-
-          if (cons > 1 && (cd % cons) != 0) {
-            int64_t baseCd = cd - (cd % cons);
-            size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
-            viols.push_back(tv.elems[baseF]
-                                .np.land(tv.elems[f].np)
-                                .land(tv.elems[f].val.ne(tv.elems[baseF].val)));
+        if (isIntOrPtr && (cont > 1 || div > 1)) {
+          for (size_t baseF = 0; baseF < tv.numel(); ++baseF) {
+            int64_t baseCd =
+                static_cast<int64_t>((baseF / strides[d]) % static_cast<size_t>(dimSz));
+            if ((baseCd % cont) != 0)
+              continue;
+            int64_t groupLen = std::min<int64_t>(cont, dimSz - baseCd);
+            Z3Expr hasDef = ctx.boolVal(false);
+            Z3Expr firstBase = tv.elems[baseF].val;
+            for (int64_t k = 0; k < groupLen; ++k) {
+              size_t f = baseF + static_cast<size_t>(k) * strides[d];
+              Z3Expr impliedBase =
+                  (k == 0)
+                      ? tv.elems[f].val
+                      : tv.elems[f].val.bvsub(ctx.bvVal(static_cast<uint64_t>(k) * ptrStride, bw));
+              if (cont > 1 && k > 0 && !hasDef.isFalse() && !tv.elems[f].np.isFalse())
+                viols.push_back(hasDef.land(tv.elems[f].np).land(impliedBase.ne(firstBase)));
+              if (div > 1 && !tv.elems[f].np.isFalse())
+                viols.push_back(tv.elems[f].np.land(
+                    isDivisibleBy(ctx, impliedBase, static_cast<uint64_t>(div)).lnot()));
+              if (cont > 1) {
+                if (k == 0) {
+                  firstBase = impliedBase;
+                  hasDef = tv.elems[f].np;
+                } else if (!hasDef.isTrue()) {
+                  firstBase =
+                      hasDef.isFalse() ? impliedBase : ctx.ite(hasDef, firstBase, impliedBase);
+                  hasDef = hasDef.isFalse()
+                               ? tv.elems[f].np
+                               : (tv.elems[f].np.isTrue() ? ctx.boolVal(true)
+                                                          : hasDef.lor(tv.elems[f].np));
+                }
+              }
+            }
           }
         }
+
+        if (cons > 1) {
+          for (size_t baseF = 0; baseF < tv.numel(); ++baseF) {
+            int64_t baseCd =
+                static_cast<int64_t>((baseF / strides[d]) % static_cast<size_t>(dimSz));
+            if ((baseCd % cons) != 0)
+              continue;
+            int64_t groupLen = std::min<int64_t>(cons, dimSz - baseCd);
+            if (groupLen <= 1)
+              continue;
+            Z3Expr hasDef = ctx.boolVal(false);
+            Z3Expr firstVal = laneConstancyBits(baseF);
+            for (int64_t k = 0; k < groupLen; ++k) {
+              size_t f = baseF + static_cast<size_t>(k) * strides[d];
+              if (isFloat && !tv.elems[f].np.isFalse() && tv.elems[f].anyZero &&
+                  !tv.elems[f].anyZero->isFalse())
+                nszSignObs = true;
+              Z3Expr curVal = laneConstancyBits(f);
+              if (k > 0 && !hasDef.isFalse() && !tv.elems[f].np.isFalse())
+                viols.push_back(hasDef.land(tv.elems[f].np).land(curVal.ne(firstVal)));
+              if (k == 0) {
+                firstVal = curVal;
+                hasDef = tv.elems[f].np;
+              } else if (!hasDef.isTrue()) {
+                firstVal = hasDef.isFalse() ? curVal : ctx.ite(hasDef, firstVal, curVal);
+                hasDef = hasDef.isFalse() ? tv.elems[f].np
+                                          : (tv.elems[f].np.isTrue() ? ctx.boolVal(true)
+                                                                     : hasDef.lor(tv.elems[f].np));
+              }
+            }
+          }
+        }
+      }
+
+      if (nszSignObs) {
+        std::string opStr;
+        {
+          llvm::raw_string_ostream os(opStr);
+          if (Operation *def = val.getDefiningOp())
+            def->print(os);
+          else
+            val.print(os);
+        }
+        return finish(VerifyStatus::Unknown, "Approximations used: fastmath_nsz_sign_observable",
+                      opStr);
       }
 
       if (viols.empty())
