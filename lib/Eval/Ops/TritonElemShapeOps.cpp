@@ -394,8 +394,15 @@ template <> struct OpEval<triton::ExternElementwiseOp> {
       }
     }
     uint64_t symSeed = 0x123456789ABCDEF0ULL;
-    for (char ch : o.getSymbol())
-      symSeed = (symSeed * 1099511628211ULL) ^ static_cast<uint8_t>(ch);
+    auto mixStr = [&](llvm::StringRef s) {
+      symSeed = (symSeed * 1099511628211ULL) ^ static_cast<uint64_t>(s.size());
+      for (char ch : s)
+        symSeed = (symSeed * 1099511628211ULL) ^ static_cast<uint8_t>(ch);
+      symSeed = (symSeed * 1099511628211ULL) ^ 0xFFULL;
+    };
+    mixStr(o.getLibname());
+    mixStr(o.getLibpath());
+    mixStr(o.getSymbol());
     CTensor out{outShape, dstEt, {}};
     out.elems.reserve(n);
     for (size_t i = 0; i < n; ++i) {

@@ -33,6 +33,20 @@
 // RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<4xi32> {tt.divisibility = dense<4> : tensor<1xui32>}) -> tensor<4xi32> { tt.return %%x : tensor<4xi32> } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
 // RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func private @c(%%x: i32 {tt.divisibility = 18446744073709551615 : i128}) -> i32 { tt.return %%x : i32 } tt.func @f(%%x: i32) -> i32 { %%r = tt.call @c(%%x) : (i32) -> i32 tt.return %%r : i32 } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
 // RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<4xi32>) -> tensor<4xi32> { %%y = arith.addi %%x, %%x {tt.divisibility = dense<4> : tensor<2xi32>} : tensor<4xi32> tt.return %%y : tensor<4xi32> } }" | %veriton-eval --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<*xf32>) -> tensor<*xf32> { tt.return %%x : tensor<*xf32> } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<*xf32>) -> tensor<*xf32> { tt.return %%x : tensor<*xf32> } }" | %veriton-eval --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<0xi32>) -> tensor<0x4xi32> { %%y = tt.reshape %%x : tensor<0xi32> -> tensor<0x4xi32> tt.return %%y : tensor<0x4xi32> } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f() -> tensor<?xi32> { %%c = arith.constant 4 : i32 %%y = tt.splat %%c : i32 -> tensor<?xi32> %%z = arith.addi %%y, %%y : tensor<?xi32> tt.return %%z : tensor<?xi32> } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<2x4xi32>, %%z: i32) -> i32 { %%y = builtin.unrealized_conversion_cast %%x : tensor<2x4xi32> to i32 %%r = arith.addi %%y, %%z : i32 tt.return %%r : i32 } }" | %veriton-eval --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=dot_fp_int %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "dot"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=dot_fp_int %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=dot_int_fp %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "dot"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=dot_int_fp %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=dot_i32_i8 %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "dot"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=dot_i32_i8 %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=dot_fp8_i32 %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "dot"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=dot_fp8_i32 %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @src(%%p: !tt.ptr<i8>) -> !tt.ptr<i8> { tt.return %%p : !tt.ptr<i8> } tt.func @tgt(%%p: !tt.ptr<!tt.fp4e2m1x2>) -> !tt.ptr<!tt.fp4e2m1x2> { tt.return %%p : !tt.ptr<!tt.fp4e2m1x2> } }" | %veriton-tv -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "mismatch"'
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @extern_scalar_vec(%x: i32, %y: tensor<4xi32>) -> tensor<4xi32> {
     %r = tt.extern_elementwise %x, %y {libname = "", libpath = "", pure = true, symbol = "foo"} : (i32, tensor<4xi32>) -> tensor<4xi32>
@@ -104,5 +118,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     %pt = tt.splat %p : !tt.ptr<i0> -> tensor<4x!tt.ptr<i0>>
     %g = tt.gather %pt[%idx] {axis = 0 : i32} : (tensor<4x!tt.ptr<i0>>, tensor<4xi32>) -> tensor<4x!tt.ptr<i0>>
     tt.return %x : i64
+  }
+
+  tt.func public @dot_fp_int(%a: tensor<2x2xf16>, %b: tensor<2x2xf16>, %c: tensor<2x2xi32>) -> tensor<2x2xi32> {
+    %r = tt.dot %a, %b, %c : tensor<2x2xf16> * tensor<2x2xf16> -> tensor<2x2xi32>
+    tt.return %r : tensor<2x2xi32>
+  }
+
+  tt.func public @dot_int_fp(%a: tensor<2x2xi8>, %b: tensor<2x2xi8>, %c: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %r = tt.dot %a, %b, %c : tensor<2x2xi8> * tensor<2x2xi8> -> tensor<2x2xf32>
+    tt.return %r : tensor<2x2xf32>
+  }
+
+  tt.func public @dot_i32_i8(%a: tensor<2x2xi32>, %b: tensor<2x2xi32>, %c: tensor<2x2xi8>) -> tensor<2x2xi8> {
+    %r = tt.dot %a, %b, %c : tensor<2x2xi32> * tensor<2x2xi32> -> tensor<2x2xi8>
+    tt.return %r : tensor<2x2xi8>
+  }
+
+  tt.func public @dot_fp8_i32(%a: tensor<2x2xf8E4M3FN>, %b: tensor<2x2xf8E4M3FN>, %c: tensor<2x2xi32>) -> tensor<2x2xi32> {
+    %r = tt.dot %a, %b, %c : tensor<2x2xf8E4M3FN> * tensor<2x2xf8E4M3FN> -> tensor<2x2xi32>
+    tt.return %r : tensor<2x2xi32>
   }
 }

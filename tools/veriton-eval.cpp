@@ -288,10 +288,8 @@ static int comparePair(Operation *sf, Operation *tf, llvm::StringRef fnName,
     if (!std::holds_alternative<veriton::CTensor>(args[i]))
       continue;
     const auto &tv = std::get<veriton::CTensor>(args[i]);
-    veriton::checkConcreteArgHintsUB(tv, sFI.getArgAttrDict(i), sSt, "src",
-                                     /*isEntryPrecond=*/true);
-    veriton::checkConcreteArgHintsUB(tv, tFI.getArgAttrDict(i), tSt, "tgt",
-                                     /*isEntryPrecond=*/false);
+    veriton::checkConcreteArgHintsUB(tv, sFI.getArgAttrDict(i), sSt, "src");
+    veriton::checkConcreteArgHintsUB(tv, tFI.getArgAttrDict(i), tSt, "tgt");
   }
   std::vector<veriton::CVal> sRets, tRets;
   if (!sSt.ub && !veriton::ConcreteExec(sSt).execFunc(sf, args, sRets)) {
@@ -443,7 +441,7 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
     if (!std::holds_alternative<veriton::CTensor>(args[i]))
       continue;
     veriton::checkConcreteArgHintsUB(std::get<veriton::CTensor>(args[i]), fi.getArgAttrDict(i), st,
-                                     "entry", /*isEntryPrecond=*/true);
+                                     "entry");
   }
   std::vector<veriton::CVal> rets;
   if (!st.ub && !veriton::ConcreteExec(st).execFunc(fn, args, rets)) {
@@ -619,7 +617,7 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
     for (unsigned i = 0; i < args.size() && i < savedAttrs.size(); ++i) {
       if (std::holds_alternative<veriton::CTensor>(args[i]))
         veriton::checkConcreteArgHintsUB(std::get<veriton::CTensor>(args[i]), savedAttrs[i], st,
-                                         "entry", /*isEntryPrecond=*/true);
+                                         "entry");
     }
     std::vector<veriton::CVal> rets;
     std::vector<std::pair<Value, veriton::CVal>> rec;

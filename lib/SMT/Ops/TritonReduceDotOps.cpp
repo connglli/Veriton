@@ -57,20 +57,45 @@ template <> struct OpSMT<triton::DotOp> {
          isa<Float8E5M2Type>(b.elemType)))
       ec.st.addApprox("dot_imprecise_acc");
     int64_t batch = 1, M = 0, K = 0, N = 0;
-    if (a.shape.size() == 2) {
+    if (a.shape.size() == 2 && b.shape.size() == 2 && c.shape.size() == 2 &&
+        a.shape[1] == b.shape[0] && c.shape[0] == a.shape[0] && c.shape[1] == b.shape[1]) {
       M = a.shape[0];
       K = a.shape[1];
       N = b.shape[1];
-    } else if (a.shape.size() == 3) {
+    } else if (a.shape.size() == 3 && b.shape.size() == 3 && c.shape.size() == 3 &&
+               a.shape[0] == b.shape[0] && a.shape[0] == c.shape[0] && a.shape[2] == b.shape[1] &&
+               c.shape[1] == a.shape[1] && c.shape[2] == b.shape[2]) {
       batch = a.shape[0];
       M = a.shape[1];
       K = a.shape[2];
       N = b.shape[2];
     } else {
-      ec.st.errorMsg = "Unsupported tt.dot rank";
+      ec.st.errorMsg = "Unsupported tt.dot rank or shape mismatch";
       return false;
     }
+    if (getShapeVec(o.getType()) != c.shape || getElemType(o.getType()) != c.elemType) {
+      ec.st.errorMsg = "Unsupported tt.dot result type mismatch";
+      return false;
+    }
+    bool aIsFP = isa<FloatType>(a.elemType);
+    bool bIsFP = isa<FloatType>(b.elemType);
     bool isFP = isa<FloatType>(c.elemType);
+    if (aIsFP != isFP || bIsFP != isFP) {
+      ec.st.errorMsg = "Unsupported mixed float/integer tt.dot operand types";
+      return false;
+    }
+    if (!isFP) {
+      if (!isa<IntegerType>(a.elemType) || !isa<IntegerType>(b.elemType) ||
+          !isa<IntegerType>(c.elemType)) {
+        ec.st.errorMsg = "Unsupported non-integer tt.dot operand types";
+        return false;
+      }
+      unsigned cbw = mlirScalarBitWidth(c.elemType);
+      if (mlirScalarBitWidth(a.elemType) > cbw || mlirScalarBitWidth(b.elemType) > cbw) {
+        ec.st.errorMsg = "Unsupported integer tt.dot operand wider than accumulator";
+        return false;
+      }
+    }
     if (isFP) {
       auto checkAZ = [&](const TensorVal &tv) {
         for (const auto &e : tv.elems) {

@@ -244,6 +244,19 @@ unsigned mlirScalarByteWidth(Type ty) {
   return std::max(1u, (bits + 7) / 8);
 }
 
+static bool isKnownSupportedPointee(Type ty) {
+  if (isa<IndexType>(ty))
+    return true;
+  if (auto it = dyn_cast<IntegerType>(ty))
+    return it.getWidth() > 0;
+  if (isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type, Float8E4M3FNType>(
+          ty))
+    return true;
+  if (auto pt = dyn_cast<triton::PointerType>(ty))
+    return isKnownSupportedPointee(pt.getPointeeType());
+  return false;
+}
+
 bool typesStructurallyCompatible(Type a, Type b) {
   if (a == b)
     return true;
@@ -262,9 +275,8 @@ bool typesStructurallyCompatible(Type a, Type b) {
     auto pb = dyn_cast<triton::PointerType>(b);
     if (!pb)
       return false;
-    auto ia = dyn_cast<IntegerType>(pa.getPointeeType());
-    auto ib = dyn_cast<IntegerType>(pb.getPointeeType());
-    if ((ia && ia.getWidth() == 0) || (ib && ib.getWidth() == 0))
+    if (!isKnownSupportedPointee(pa.getPointeeType()) ||
+        !isKnownSupportedPointee(pb.getPointeeType()))
       return false;
     return mlirScalarByteWidth(pa.getPointeeType()) == mlirScalarByteWidth(pb.getPointeeType());
   }
@@ -344,12 +356,52 @@ static bool isSafeTritonAxisHintAttr(Attribute attr, int64_t expectedRank) {
   return true;
 }
 
+static bool isSafeAxisInfoType(Type ty) {
+  if (auto pt = dyn_cast<triton::PointerType>(ty))
+    return isSafeAxisInfoType(pt.getPointeeType());
+  if (auto st = dyn_cast<ShapedType>(ty)) {
+    if (!st.hasRank())
+      return false;
+    for (int64_t d : st.getShape())
+      if (d <= 0)
+        return false;
+  }
+  return true;
+}
+
 bool validateModuleAxisHints(ModuleOp mod, std::string &errOut) {
   constexpr llvm::StringLiteral kHints[] = {"tt.divisibility", "tt.contiguity", "tt.constancy"};
   bool ok = true;
   mod.walk([&](Operation *op) {
     if (!ok)
       return;
+    for (Type rt : op->getResultTypes()) {
+      if (!isSafeAxisInfoType(rt)) {
+        errOut = "Unsupported unranked, dynamic, or zero-sized type for AxisInfo analysis";
+        ok = false;
+        return;
+      }
+    }
+    for (Region &reg : op->getRegions()) {
+      for (Block &blk : reg) {
+        for (BlockArgument arg : blk.getArguments()) {
+          if (!isSafeAxisInfoType(arg.getType())) {
+            errOut = "Unsupported unranked, dynamic, or zero-sized type for AxisInfo analysis";
+            ok = false;
+            return;
+          }
+        }
+      }
+    }
+    if (auto ucast = dyn_cast<UnrealizedConversionCastOp>(op)) {
+      if (ucast.getInputs().size() != 1 || ucast.getOutputs().size() != 1 ||
+          axisInfoExpectedRank(ucast.getInputs()[0].getType()) !=
+              axisInfoExpectedRank(ucast.getOutputs()[0].getType())) {
+        errOut = "Unsupported rank-changing unrealized_conversion_cast for AxisInfo analysis";
+        ok = false;
+        return;
+      }
+    }
     for (llvm::StringLiteral name : kHints) {
       Attribute a = op->getDiscardableAttr(name);
       if (!a)
@@ -373,6 +425,11 @@ bool validateModuleAxisHints(ModuleOp mod, std::string &errOut) {
     if (auto fi = dyn_cast<FunctionOpInterface>(op)) {
       auto argTys = fi.getArgumentTypes();
       for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
+        if (!isSafeAxisInfoType(argTys[i])) {
+          errOut = "Unsupported unranked, dynamic, or zero-sized type for AxisInfo analysis";
+          ok = false;
+          return;
+        }
         if (DictionaryAttr attrs = fi.getArgAttrDict(i)) {
           int64_t expectedRank = axisInfoExpectedRank(argTys[i]);
           for (llvm::StringLiteral name : kHints) {
@@ -382,6 +439,13 @@ bool validateModuleAxisHints(ModuleOp mod, std::string &errOut) {
               return;
             }
           }
+        }
+      }
+      for (Type rt : fi.getResultTypes()) {
+        if (!isSafeAxisInfoType(rt)) {
+          errOut = "Unsupported unranked, dynamic, or zero-sized type for AxisInfo analysis";
+          ok = false;
+          return;
         }
       }
     }

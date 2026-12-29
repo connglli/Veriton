@@ -10,6 +10,7 @@ Thin wrapper around `triton.compile` and raw `libcuda.so.1` (zero PyTorch depend
 
 import argparse
 import ctypes
+import math
 import os
 import re
 import struct
@@ -300,7 +301,10 @@ class CudaBuf:
 
 def _f32_to_bf16_rne(val: float) -> int:
   """Convert a Python float to IEEE-754 RNE 16-bit bfloat16 raw bits."""
-  u32 = struct.unpack("<I", struct.pack("<f", val))[0]
+  try:
+    u32 = struct.unpack("<I", struct.pack("<f", val))[0]
+  except OverflowError:
+    return 0xFF80 if math.copysign(1.0, val) < 0 else 0x7F80
   if (u32 & 0x7FFFFFFF) > 0x7F800000:
     return ((u32 >> 16) | 0x0040) & 0xFFFF
   return ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16) & 0xFFFF

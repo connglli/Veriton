@@ -95,18 +95,19 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::Dic
         size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
         uint64_t delta = static_cast<uint64_t>(cd - baseCd) * ptrStride;
         Z3Expr expected = tv.elems[baseF].val.bvadd(ctx.bvVal(delta, bw));
+        Z3Expr npSame = tv.elems[f].np.eq(tv.elems[baseF].np);
+        Z3Expr valOk = tv.elems[f].val.eq(expected);
         if (!isTargetUB) {
-          outConds.push_back(tv.elems[f].np.eq(tv.elems[baseF].np));
-          outConds.push_back(tv.elems[f].val.eq(expected));
+          outConds.push_back(npSame);
+          outConds.push_back(tv.elems[baseF].np.implies(valOk));
         } else {
-          outConds.push_back(
-              tv.elems[baseF].np.land(tv.elems[f].np).land(tv.elems[f].val.ne(expected)));
+          outConds.push_back(npSame.lnot().lor(tv.elems[baseF].np.land(valOk.lnot())));
         }
       }
       if (isIntOrPtr && div > 1 && (cd % cont) == 0 && !(skipScalarDiv && tv.numel() == 1)) {
         Z3Expr ok = isDivisibleBy(ctx, tv.elems[f].val, static_cast<uint64_t>(div));
         if (!isTargetUB)
-          outConds.push_back(ok);
+          outConds.push_back(tv.elems[f].np.implies(ok));
         else
           outConds.push_back(tv.elems[f].np.land(ok.lnot()));
       }
@@ -118,22 +119,20 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::Dic
               (tv.elems[baseF].anyZero && !tv.elems[baseF].anyZero->isFalse()))
             *nszSignObsOut = true;
         }
-        Z3Expr valEq = isFP8E4M3FN(tv.elemType)
-                           ? fp8E4M3FNEqual(ctx, tv.elems[f].val, tv.elems[baseF].val)
-                           : (mlir::isa<mlir::FloatType>(tv.elemType)
-                                  ? fpEqual(tv.elems[f].val, tv.elems[baseF].val)
-                                  : tv.elems[f].val.eq(tv.elems[baseF].val));
+        Z3Expr npSame = tv.elems[f].np.eq(tv.elems[baseF].np);
+        Z3Expr valEq =
+            isFP8E4M3FN(tv.elemType)
+                ? tv.elems[f].val.eq(tv.elems[baseF].val)
+                : (mlir::isa<mlir::FloatType>(tv.elemType)
+                       ? ((tv.elems[f].rawBits || tv.elems[baseF].rawBits)
+                              ? elemToBV(ctx, tv.elems[f]).eq(elemToBV(ctx, tv.elems[baseF]))
+                              : fpEqual(tv.elems[f].val, tv.elems[baseF].val))
+                       : tv.elems[f].val.eq(tv.elems[baseF].val));
         if (!isTargetUB) {
-          outConds.push_back(tv.elems[f].np.eq(tv.elems[baseF].np));
-          if (isFP8E4M3FN(tv.elemType)) {
-            outConds.push_back(tv.elems[f].val.eq(tv.elems[baseF].val));
-          } else {
-            outConds.push_back(valEq);
-            if (tv.elems[f].rawBits && tv.elems[baseF].rawBits)
-              outConds.push_back(tv.elems[f].rawBits->eq(*tv.elems[baseF].rawBits));
-          }
+          outConds.push_back(npSame);
+          outConds.push_back(tv.elems[baseF].np.implies(valEq));
         } else {
-          outConds.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(valEq.lnot()));
+          outConds.push_back(npSame.lnot().lor(tv.elems[baseF].np.land(valEq.lnot())));
         }
       }
     }

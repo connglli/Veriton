@@ -290,7 +290,12 @@ template <> struct OpSMT<triton::ExternElementwiseOp> {
       ec.st.errorMsg = "Unsupported extern_elementwise result sort";
       return false;
     }
-    auto uf = ec.st.shared().getUF(o.getSymbol().str(), dom, *rng);
+    std::string libName = o.getLibname().str();
+    std::string libPath = o.getLibpath().str();
+    std::string symName = o.getSymbol().str();
+    std::string ufKey = "extern:" + std::to_string(libName.size()) + ":" + libName + ":" +
+                        std::to_string(libPath.size()) + ":" + libPath + ":" + symName;
+    auto uf = ec.st.shared().getUF(ufKey, dom, *rng);
     auto outShape = getShapeVec(rty);
     size_t n = 0;
     if (!numelFromShapeChecked(outShape, n)) {
