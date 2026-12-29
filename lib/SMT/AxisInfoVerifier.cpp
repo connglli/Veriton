@@ -256,21 +256,28 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       }
     }
     if (!st.hitUnrollBound.isFalse() && !st.ub.isTrue()) {
-      Z3Solver boundSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
-      for (const auto &p : preconds)
-        if (!p.isTrue())
-          boundSolver.add(p);
-      if (!st.ub.isFalse())
-        boundSolver.add(st.ub.lnot());
-      boundSolver.add(st.hitUnrollBound.lnot());
-      ++stats.solverChecks;
-      if (boundSolver.check() != Z3_L_TRUE) {
-        Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
+      Z3Sort slotSort = ctx.bvSort(shared.mem.ptrBits - shared.mem.granShift);
+      Z3Expr allValid = ctx.constArray(slotSort, ctx.boolVal(true));
+      auto addBase = [&](Z3Solver &s) {
         for (const auto &p : preconds)
           if (!p.isTrue())
-            defSolver.add(p);
+            s.add(p);
+        s.add(shared.mem.validRead.eq(allValid));
+        s.add(shared.mem.validWrite.eq(allValid));
         if (!st.ub.isFalse())
-          defSolver.add(st.ub.lnot());
+          s.add(st.ub.lnot());
+      };
+      bool hasNonBound = false;
+      if (!st.hitUnrollBound.isTrue()) {
+        Z3Solver boundSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
+        addBase(boundSolver);
+        boundSolver.add(st.hitUnrollBound.lnot());
+        ++stats.solverChecks;
+        hasNonBound = (boundSolver.check() == Z3_L_TRUE);
+      }
+      if (!hasNonBound) {
+        Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
+        addBase(defSolver);
         ++stats.solverChecks;
         if (defSolver.check() != Z3_L_FALSE)
           return finish(VerifyStatus::Unknown,

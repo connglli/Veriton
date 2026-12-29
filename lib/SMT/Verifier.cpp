@@ -224,29 +224,36 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
 
   // Guard against vacuous proofs where every defined execution hits the unroll bound
   // (e.g., a static loop with trip count > --unroll or a CFG loop that never returns).
+  // Setting validRead/validWrite to all-true is equisatisfiable (they appear only
+  // with positive polarity in !srcSt.ub) and avoids bit-blasting large memory arrays.
   auto isVacuousUnrollBound = [&]() -> bool {
     if (srcSt.hitUnrollBound.isFalse() && tgtSt.hitUnrollBound.isFalse())
       return false;
     if (srcSt.ub.isTrue())
       return false;
-    Z3Solver boundSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
-    for (const auto &p : preconds)
-      if (!p.isTrue())
-        boundSolver.add(p);
-    if (!srcSt.ub.isFalse())
-      boundSolver.add(srcSt.ub.lnot());
-    if (!srcSt.hitUnrollBound.isFalse())
-      boundSolver.add(srcSt.hitUnrollBound.lnot());
-    if (!tgtSt.hitUnrollBound.isFalse())
-      boundSolver.add(tgtSt.hitUnrollBound.lnot());
-    if (boundSolver.check() == Z3_L_TRUE)
-      return false;
-    Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
-    for (const auto &p : preconds)
-      if (!p.isTrue())
-        defSolver.add(p);
-    if (!srcSt.ub.isFalse())
-      defSolver.add(srcSt.ub.lnot());
+    Z3Sort slotSort = ctx.bvSort(shared.mem.ptrBits - shared.mem.granShift);
+    Z3Expr allValid = ctx.constArray(slotSort, ctx.boolVal(true));
+    auto addBase = [&](Z3Solver &s) {
+      for (const auto &p : preconds)
+        if (!p.isTrue())
+          s.add(p);
+      s.add(shared.mem.validRead.eq(allValid));
+      s.add(shared.mem.validWrite.eq(allValid));
+      if (!srcSt.ub.isFalse())
+        s.add(srcSt.ub.lnot());
+    };
+    if (!srcSt.hitUnrollBound.isTrue() && !tgtSt.hitUnrollBound.isTrue()) {
+      Z3Solver boundSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
+      addBase(boundSolver);
+      if (!srcSt.hitUnrollBound.isFalse())
+        boundSolver.add(srcSt.hitUnrollBound.lnot());
+      if (!tgtSt.hitUnrollBound.isFalse())
+        boundSolver.add(tgtSt.hitUnrollBound.lnot());
+      if (boundSolver.check() == Z3_L_TRUE)
+        return false;
+    }
+    Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
+    addBase(defSolver);
     return defSolver.check() != Z3_L_FALSE;
   };
 
