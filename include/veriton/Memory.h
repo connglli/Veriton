@@ -165,10 +165,10 @@ struct GlobalMemEnv {
   Z3Expr initMemNp;  // Array(bv(ptrBits - granShift), bool)
   Z3Expr validRead;  // Array(bv(ptrBits - granShift), bool)
   Z3Expr validWrite; // Array(bv(ptrBits - granShift), bool)
-  std::map<std::pair<size_t, unsigned>, std::pair<Z3Expr, Z3Expr>> volatileReads;
+  std::map<unsigned, std::pair<Z3Expr, Z3Expr>> volatileReadArrs;
 
   explicit GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg = {});
-  Elem getVolatileRead(size_t seqIdx, mlir::Type elemTy);
+  Elem getVolatileRead(const Z3Expr &seqIdx, mlir::Type elemTy);
 };
 
 struct MemorySnapshot {
@@ -262,6 +262,8 @@ private:
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups_;
   std::vector<WrittenRange> writtenAddrs_;
   std::vector<VolatileEvent> volatileEvents_;
+  Z3Expr activeVolCount_;
+  bool allPriorVolTrue_ = true;
   std::vector<SlotStoreEntry> recentStores_;
   bool memHistoryComplete_ = true;
   bool hasReadInitMem_ = false;

@@ -111,23 +111,12 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
   validWrite = ctx.constVar("valid_write", ctx.arraySort(slotSort, bSort));
 }
 
-Elem GlobalMemEnv::getVolatileRead(size_t seqIdx, Type elemTy) {
+static Elem decodeVolatileRead(Z3Ctx &ctx, const Z3Expr &rawBV, const Z3Expr &np, Type elemTy,
+                               unsigned ptrBits, bool trackFPRawBits) {
   auto sortOpt = mlirScalarToZ3Sort(ctx, elemTy, ptrBits);
   assert(sortOpt.has_value());
   unsigned nbytes = mlirScalarByteWidth(elemTy);
   unsigned bw = mlirScalarBitWidth(elemTy);
-  auto key = std::make_pair(seqIdx, nbytes);
-  auto it = volatileReads.find(key);
-  Z3Expr rawBV, np;
-  if (it != volatileReads.end()) {
-    rawBV = it->second.first;
-    np = it->second.second;
-  } else {
-    std::string nm = "vol_read_" + std::to_string(seqIdx) + "_b" + std::to_string(nbytes);
-    rawBV = ctx.constVar(nm, ctx.bvSort(8 * nbytes));
-    np = allowPoisonInput ? ctx.constVar(nm + "_np", ctx.boolSort()) : ctx.boolVal(true);
-    volatileReads.emplace(key, std::make_pair(rawBV, np));
-  }
   if (sortOpt->isFP()) {
     Z3Expr bits = (bw < 8 * nbytes) ? rawBV.extract(bw - 1, 0) : rawBV;
     std::optional<Z3Expr> rb = trackFPRawBits ? std::optional<Z3Expr>(bits) : std::nullopt;
@@ -138,8 +127,26 @@ Elem GlobalMemEnv::getVolatileRead(size_t seqIdx, Type elemTy) {
   return Elem{v, np};
 }
 
+Elem GlobalMemEnv::getVolatileRead(const Z3Expr &seqIdx, Type elemTy) {
+  unsigned nbytes = mlirScalarByteWidth(elemTy);
+  auto it = volatileReadArrs.find(nbytes);
+  if (it == volatileReadArrs.end()) {
+    Z3Sort idxSort = ctx.bvSort(32);
+    std::string nm = "vol_read_b" + std::to_string(nbytes);
+    Z3Expr valArr = ctx.constVar(nm, ctx.arraySort(idxSort, ctx.bvSort(8 * nbytes)));
+    Z3Expr npArr = allowPoisonInput
+                       ? ctx.constVar(nm + "_np", ctx.arraySort(idxSort, ctx.boolSort()))
+                       : ctx.constArray(idxSort, ctx.boolVal(true));
+    it = volatileReadArrs.emplace(nbytes, std::make_pair(valArr, npArr)).first;
+  }
+  Z3Expr rawBV = it->second.first.select(seqIdx);
+  Z3Expr np = allowPoisonInput ? it->second.second.select(seqIdx) : ctx.boolVal(true);
+  return decodeVolatileRead(ctx, rawBV, np, elemTy, ptrBits, trackFPRawBits);
+}
+
 MemoryState::MemoryState(GlobalMemEnv &env)
-    : env_(env), mem_(env.initMem), memNp_(env.initMemNp), memNpAllTrue_(env.initMemNpAllTrue) {}
+    : env_(env), mem_(env.initMem), memNp_(env.initMemNp), memNpAllTrue_(env.initMemNpAllTrue),
+      activeVolCount_(env.ctx.bvVal(0, 32)) {}
 
 void MemoryState::recordUB(Z3Ctx &c, Z3Expr &ubOut, const Z3Expr &cond) {
   if (cond.isFalse())
@@ -317,21 +324,21 @@ Elem MemoryState::loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, Type el
     valids.push_back(env_.validRead.select(slot));
   }
   recordUB(ctx(), ubOut, active.land(ctx().mkAnd(valids).lnot()));
-  bool allPriorTrue = true;
-  for (const auto &ev : volatileEvents_) {
-    if (!ev.active.isTrue()) {
-      allPriorTrue = false;
-      break;
-    }
-  }
-  size_t maxIdx = volatileEvents_.size();
-  Elem res = env_.getVolatileRead(maxIdx, elemTy);
-  if (!allPriorTrue && maxIdx > 0) {
-    Z3Expr dynIdx = ctx().bvVal(0, 32);
-    for (const auto &ev : volatileEvents_)
-      dynIdx = dynIdx.bvadd(ctx().ite(ev.active, ctx().bvVal(1, 32), ctx().bvVal(0, 32)));
-    for (size_t k = maxIdx; k-- > 0;)
-      res = iteElem(ctx(), dynIdx.eq(ctx().bvVal(k, 32)), env_.getVolatileRead(k, elemTy), res);
+  Z3Expr curIdx = allPriorVolTrue_ ? ctx().bvVal(static_cast<uint64_t>(volatileEvents_.size()), 32)
+                                   : activeVolCount_;
+  Elem res = env_.getVolatileRead(curIdx, elemTy);
+  if (active.isTrue()) {
+    if (allPriorVolTrue_)
+      activeVolCount_ = ctx().bvVal(static_cast<uint64_t>(volatileEvents_.size() + 1), 32);
+    else
+      activeVolCount_ = activeVolCount_.bvadd(ctx().bvVal(1, 32));
+  } else {
+    Z3Expr step = ctx().ite(active, ctx().bvVal(1, 32), ctx().bvVal(0, 32));
+    if (allPriorVolTrue_ && volatileEvents_.empty())
+      activeVolCount_ = step;
+    else
+      activeVolCount_ = curIdx.bvadd(step);
+    allPriorVolTrue_ = false;
   }
   volatileEvents_.push_back(VolatileEvent{active, addr, nbytes});
   return res;
@@ -472,8 +479,17 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
         break;
       }
   }
+  bool alignedMasks = (volatileEvents_.size() == tgt.volatileEvents_.size());
+  if (alignedMasks) {
+    for (size_t i = 0; i < volatileEvents_.size(); ++i) {
+      if (volatileEvents_[i].active.raw() != tgt.volatileEvents_[i].active.raw()) {
+        alignedMasks = false;
+        break;
+      }
+    }
+  }
   size_t maxN = std::max(volatileEvents_.size(), tgt.volatileEvents_.size());
-  if (allTrue) {
+  if (allTrue || alignedMasks) {
     std::vector<Z3Expr> viols;
     viols.reserve(maxN);
     for (size_t i = 0; i < maxN; ++i) {
@@ -484,41 +500,40 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
       } else {
         const auto &s = volatileEvents_[i];
         const auto &t = tgt.volatileEvents_[i];
-        Z3Expr detDiff = (s.nbytes != t.nbytes) ? s.active : s.active.land(s.addr.ne(t.addr));
-        viols.push_back(detDiff);
+        if (s.nbytes != t.nbytes)
+          viols.push_back(s.active);
+        else if (s.addr.raw() != t.addr.raw())
+          viols.push_back(s.active.land(s.addr.ne(t.addr)));
       }
     }
     return ctx().mkOr(viols);
   }
 
-  // Compact active volatile accesses into dynamic-order trace slots so dead or
-  // mutually-exclusive branch volatile loads do not desynchronize indices.
-  auto compactTrace = [&](const std::vector<VolatileEvent> &evs, Z3Expr &cntOut,
-                          std::vector<Z3Expr> &addrsOut, std::vector<Z3Expr> &bytesOut) {
+  // Compact active volatile accesses via a symbolic probe index in O(N) pure BV
+  // so dead or mutually-exclusive branch volatile loads do not desynchronize
+  // trace indices and wide masked loads avoid quadratic ITE matrices or arrays.
+  auto replayAtProbe = [&](const std::vector<VolatileEvent> &evs, const Z3Expr &probe,
+                           Z3Expr &cntOut, Z3Expr &addrAtProbe, Z3Expr &bytesAtProbe) {
     cntOut = ctx().bvVal(0, 32);
-    addrsOut.assign(maxN, ctx().bvVal(0, env_.ptrBits));
-    bytesOut.assign(maxN, ctx().bvVal(0, 32));
+    addrAtProbe = ctx().bvVal(0, env_.ptrBits);
+    bytesAtProbe = ctx().bvVal(0, 32);
     for (const auto &ev : evs) {
-      for (size_t k = 0; k < maxN; ++k) {
-        Z3Expr hit = ev.active.land(cntOut.eq(ctx().bvVal(k, 32)));
-        addrsOut[k] = ctx().ite(hit, ev.addr, addrsOut[k]);
-        bytesOut[k] = ctx().ite(hit, ctx().bvVal(ev.nbytes, 32), bytesOut[k]);
-      }
-      cntOut = cntOut.bvadd(ctx().ite(ev.active, ctx().bvVal(1, 32), ctx().bvVal(0, 32)));
+      if (ev.active.isFalse())
+        continue;
+      Z3Expr hit = ev.active.land(cntOut.eq(probe));
+      addrAtProbe = ctx().ite(hit, ev.addr, addrAtProbe);
+      bytesAtProbe = ctx().ite(hit, ctx().bvVal(ev.nbytes, 32), bytesAtProbe);
+      cntOut = cntOut.bvadd(ev.active.isTrue()
+                                ? ctx().bvVal(1, 32)
+                                : ctx().ite(ev.active, ctx().bvVal(1, 32), ctx().bvVal(0, 32)));
     }
   };
-  Z3Expr sCnt, tCnt;
-  std::vector<Z3Expr> sAddrs, tAddrs, sBytes, tBytes;
-  compactTrace(volatileEvents_, sCnt, sAddrs, sBytes);
-  compactTrace(tgt.volatileEvents_, tCnt, tAddrs, tBytes);
-  std::vector<Z3Expr> viols;
-  viols.reserve(maxN + 1);
-  viols.push_back(sCnt.ne(tCnt));
-  for (size_t k = 0; k < maxN; ++k) {
-    Z3Expr activeK = ctx().bvVal(k, 32).bvult(sCnt);
-    viols.push_back(activeK.land(sAddrs[k].ne(tAddrs[k]).lor(sBytes[k].ne(tBytes[k]))));
-  }
-  return ctx().mkOr(viols);
+  Z3Expr probe = ctx().constVar("vol_probe_idx", ctx().bvSort(32));
+  Z3Expr sCnt, sAddr, sBytes, tCnt, tAddr, tBytes;
+  replayAtProbe(volatileEvents_, probe, sCnt, sAddr, sBytes);
+  replayAtProbe(tgt.volatileEvents_, probe, tCnt, tAddr, tBytes);
+  Z3Expr activeK = probe.bvult(sCnt);
+  return sCnt.ne(tCnt).lor(activeK.land(sAddr.ne(tAddr).lor(sBytes.ne(tBytes))));
 }
 
 // ---- Control-flow snapshot / restore / conditional merge ----

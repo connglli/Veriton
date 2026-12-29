@@ -122,9 +122,31 @@ template <> struct OpSMT<triton::GatherOp> {
     int64_t axisLen = src.shape[axis];
     TensorVal out{dstShape, src.elemType, {}};
     llvm::SmallVector<int64_t, 4> dc;
-    for (size_t df = 0; df < numelFromShape(dstShape); ++df) {
+    size_t dstN = numelFromShape(dstShape);
+    std::unordered_map<std::vector<Z3_ast>, Elem, AstVecHash> gatherCache;
+    std::vector<Z3_ast> gKey;
+    if (dstN > 1)
+      gKey.reserve(static_cast<size_t>(2 + 4 * axisLen));
+    for (size_t df = 0; df < dstN; ++df) {
       coordsFromFlat(df, dstShape, dc);
       const Elem &ei = idx.elems[df];
+      if (dstN > 1) {
+        gKey.clear();
+        gKey.push_back(ei.val.raw());
+        gKey.push_back(ei.np.raw());
+        for (int64_t k = 0; k < axisLen; ++k) {
+          dc[axis] = k;
+          const Elem &se = src.elems[flatFromCoords(dc, src.shape)];
+          gKey.push_back(se.val.raw());
+          gKey.push_back(se.np.raw());
+          gKey.push_back(se.rawBits ? se.rawBits->raw() : nullptr);
+          gKey.push_back(se.anyZero ? se.anyZero->raw() : nullptr);
+        }
+        if (auto it = gatherCache.find(gKey); it != gatherCache.end()) {
+          out.elems.push_back(it->second);
+          continue;
+        }
+      }
       unsigned ibw = ei.val.bvSize();
       unsigned cmpBW = std::max(ibw, 64u);
       Z3Expr idxW = (ibw < cmpBW) ? ei.val.sext(cmpBW - ibw) : ei.val;
@@ -137,6 +159,8 @@ template <> struct OpSMT<triton::GatherOp> {
                       src.elems[flatFromCoords(dc, src.shape)], cur);
       }
       cur.np = ei.np.land(inRng).land(cur.np);
+      if (dstN > 1)
+        gatherCache.emplace(gKey, cur);
       out.elems.push_back(std::move(cur));
     }
     ec.setRes(*o, 0, std::move(out));

@@ -31,6 +31,15 @@ static bool isMemoryFreeRegion(Region &r) {
   return pure;
 }
 
+static void eraseBlockVals(llvm::DenseMap<Value, SymVal> &env, Block &blk) {
+  for (BlockArgument arg : blk.getArguments())
+    env.erase(arg);
+  blk.walk([&](Operation *op) {
+    for (Value res : op->getResults())
+      env.erase(res);
+  });
+}
+
 } // namespace
 
 template <> struct OpSMT<triton::DotOp> {
@@ -211,17 +220,19 @@ template <> struct OpSMT<triton::ReduceOp> {
       for (int64_t k = 1; k < axisLen; ++k) {
         sc[axis] = k;
         size_t fk = flatFromCoords(sc, srcShape);
-        llvm::DenseMap<Value, SymVal> subEnv = ec.env;
         for (size_t r = 0; r < nIn; ++r) {
-          subEnv[comb.getArgument(r)] = accs[r];
-          subEnv[comb.getArgument(nIn + r)] =
+          ec.env[comb.getArgument(r)] = accs[r];
+          ec.env[comb.getArgument(nIn + r)] =
               TensorVal{{}, srcs[r]->elemType, {srcs[r]->elems[fk]}};
         }
         std::vector<SymVal> nextAccs;
-        if (!ec.execBlock(comb, subEnv, ec.pathCond, nextAccs, ec.recorded))
+        if (!ec.execBlock(comb, ec.env, ec.pathCond, nextAccs, ec.recorded)) {
+          eraseBlockVals(ec.env, comb);
           return false;
+        }
         accs = std::move(nextAccs);
       }
+      eraseBlockVals(ec.env, comb);
       std::vector<Elem> resSlice;
       resSlice.reserve(nIn);
       for (size_t r = 0; r < nIn; ++r) {
@@ -308,14 +319,15 @@ template <> struct OpSMT<triton::ScanOp> {
         if (step == 0) {
           accs = std::move(cur);
         } else {
-          llvm::DenseMap<Value, SymVal> subEnv = ec.env;
           for (size_t r = 0; r < nIn; ++r) {
-            subEnv[comb.getArgument(r)] = accs[r];
-            subEnv[comb.getArgument(nIn + r)] = cur[r];
+            ec.env[comb.getArgument(r)] = accs[r];
+            ec.env[comb.getArgument(nIn + r)] = cur[r];
           }
           std::vector<SymVal> nextAccs;
-          if (!ec.execBlock(comb, subEnv, ec.pathCond, nextAccs, ec.recorded))
+          if (!ec.execBlock(comb, ec.env, ec.pathCond, nextAccs, ec.recorded)) {
+            eraseBlockVals(ec.env, comb);
             return false;
+          }
           accs = std::move(nextAccs);
         }
         for (size_t r = 0; r < nIn; ++r) {
@@ -325,6 +337,7 @@ template <> struct OpSMT<triton::ScanOp> {
             lineOut[r].push_back(re);
         }
       }
+      eraseBlockVals(ec.env, comb);
       if (canMemo)
         scanCache.emplace(sliceKey, std::move(lineOut));
     }
