@@ -11,7 +11,9 @@ template <> struct OpEval<triton::DotOp> {
     const auto &a = std::get<CTensor>(ec.env[o.getA()]);
     const auto &b = std::get<CTensor>(ec.env[o.getB()]);
     const auto &c = std::get<CTensor>(ec.env[o.getC()]);
-    if (o.getInputPrecision() != triton::InputPrecision::IEEE)
+    // Per Triton's DotOp spec, inputPrecision only applies to f32 inputs.
+    if (o.getInputPrecision() != triton::InputPrecision::IEEE &&
+        (a.elemTy.isF32() || b.elemTy.isF32()))
       ec.st.approxHit = true;
     int64_t batch = 1, M = 0, K = 0, N = 0;
     if (a.shape.size() == 2) {

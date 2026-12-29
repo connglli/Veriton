@@ -86,7 +86,7 @@ To avoid false positives, Veriton reports `UNKNOWN` or `VERITON_ERROR` / `EVAL_U
   - Fast-math flags `reassoc`, `arcp`, `afn`, `contract`
   - Sign-observable `fastmath<nsz>` consumers (`divf`, `copysign`, `bitcast`, memory stores, `clampf`, and downstream `addf`/`subf`/`remf`/`fma` on `nsz` values)
   - Impure `tt.extern_elementwise` (`pure = false`)
-  - Non-IEEE `tt.dot` precisions (`tf32`, `tf32x3`, `bf16x3`)
+  - Non-IEEE `tt.dot` precisions on `f32` inputs (`tf32`, `tf32x3`, `bf16x3`, `bf16x6`)
   - `tt.reshape` with `allow_reorder = true`
   - Non-uniform `ttng.tc_gen5_mma` with `M * N * K > 2048` (uniform/splat rows & cols use exact CSE with zero approximation regardless of size)
 - **Unsupported types & operands**:
