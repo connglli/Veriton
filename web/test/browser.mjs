@@ -170,12 +170,19 @@ try {
 
   await cdp.send("Page.navigate", { url });
   const domDeadline = Date.now() + 15000;
+  let domReady = false;
   while (Date.now() < domDeadline) {
     const ready = await cdp.eval(
-      `Boolean(document.getElementById('run') && (document.getElementById('examples')?.options.length || 0) > 0)`,
+      `Boolean(document.getElementById('run') && (document.getElementById('examples')?.options.length || 0) > 1)`,
     );
-    if (ready) break;
+    if (ready) {
+      domReady = true;
+      break;
+    }
     await sleep(100);
+  }
+  if (!domReady) {
+    throw new Error("Timed out waiting for app.js to populate #examples");
   }
 
   // 1. Default example: verified tensor add commutativity
