@@ -328,8 +328,43 @@ def _parse_scalar_val(raw: str, dt, tag: str):
   return v
 
 
+def _parse_float_bits_array(tokens: list, dt):
+  """Parse float buffer tokens preserving exact raw bit patterns (including sNaN) for hex literals."""
+  np = _np()
+  uint_map = {2: np.uint16, 4: np.uint32, 8: np.uint64}
+  uint_dt = uint_map[dt.itemsize]
+  mask = (1 << (dt.itemsize * 8)) - 1
+  raw_u = np.empty(len(tokens), dtype=uint_dt)
+  for i, raw in enumerate(tokens):
+    s = raw.strip()
+    if s.lower().startswith(("0x", "#x")):
+      raw_u[i] = int(s[2:], 16) & mask
+    else:
+      raw_u[i] = np.array([float(s)], dtype=dt).view(uint_dt)[0]
+  return raw_u.view(dt)
+
+
+def _is_single_float_literal(rest: str) -> bool:
+  s = rest.strip().lower()
+  if not s:
+    return False
+  if s.startswith(("0x", "#x", "-0x", "+0x")):
+    return True
+  if s in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+    return True
+  return "." in s or "e" in s or s.startswith(("-", "+"))
+
+
+def _parse_buf_tokens(tokens: list, dt, tag: str):
+  np = _np()
+  if tag == "float":
+    return _parse_float_bits_array(tokens, dt)
+  vals = [_parse_scalar_val(x, dt, tag) for x in tokens]
+  return np.array(vals, dtype=dt)
+
+
 def parse_all_args(raw_args: list):
-  """Parse --arg entries into {idx: (val_or_ndarray, kind, eval_arg_str, eval_base)}."""
+  """Parse --arg entries into {idx: (val_or_ndarray, kind, eval_arg_str, eval_base, dt_name)}."""
   np = _np()
   parsed_raw = {}
   for raw in raw_args:
@@ -374,14 +409,12 @@ def parse_all_args(raw_args: list):
         if not inner:
           arr = np.zeros(0, dtype=dt)
         else:
-          vals = [_parse_scalar_val(x, dt, tag) for x in inner.split(",")]
-          arr = np.array(vals, dtype=dt)
+          arr = _parse_buf_tokens(inner.split(","), dt, tag)
       elif "," in rest:
-        vals = [_parse_scalar_val(x, dt, tag) for x in rest.split(",")]
-        arr = np.array(vals, dtype=dt)
+        arr = _parse_buf_tokens(rest.split(","), dt, tag)
       else:
-        if tag == "float" and ("." in rest or "e" in rest.lower()):
-          arr = np.array([_parse_scalar_val(rest, dt, tag)], dtype=dt)
+        if tag == "float" and _is_single_float_literal(rest):
+          arr = _parse_buf_tokens([rest], dt, tag)
         else:
           n = int(rest, 0)
           if n < 0:
@@ -396,7 +429,8 @@ def parse_all_args(raw_args: list):
       dt_name, raw_val = parts
       dt, tag = _dtype_info(dt_name)
       val = _parse_scalar_val(raw_val, dt, tag)
-      arg_specs[idx] = (val, "scalar", raw_val, None, dt_name)
+      eval_arg = str(val) if tag == "bool" else raw_val
+      arg_specs[idx] = (val, "scalar", eval_arg, None, dt_name)
   return arg_specs
 
 
@@ -419,14 +453,14 @@ def compile_ir(path: str, profile: str, stage: str, num_warps: int, num_stages: 
   ext = os.path.splitext(path)[1]
   tmp_path = None
   src_path = path
-  if ext not in (".ttir", ".ttgir", ".llir", ".ptx"):
-    with open(path) as f:
-      txt = f.read()
-    with tempfile.NamedTemporaryFile("w", suffix=f".{stage}", delete=False) as tf:
-      tf.write(txt)
-      tmp_path = tf.name
-    src_path = tmp_path
   try:
+    if ext not in (".ttir", ".ttgir", ".llir", ".ptx"):
+      with open(path) as f:
+        txt = f.read()
+      with tempfile.NamedTemporaryFile("w", suffix=f".{stage}", delete=False) as tf:
+        tmp_path = tf.name
+        tf.write(txt)
+      src_path = tmp_path
     return triton.compile(
       src_path, target=target, options={"num_warps": num_warps, "num_stages": num_stages}
     )
@@ -438,6 +472,13 @@ def compile_ir(path: str, profile: str, stage: str, num_warps: int, num_stages: 
 def execute_ir(
   path: str, arg_specs: dict, grid: tuple, profile: str, stage: str, num_warps: int, num_stages: int
 ):
+  if profile != "auto":
+    if profile not in PROFILES:
+      raise ValueError(f"Unknown profile {profile!r}; choose from: auto, {', '.join(PROFILES)}")
+    if PROFILES[profile][0] != "cuda":
+      raise ValueError(
+        f"Cannot execute non-CUDA profile {profile!r} on CUDA GPU; pass --compile-only"
+      )
   compiled = compile_ir(path, profile, stage, num_warps, num_stages)
   ordered_idxs = sorted(arg_specs.keys())
   runtime_args = []
@@ -452,12 +493,18 @@ def execute_ir(
       runtime_args.append(val)
   compiled[grid](*runtime_args)
   CudaBuf.sync()
-  return {idx: (cb.numpy(), base) for idx, (cb, base) in bufs.items()}
+  return {idx: (cb.numpy(), base) for idx, (cb, base) in bufs.items()}, getattr(
+    compiled, "name", ""
+  )
 
 
-def compare_with_eval(eval_bin: str, path: str, arg_specs: dict, gpu_bufs: dict) -> int:
-  """Return 0 on bit-exact match (with IEEE NaN equivalence on floats), 1 on mismatch, 2 on eval error."""
+def compare_with_eval(
+  eval_bin: str, path: str, arg_specs: dict, gpu_bufs: dict, func_name: str = ""
+) -> int:
+  """Return 0 on bit-exact match (with IEEE NaN equivalence on written floats), 1 on mismatch, 2 on eval error."""
   cmd = [eval_bin, "--eval", "--dump-mem"]
+  if func_name:
+    cmd.append(f"--func={func_name}")
   for idx in sorted(arg_specs.keys()):
     val, kind, eval_arg, base, dt_name = arg_specs[idx]
     cmd.append(f"--arg={idx}={eval_arg}")
@@ -506,9 +553,8 @@ def compare_with_eval(eval_bin: str, path: str, arg_specs: dict, gpu_bufs: dict)
           mismatches += 1
         else:
           eval_raw = int.from_bytes(eval_elem, "little")
-          if gpu_raw != eval_raw and not (
-            _is_nan_bits(gpu_raw, dt_name) and _is_nan_bits(eval_raw, dt_name)
-          ):
+          nan_equiv = written and _is_nan_bits(gpu_raw, dt_name) and _is_nan_bits(eval_raw, dt_name)
+          if gpu_raw != eval_raw and not nan_equiv:
             tag = "MISMATCH " if written else "MISMATCH unwritten "
             print(
               f"{tag}buf[{idx}]+{off} (0x{base + off:x}): gpu=0x{gpu_raw:x} eval=0x{eval_raw:x}"
@@ -557,6 +603,7 @@ def _run(ns, ap) -> int:
     if det is None:
       return 1
     try:
+      _np()
       _import_triton()
     except Exception:
       return 1
@@ -583,11 +630,13 @@ def _run(ns, ap) -> int:
     raise ValueError("expected exactly 1 input IR file (use --diff for 2 files)")
 
   grid = parse_grid(ns.grid)
+  if ns.compare_eval and grid != (1, 1, 1):
+    raise ValueError("--compare-eval only supports single-CTA --grid=1,1,1")
   arg_specs = parse_all_args(ns.arg)
 
   if ns.diff:
     try:
-      b0 = execute_ir(
+      b0, _ = execute_ir(
         ns.inputs[0], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages
       )
       err0 = None
@@ -597,7 +646,7 @@ def _run(ns, ap) -> int:
       print(f"GPU_PRE_ERROR: pre={err0}", file=sys.stderr)
       return 2
     try:
-      b1 = execute_ir(
+      b1, _ = execute_ir(
         ns.inputs[1], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages
       )
     except CudaRuntimeError as err1:
@@ -615,14 +664,14 @@ def _run(ns, ap) -> int:
       print("GPU_MATCH: all output buffers identical")
     return 1 if diff else 0
 
-  bufs = execute_ir(
+  bufs, kernel_name = execute_ir(
     ns.inputs[0], arg_specs, grid, ns.profile, ns.stage, ns.num_warps, ns.num_stages
   )
   for idx in sorted(bufs.keys()):
     print(f"buf[{idx}] = {bufs[idx][0].tolist()}")
 
   if ns.compare_eval:
-    rc = compare_with_eval(ns.compare_eval, ns.inputs[0], arg_specs, bufs)
+    rc = compare_with_eval(ns.compare_eval, ns.inputs[0], arg_specs, bufs, kernel_name)
     if rc == 0:
       print("ORACLE_MATCH: GPU output matches veriton-eval bit-for-bit")
     return rc

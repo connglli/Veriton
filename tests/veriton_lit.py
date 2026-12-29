@@ -121,9 +121,9 @@ def _extract_cex_args(output):
 def _split_top_level_commas(s):
   parts, cur, depth = [], [], 0
   for ch in s:
-    if ch == "(":
+    if ch in "([{":
       depth += 1
-    elif ch == ")":
+    elif ch in ")]}":
       depth -= 1
     if ch == "," and depth == 0:
       parts.append("".join(cur).strip())
@@ -187,6 +187,10 @@ def _canonical_equal(a, b):
     return len(a[1]) == len(b[1]) and all(
       _canonical_equal(x, y) for x, y in zip(a[1], b[1], strict=True)
     )
+  if a[0] == "struct" and b[0] == "struct":
+    return len(a[1]) == len(b[1]) and all(
+      ka == kb and _canonical_equal(va, vb) for (ka, va), (kb, vb) in zip(a[1], b[1], strict=True)
+    )
   if a[0] == "nan" and b[0] == "nan":
     return True
   # f8E4M3FN is printed as bv(8) (#x7f / #xff) in veriton-exec and `NaN (0x7f)` in veriton-eval.
@@ -202,6 +206,14 @@ def _canonical_value(s):
   if s.startswith("[") and s.endswith("]"):
     elems = [_canonical_atom(p) for p in _split_top_level_commas(s[1:-1]) if p and p != "..."]
     return ("vec", tuple(elems))
+  if s.startswith("{") and s.endswith("}"):
+    fields = []
+    for part in _split_top_level_commas(s[1:-1]):
+      if "=" not in part:
+        return ("raw", s)
+      k, v = part.split("=", 1)
+      fields.append((k.strip(), _canonical_value(v.strip())))
+    return ("struct", tuple(fields))
   return _canonical_atom(s)
 
 
@@ -296,9 +308,19 @@ class VeritonTestFormat(lit.formats.ShTest):
 
   def _crosscheck_exec_with_eval(self, path, dirs, exec_out):
     base_args = ["--eval"]
-    for a in dirs["test_args"]:
+    for i, a in enumerate(dirs["test_args"]):
       if a.startswith("--unroll="):
         base_args.append(f"--unroll={int(a.split('=', 1)[1]) + 4}")
+      elif a == "--unroll" and i + 1 < len(dirs["test_args"]):
+        base_args.append(f"--unroll={int(dirs['test_args'][i + 1]) + 4}")
+      elif a == "--cex-full":
+        base_args.append("--cex-full")
+
+    def run_eval(cmd):
+      try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15), None
+      except subprocess.TimeoutExpired:
+        return None, f"veriton-eval timed out during cross-check: {' '.join(cmd)}"
 
     for fn_info in _parse_exec_models(exec_out):
       fn = fn_info["func"]
@@ -306,7 +328,9 @@ class VeritonTestFormat(lit.formats.ShTest):
       if fn_info["defined"] is not None:
         m = fn_info["defined"]
         cmd = [self.veriton_eval] + base_args + [f"--func={fn}"] + m["args"] + [path]
-        ep = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        ep, terr = run_eval(cmd)
+        if terr is not None:
+          return terr
         eout = ep.stdout + ("\n" + ep.stderr if ep.stderr else "")
         outcome, erets, _ = _parse_eval_single_output(eout)
         if ep.returncode != 0 or outcome != "OK":
@@ -335,7 +359,9 @@ class VeritonTestFormat(lit.formats.ShTest):
       if fn_info["ub"] is not None:
         m = fn_info["ub"]
         cmd = [self.veriton_eval] + base_args + [f"--func={fn}"] + m["args"] + [path]
-        ep = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        ep, terr = run_eval(cmd)
+        if terr is not None:
+          return terr
         eout = ep.stdout + ("\n" + ep.stderr if ep.stderr else "")
         outcome, _, _ = _parse_eval_single_output(eout)
         if ep.returncode != 1 or not (outcome and outcome.startswith("UB")):
@@ -349,7 +375,9 @@ class VeritonTestFormat(lit.formats.ShTest):
       if fn_info["poison"] is not None:
         m = fn_info["poison"]
         cmd = [self.veriton_eval] + base_args + [f"--func={fn}"] + m["args"] + [path]
-        ep = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        ep, terr = run_eval(cmd)
+        if terr is not None:
+          return terr
         eout = ep.stdout + ("\n" + ep.stderr if ep.stderr else "")
         outcome, erets, ret_poison = _parse_eval_single_output(eout)
         if ep.returncode != 0 or outcome != "OK" or ret_poison != "yes":
@@ -360,9 +388,12 @@ class VeritonTestFormat(lit.formats.ShTest):
             f"got exit={ep.returncode}, outcome={outcome!r}, poison={ret_poison!r}\nOutput:\n{eout}"
           )
         for ridx, z3_val in m["rets"].items():
-          if ridx in erets and not _canonical_equal(
-            _canonical_value(z3_val), _canonical_value(erets[ridx])
-          ):
+          if ridx not in erets:
+            return (
+              f"veriton-exec <-> veriton-eval missing poison ret_{ridx} on @{fn}\n"
+              f"Command: {' '.join(cmd)}\nOutput:\n{eout}"
+            )
+          if not _canonical_equal(_canonical_value(z3_val), _canonical_value(erets[ridx])):
             return (
               f"veriton-exec <-> veriton-eval poison return mismatch on @{fn} ret_{ridx}!\n"
               f"Command: {' '.join(cmd)}\n"
@@ -401,6 +432,11 @@ class VeritonTestFormat(lit.formats.ShTest):
             lit.Test.FAIL,
             f"Command: {' '.join(cmd)}\nFound forbidden CHECK-NOT substring: {cnot!r}\nOutput:\n{out}",
           )
+      if proc.returncode not in (0, 1):
+        return (
+          lit.Test.FAIL,
+          f"Command: {' '.join(cmd)}\nUnexpected exit code {proc.returncode}\nOutput:\n{out}",
+        )
       if not dirs["checks"] and not dirs["check_nots"] and proc.returncode != 0:
         return (
           lit.Test.FAIL,
@@ -459,7 +495,14 @@ class VeritonTestFormat(lit.formats.ShTest):
           f"Expected exit=1 and ERROR substring: {dirs['expected_error']!r}\n"
           f"Actual exit={proc.returncode}\nOutput:\n{out}",
         )
-    elif not dirs["checks"] and not dirs["check_nots"]:
+    elif any("UNKNOWN:" in c or "VERITON_ERROR:" in c for c in dirs["checks"]):
+      if proc.returncode != 2:
+        return (
+          lit.Test.FAIL,
+          f"Command: {' '.join(cmd)}\nExpected exit=2 for UNKNOWN/VERITON_ERROR check\n"
+          f"Actual exit={proc.returncode}\nOutput:\n{out}",
+        )
+    else:
       expect_ok = (
         "All checked AxisInfo facts are sound!"
         if dirs["check_axis"]
@@ -483,9 +526,21 @@ class VeritonTestFormat(lit.formats.ShTest):
     # Optional concrete counterexample cross-check via veriton-eval
     if dirs["expected_eval"] is not None:
       eval_cmd = [self.veriton_eval]
-      for a in dirs["test_args"]:
+      ta = dirs["test_args"]
+      i = 0
+      while i < len(ta):
+        a = ta[i]
         if a.startswith("--unroll="):
           eval_cmd.append(f"--unroll={int(a.split('=', 1)[1]) + 4}")
+        elif a == "--unroll" and i + 1 < len(ta):
+          eval_cmd.append(f"--unroll={int(ta[i + 1]) + 4}")
+          i += 1
+        elif a.startswith(("--src-unroll=", "--tgt-unroll=", "--func=")):
+          eval_cmd.append(a)
+        elif a in ("--src-unroll", "--tgt-unroll", "--func") and i + 1 < len(ta):
+          eval_cmd.extend([a, ta[i + 1]])
+          i += 1
+        i += 1
       if dirs["check_axis"]:
         eval_cmd.append("--check-axis-info")
       elif dirs["passes"]:
@@ -497,7 +552,10 @@ class VeritonTestFormat(lit.formats.ShTest):
         eval_cmd.extend([path, path])
       else:
         eval_cmd.append(path)
-      ep = subprocess.run(eval_cmd, capture_output=True, text=True, timeout=15)
+      try:
+        ep = subprocess.run(eval_cmd, capture_output=True, text=True, timeout=15)
+      except subprocess.TimeoutExpired:
+        return lit.Test.FAIL, f"veriton-eval timed out running: {' '.join(eval_cmd)}"
       eout = ep.stdout + ("\n" + ep.stderr if ep.stderr else "")
       if dirs["expected_eval"] not in eout:
         return (

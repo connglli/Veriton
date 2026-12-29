@@ -20,7 +20,12 @@ fi
 
 HAS_PATH=0
 AFTER_DD=0
+SKIP_NEXT=0
 for arg in "$@"; do
+  if [[ "${SKIP_NEXT}" -eq 1 ]]; then
+    SKIP_NEXT=0
+    continue
+  fi
   if [[ "${AFTER_DD}" -eq 1 ]]; then
     HAS_PATH=1
     break
@@ -29,6 +34,13 @@ for arg in "$@"; do
     AFTER_DD=1
     continue
   fi
+  case "${arg}" in
+    -j | --workers | -D | --param | -o | --output | --filter | --filter-out | \
+      --xunit-xml-output | --timeout | --max-failures | --max-time | --order | --path)
+      SKIP_NEXT=1
+      continue
+      ;;
+  esac
   if [[ "${arg}" != -* && -e "${arg}" ]]; then
     HAS_PATH=1
     break

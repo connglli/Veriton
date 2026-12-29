@@ -1,6 +1,7 @@
 """LLVM lit configuration for Veriton (portable, zero hardcoded machine paths)."""
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -36,12 +37,14 @@ config.excludes = ["lit.cfg.py", "veriton_lit.py", "run_tests.sh"]
 config.test_source_root = tests_dir
 config.test_exec_root = os.path.join(build_dir, "test-output")
 
-config.substitutions.append(("%veriton-tv", veriton_tv))
-config.substitutions.append(("%veriton-exec", veriton_exec))
-config.substitutions.append(("%veriton-eval", veriton_eval))
-config.substitutions.append(("%triton-exec", f"{sys.executable} {triton_exec_bin}"))
+config.substitutions.append(("%veriton-tv", shlex.quote(veriton_tv)))
+config.substitutions.append(("%veriton-exec", shlex.quote(veriton_exec)))
+config.substitutions.append(("%veriton-eval", shlex.quote(veriton_eval)))
+config.substitutions.append(
+  ("%triton-exec", f"{shlex.quote(sys.executable)} {shlex.quote(triton_exec_bin)}")
+)
 if filecheck:
-  config.substitutions.append(("%FileCheck", filecheck))
+  config.substitutions.append(("%FileCheck", shlex.quote(filecheck)))
   config.available_features.add("filecheck")
 
 # Probe optional Triton Python & CUDA GPU availability for oracle tests.
@@ -52,7 +55,7 @@ try:
       cwd=repo_root,
       stdout=subprocess.DEVNULL,
       stderr=subprocess.DEVNULL,
-      timeout=5,
+      timeout=15,
     ).returncode
     == 0
   )
@@ -67,7 +70,7 @@ if _triton_ok:
         cwd=repo_root,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=5,
+        timeout=15,
       ).returncode
       == 0
     )
