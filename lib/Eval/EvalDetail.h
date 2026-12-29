@@ -197,25 +197,26 @@ struct EvalContext {
         out.elems.push_back({true, 0});
         continue;
       }
+      // Per MLIR ArithOps.td and LLVM/Alive2 semantics for minnum/maxnum/minimum/maximum,
+      // fastmath<nsz> only makes the result sign nondeterministic when both operands are
+      // zero and can have opposite signs; same-sign or single-zero inputs retain their sign.
       bool az = false;
       if (fr.isZero()) {
-        if (hasNsz) {
-          az = true;
-        } else {
-          bool aZ = fa.isZero(), bZ = fb.isZero();
-          bool azA = a.elems[i].anyZero, azB = b.elems[i].anyZero;
-          if (aZ && bZ) {
-            bool aCanPos = azA || !fa.isNegative(), aCanNeg = azA || fa.isNegative();
-            bool bCanPos = azB || !fb.isNegative(), bCanNeg = azB || fb.isNegative();
-            if (isMin)
-              az = (aCanPos && bCanPos) && (aCanNeg || bCanNeg);
-            else
-              az = (aCanPos || bCanPos) && (aCanNeg && bCanNeg);
-          } else if (aZ) {
-            az = azA;
-          } else if (bZ) {
-            az = azB;
-          }
+        bool aZ = fa.isZero(), bZ = fb.isZero();
+        bool azA = a.elems[i].anyZero, azB = b.elems[i].anyZero;
+        if (aZ && bZ) {
+          bool aCanPos = azA || !fa.isNegative(), aCanNeg = azA || fa.isNegative();
+          bool bCanPos = azB || !fb.isNegative(), bCanNeg = azB || fb.isNegative();
+          if (hasNsz)
+            az = (aCanPos || bCanPos) && (aCanNeg || bCanNeg);
+          else if (isMin)
+            az = (aCanPos && bCanPos) && (aCanNeg || bCanNeg);
+          else
+            az = (aCanPos || bCanPos) && (aCanNeg && bCanNeg);
+        } else if (aZ) {
+          az = azA;
+        } else if (bZ) {
+          az = azB;
         }
       }
       out.elems.push_back({false, fromAPFCanon(fr), az});

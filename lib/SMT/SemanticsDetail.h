@@ -395,12 +395,14 @@ struct ExecContext {
     const auto &a = std::get<TensorVal>(env[op.getOperand(0)]);
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+    // Per MLIR ArithOps.td and LLVM/Alive2 semantics for minnum/maxnum/minimum/maximum,
+    // fastmath<nsz> only makes the result sign nondeterministic when both operands are
+    // zero and can have opposite signs; same-sign zeros or single-zero inputs retain
+    // their operand's zero sign (and any incoming anyZero).
     auto calcMinMaxAZ = [&](const Elem &ea, const Elem &eb, const Z3Expr &aZ, const Z3Expr &bZ,
                             const Z3Expr &aNeg, const Z3Expr &bNeg,
                             const Z3Expr &rZ) -> std::optional<Z3Expr> {
-      if (hasNsz)
-        return rZ;
-      if (!ea.anyZero && !eb.anyZero)
+      if (!hasNsz && !ea.anyZero && !eb.anyZero)
         return std::nullopt;
       Z3Expr azA = elemAnyZero(c, ea);
       Z3Expr azB = elemAnyZero(c, eb);
@@ -409,8 +411,9 @@ struct ExecContext {
       Z3Expr aCanNeg = azA.lor(aNeg);
       Z3Expr bCanPos = azB.lor(bNeg.lnot());
       Z3Expr bCanNeg = azB.lor(bNeg);
-      Z3Expr bothAZ = isMin ? aCanPos.land(bCanPos).land(aCanNeg.lor(bCanNeg))
-                            : aCanPos.lor(bCanPos).land(aCanNeg.land(bCanNeg));
+      Z3Expr bothAZ = hasNsz ? aCanPos.lor(bCanPos).land(aCanNeg.lor(bCanNeg))
+                             : (isMin ? aCanPos.land(bCanPos).land(aCanNeg.lor(bCanNeg))
+                                      : aCanPos.lor(bCanPos).land(aCanNeg.land(bCanNeg)));
       return rZ.land(c.ite(bothZ, bothAZ, c.ite(aZ, azA, azB)));
     };
     if (isFP8E4M3FN(a.elemType)) {
