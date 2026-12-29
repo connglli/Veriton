@@ -81,6 +81,10 @@ template <> struct OpEval<triton::ReduceOp> {
     for (Value v : o.getSrcs())
       srcs.push_back(&std::get<CTensor>(ec.env[v]));
     auto ssh = srcs[0]->shape;
+    if (ax < 0 || static_cast<size_t>(ax) >= ssh.size() || ssh[ax] <= 0) {
+      ec.st.err = "Unsupported reduction axis";
+      return false;
+    }
     int64_t axLen = ssh[ax];
     llvm::SmallVector<int64_t, 4> osh;
     for (size_t d = 0; d < ssh.size(); ++d)
@@ -132,6 +136,10 @@ template <> struct OpEval<triton::ScanOp> {
     for (Value v : o.getSrcs())
       srcs.push_back(&std::get<CTensor>(ec.env[v]));
     auto ssh = srcs[0]->shape;
+    if (ax < 0 || static_cast<size_t>(ax) >= ssh.size() || ssh[ax] <= 0) {
+      ec.st.err = "Unsupported scan axis";
+      return false;
+    }
     int64_t axLen = ssh[ax];
     llvm::SmallVector<int64_t, 4> osh;
     for (size_t d = 0; d < ssh.size(); ++d)

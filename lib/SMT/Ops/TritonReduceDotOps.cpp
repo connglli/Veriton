@@ -170,11 +170,16 @@ template <> struct OpSMT<triton::ReduceOp> {
   static bool toSMT(triton::ReduceOp o, ExecContext &ec) {
     int32_t axis = o.getAxis();
     size_t nIn = o.getSrcs().size();
-    std::vector<const TensorVal *> srcs;
+    std::vector<TensorVal> srcs;
+    srcs.reserve(nIn);
     for (Value s : o.getSrcs())
-      srcs.push_back(&std::get<TensorVal>(ec.env[s]));
-    auto srcShape = srcs[0]->shape;
+      srcs.push_back(std::get<TensorVal>(ec.env[s]));
+    auto srcShape = srcs[0].shape;
     int64_t axisLen = srcShape[axis];
+    if (axisLen <= 0) {
+      ec.st.errorMsg = "Unsupported zero-sized reduction axis";
+      return false;
+    }
     llvm::SmallVector<int64_t, 4> outShape;
     for (size_t d = 0; d < srcShape.size(); ++d)
       if (static_cast<int32_t>(d) != axis)
@@ -199,7 +204,7 @@ template <> struct OpSMT<triton::ReduceOp> {
           sc[axis] = k;
           size_t fk = flatFromCoords(sc, srcShape);
           for (size_t r = 0; r < nIn; ++r) {
-            const Elem &e = srcs[r]->elems[fk];
+            const Elem &e = srcs[r].elems[fk];
             sliceKey.push_back(e.val.raw());
             sliceKey.push_back(e.np.raw());
             sliceKey.push_back(e.rawBits ? e.rawBits->raw() : nullptr);
@@ -216,14 +221,13 @@ template <> struct OpSMT<triton::ReduceOp> {
       size_t f0 = flatFromCoords(sc, srcShape);
       std::vector<SymVal> accs;
       for (size_t r = 0; r < nIn; ++r)
-        accs.push_back(TensorVal{{}, srcs[r]->elemType, {srcs[r]->elems[f0]}});
+        accs.push_back(TensorVal{{}, srcs[r].elemType, {srcs[r].elems[f0]}});
       for (int64_t k = 1; k < axisLen; ++k) {
         sc[axis] = k;
         size_t fk = flatFromCoords(sc, srcShape);
         for (size_t r = 0; r < nIn; ++r) {
           ec.env[comb.getArgument(r)] = accs[r];
-          ec.env[comb.getArgument(nIn + r)] =
-              TensorVal{{}, srcs[r]->elemType, {srcs[r]->elems[fk]}};
+          ec.env[comb.getArgument(nIn + r)] = TensorVal{{}, srcs[r].elemType, {srcs[r].elems[fk]}};
         }
         std::vector<SymVal> nextAccs;
         if (!ec.execBlock(comb, ec.env, ec.pathCond, nextAccs, ec.recorded)) {
@@ -257,11 +261,16 @@ template <> struct OpSMT<triton::ScanOp> {
     int32_t axis = o.getAxis();
     bool rev = o.getReverse();
     size_t nIn = o.getSrcs().size();
-    std::vector<const TensorVal *> srcs;
+    std::vector<TensorVal> srcs;
+    srcs.reserve(nIn);
     for (Value s : o.getSrcs())
-      srcs.push_back(&std::get<TensorVal>(ec.env[s]));
-    auto srcShape = srcs[0]->shape;
+      srcs.push_back(std::get<TensorVal>(ec.env[s]));
+    auto srcShape = srcs[0].shape;
     int64_t axisLen = srcShape[axis];
+    if (axisLen <= 0) {
+      ec.st.errorMsg = "Unsupported zero-sized scan axis";
+      return false;
+    }
     llvm::SmallVector<int64_t, 4> otherShape;
     for (size_t d = 0; d < srcShape.size(); ++d)
       if (static_cast<int32_t>(d) != axis)
@@ -270,7 +279,7 @@ template <> struct OpSMT<triton::ScanOp> {
     Block &comb = o.getCombineOp().front();
     bool canMemo = (otherN > 1) && !ec.recorded && isMemoryFreeRegion(o.getCombineOp());
 
-    std::vector<std::vector<Elem>> outLists(nIn, std::vector<Elem>(srcs[0]->numel()));
+    std::vector<std::vector<Elem>> outLists(nIn, std::vector<Elem>(srcs[0].numel()));
     std::unordered_map<std::vector<Z3_ast>, std::vector<std::vector<Elem>>, AstVecHash> scanCache;
     std::vector<Z3_ast> sliceKey;
     if (canMemo)
@@ -286,7 +295,7 @@ template <> struct OpSMT<triton::ScanOp> {
           sc[axis] = rev ? (axisLen - 1 - step) : step;
           size_t fk = flatFromCoords(sc, srcShape);
           for (size_t r = 0; r < nIn; ++r) {
-            const Elem &e = srcs[r]->elems[fk];
+            const Elem &e = srcs[r].elems[fk];
             sliceKey.push_back(e.val.raw());
             sliceKey.push_back(e.np.raw());
             sliceKey.push_back(e.rawBits ? e.rawBits->raw() : nullptr);
@@ -315,7 +324,7 @@ template <> struct OpSMT<triton::ScanOp> {
         size_t fk = flatFromCoords(sc, srcShape);
         std::vector<SymVal> cur;
         for (size_t r = 0; r < nIn; ++r)
-          cur.push_back(TensorVal{{}, srcs[r]->elemType, {srcs[r]->elems[fk]}});
+          cur.push_back(TensorVal{{}, srcs[r].elemType, {srcs[r].elems[fk]}});
         if (step == 0) {
           accs = std::move(cur);
         } else {

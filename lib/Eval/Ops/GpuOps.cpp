@@ -14,6 +14,17 @@ static bool evalPassThroughLayout(Operation &op, EvalContext &ec) {
     ec.st.err = "Unsupported conversion cast arity";
     return false;
   }
+  Type inTy = op.getOperand(0).getType();
+  Type outTy = op.getResult(0).getType();
+  bool okTy = false;
+  if (isa<triton::gpu::MemDescType>(inTy) && isa<triton::gpu::MemDescType>(outTy))
+    okTy = getShapeVec(inTy) == getShapeVec(outTy) && getElemType(inTy) == getElemType(outTy);
+  else
+    okTy = typesStructurallyCompatible(inTy, outTy);
+  if (!okTy) {
+    ec.st.err = "Unsupported non-layout-only conversion cast";
+    return false;
+  }
   ec.setR(op, 0, ec.env[op.getOperand(0)]);
   return true;
 }

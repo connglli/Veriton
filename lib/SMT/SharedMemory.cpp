@@ -293,7 +293,7 @@ std::vector<Elem> MemoryState::readBuffer(int bufId, const std::vector<SymIdx> &
                                           const Z3Expr &active, Z3Expr &ubOut,
                                           const MemDescVal *asyncHazardView) const {
   if (asyncHazardView)
-    recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active));
+    recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active, &flatIdxs));
   auto &buf = smem_.at(bufId);
   recordUB(ctx(), ubOut, active.land(buf.alive.lnot()));
 
@@ -374,7 +374,7 @@ void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
                               const std::vector<Elem> &vals, const Z3Expr &active, Z3Expr &ubOut,
                               const MemDescVal *asyncHazardView) {
   if (asyncHazardView)
-    recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active));
+    recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active, &flatIdxs));
   auto &buf = smem_.at(bufId);
   recordUB(ctx(), ubOut, active.land(buf.alive.lnot()));
   if (active.isFalse())
@@ -388,7 +388,7 @@ void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
 
 void MemoryState::enqueueAsyncCopy(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,
                                    std::vector<Elem> vals, const Z3Expr &pathCond, Z3Expr &ubOut) {
-  recordUB(ctx(), ubOut, hasPendingWriteTo(dstView, pathCond));
+  recordUB(ctx(), ubOut, hasPendingWriteTo(dstView, pathCond, &flatIdxs));
   recordUB(ctx(), ubOut, pathCond.land(smem_.at(dstView.bufId).alive.lnot()));
   curAsyncGroup_.push_back(
       PendingAsyncCopy{dstView.bufId, dstView, std::move(flatIdxs), std::move(vals), pathCond});
@@ -416,10 +416,152 @@ void MemoryState::applyAsyncCopy(const PendingAsyncCopy &copy) {
                          env_.ptrBits, env_.trackFPRawBits);
 }
 
+static Z3Expr toBV64(Z3Ctx &ctx, const SymIdx &idx) {
+  if (idx.isStatic)
+    return ctx.bvVal(static_cast<uint64_t>(idx.staticVal), 64);
+  Z3Expr v = idx.symVal;
+  if (v.bvSize() < 64)
+    v = v.zext(64 - v.bvSize());
+  else if (v.bvSize() > 64)
+    v = v.extract(63, 0);
+  return v;
+}
+
+// Compute the exact in-bounds interval [lo, hi) = {(v + i) mod 2^64 : 0 <= i < len} ∩ [0, bound).
+static void symIntervalInBounds(Z3Ctx &ctx, const Z3Expr &v, int64_t len, int64_t bound,
+                                Z3Expr &nonEmpty, Z3Expr &lo, Z3Expr &hi) {
+  Z3Expr boundE = ctx.bvVal(static_cast<uint64_t>(bound), 64);
+  Z3Expr lenE = ctx.bvVal(static_cast<uint64_t>(len), 64);
+  Z3Expr zeroE = ctx.bvVal(0, 64);
+  Z3Expr direct = v.bvult(boundE);
+  Z3Expr wrapped = direct.lnot().land(zeroE.bvsub(v).bvult(lenE));
+  nonEmpty = direct.lor(wrapped);
+  lo = ctx.ite(direct, v, zeroE);
+  Z3Expr end = v.bvadd(lenE);
+  hi = ctx.ite(end.bvult(boundE), end, boundE);
+}
+
+static llvm::SmallVector<int64_t, 4> unpermutedViewLengths(const MemDescVal &md) {
+  size_t rank = md.shape.size();
+  llvm::SmallVector<int64_t, 4> lens(rank, 0);
+  for (size_t od = 0; od < rank; ++od) {
+    size_t bd = md.perm.empty() ? od : static_cast<size_t>(md.perm[od]);
+    if (bd < rank)
+      lens[bd] = md.shape[od];
+  }
+  return lens;
+}
+
 static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a, const MemDescVal &b) {
   if (a.bufId != b.bufId)
     return ctx.boolVal(false);
+
   std::vector<Z3Expr> conds;
+  // Same base shape: unify prefixIndices and subviewOffsets across all base dimensions,
+  // intersecting each view's interval with [0, baseShape[d]) to handle OOB views exactly.
+  if (a.baseShape == b.baseShape && a.prefixIndices.size() + a.shape.size() == a.baseShape.size() &&
+      b.prefixIndices.size() + b.shape.size() == b.baseShape.size()) {
+    auto aLens = unpermutedViewLengths(a);
+    auto bLens = unpermutedViewLengths(b);
+    for (size_t d = 0; d < a.baseShape.size(); ++d) {
+      int64_t bound = a.baseShape[d];
+      if (bound <= 0)
+        return ctx.boolVal(false);
+      SymIdx oa = SymIdx::fromConst(0);
+      int64_t aLen = 1;
+      if (d < a.prefixIndices.size()) {
+        oa = a.prefixIndices[d];
+      } else {
+        size_t ld = d - a.prefixIndices.size();
+        oa = (ld < a.subviewOffsets.size()) ? a.subviewOffsets[ld] : SymIdx::fromConst(0);
+        aLen = aLens[ld];
+      }
+      SymIdx ob = SymIdx::fromConst(0);
+      int64_t bLen = 1;
+      if (d < b.prefixIndices.size()) {
+        ob = b.prefixIndices[d];
+      } else {
+        size_t ld = d - b.prefixIndices.size();
+        ob = (ld < b.subviewOffsets.size()) ? b.subviewOffsets[ld] : SymIdx::fromConst(0);
+        bLen = bLens[ld];
+      }
+      if (aLen <= 0 || bLen <= 0)
+        return ctx.boolVal(false);
+
+      if (oa.isStatic && ob.isStatic) {
+        int64_t aLo = std::max<int64_t>(0, oa.staticVal);
+        int64_t aHi = std::min<int64_t>(bound, oa.staticVal + aLen);
+        int64_t bLo = std::max<int64_t>(0, ob.staticVal);
+        int64_t bHi = std::min<int64_t>(bound, ob.staticVal + bLen);
+        if (aLo >= aHi || bLo >= bHi || std::max(aLo, bLo) >= std::min(aHi, bHi))
+          return ctx.boolVal(false);
+      } else if (aLen == 1 && bLen == 1) {
+        Z3Expr boundE = ctx.bvVal(static_cast<uint64_t>(bound), 64);
+        if (oa.isStatic && (oa.staticVal < 0 || oa.staticVal >= bound))
+          return ctx.boolVal(false);
+        if (ob.isStatic && (ob.staticVal < 0 || ob.staticVal >= bound))
+          return ctx.boolVal(false);
+        Z3Expr va = toBV64(ctx, oa);
+        Z3Expr vb = toBV64(ctx, ob);
+        if (!oa.isStatic)
+          conds.push_back(va.bvult(boundE));
+        else if (!ob.isStatic)
+          conds.push_back(vb.bvult(boundE));
+        conds.push_back(va.eq(vb));
+      } else {
+        Z3Expr aNE, aLo, aHi, bNE, bLo, bHi;
+        if (oa.isStatic) {
+          int64_t lo = std::max<int64_t>(0, oa.staticVal);
+          int64_t hi = std::min<int64_t>(bound, oa.staticVal + aLen);
+          if (lo >= hi)
+            return ctx.boolVal(false);
+          aNE = ctx.boolVal(true);
+          aLo = ctx.bvVal(static_cast<uint64_t>(lo), 64);
+          aHi = ctx.bvVal(static_cast<uint64_t>(hi), 64);
+        } else {
+          symIntervalInBounds(ctx, toBV64(ctx, oa), aLen, bound, aNE, aLo, aHi);
+        }
+        if (ob.isStatic) {
+          int64_t lo = std::max<int64_t>(0, ob.staticVal);
+          int64_t hi = std::min<int64_t>(bound, ob.staticVal + bLen);
+          if (lo >= hi)
+            return ctx.boolVal(false);
+          bNE = ctx.boolVal(true);
+          bLo = ctx.bvVal(static_cast<uint64_t>(lo), 64);
+          bHi = ctx.bvVal(static_cast<uint64_t>(hi), 64);
+        } else {
+          symIntervalInBounds(ctx, toBV64(ctx, ob), bLen, bound, bNE, bLo, bHi);
+        }
+        if (!aNE.isTrue())
+          conds.push_back(aNE);
+        if (!bNE.isTrue())
+          conds.push_back(bNE);
+        conds.push_back(aLo.bvult(bHi).land(bLo.bvult(aHi)));
+      }
+    }
+    return conds.empty() ? ctx.boolVal(true) : ctx.mkAnd(conds);
+  }
+
+  // Different base shapes (e.g., memdesc_reshape): still verify all prefix indices are in bounds
+  // and compare matching leading dimensions.
+  for (size_t k = 0; k < a.prefixIndices.size() && k < a.baseShape.size(); ++k) {
+    const SymIdx &ia = a.prefixIndices[k];
+    if (ia.isStatic) {
+      if (ia.staticVal < 0 || ia.staticVal >= a.baseShape[k])
+        return ctx.boolVal(false);
+    } else {
+      conds.push_back(toBV64(ctx, ia).bvult(ctx.bvVal(static_cast<uint64_t>(a.baseShape[k]), 64)));
+    }
+  }
+  for (size_t k = 0; k < b.prefixIndices.size() && k < b.baseShape.size(); ++k) {
+    const SymIdx &ib = b.prefixIndices[k];
+    if (ib.isStatic) {
+      if (ib.staticVal < 0 || ib.staticVal >= b.baseShape[k])
+        return ctx.boolVal(false);
+    } else {
+      conds.push_back(toBV64(ctx, ib).bvult(ctx.bvVal(static_cast<uint64_t>(b.baseShape[k]), 64)));
+    }
+  }
   size_t commonPrefix = std::min(a.prefixIndices.size(), b.prefixIndices.size());
   for (size_t k = 0; k < commonPrefix; ++k) {
     if (k >= a.baseShape.size() || k >= b.baseShape.size() || a.baseShape[k] != b.baseShape[k])
@@ -430,47 +572,42 @@ static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a, const MemD
       if (ia.staticVal != ib.staticVal)
         return ctx.boolVal(false);
     } else {
-      Z3Expr va = ia.isStatic ? ctx.bvVal(ia.staticVal, 64) : ia.symVal;
-      Z3Expr vb = ib.isStatic ? ctx.bvVal(ib.staticVal, 64) : ib.symVal;
-      if (va.bvSize() < 64)
-        va = va.zext(64 - va.bvSize());
-      if (vb.bvSize() < 64)
-        vb = vb.zext(64 - vb.bvSize());
-      conds.push_back(va.eq(vb));
-    }
-  }
-  if (a.baseShape == b.baseShape && a.prefixIndices.size() == b.prefixIndices.size() &&
-      a.shape.size() == b.shape.size()) {
-    size_t rank = a.shape.size();
-    llvm::SmallVector<int64_t, 4> aLen(rank, 0), bLen(rank, 0);
-    for (size_t od = 0; od < rank; ++od) {
-      size_t ad = a.perm.empty() ? od : static_cast<size_t>(a.perm[od]);
-      size_t bd = b.perm.empty() ? od : static_cast<size_t>(b.perm[od]);
-      if (ad < rank)
-        aLen[ad] = a.shape[od];
-      if (bd < rank)
-        bLen[bd] = b.shape[od];
-    }
-    for (size_t d = 0; d < rank; ++d) {
-      SymIdx oa = (d < a.subviewOffsets.size()) ? a.subviewOffsets[d] : SymIdx::fromConst(0);
-      SymIdx ob = (d < b.subviewOffsets.size()) ? b.subviewOffsets[d] : SymIdx::fromConst(0);
-      if (oa.isStatic && ob.isStatic) {
-        if (oa.staticVal + aLen[d] <= ob.staticVal || ob.staticVal + bLen[d] <= oa.staticVal)
-          return ctx.boolVal(false);
-      } else {
-        Z3Expr va = oa.isStatic ? ctx.bvVal(oa.staticVal, 64) : oa.symVal;
-        Z3Expr vb = ob.isStatic ? ctx.bvVal(ob.staticVal, 64) : ob.symVal;
-        if (va.bvSize() < 64)
-          va = va.zext(64 - va.bvSize());
-        if (vb.bvSize() < 64)
-          vb = vb.zext(64 - vb.bvSize());
-        Z3Expr aEnd = va.bvadd(ctx.bvVal(static_cast<uint64_t>(aLen[d]), 64));
-        Z3Expr bEnd = vb.bvadd(ctx.bvVal(static_cast<uint64_t>(bLen[d]), 64));
-        conds.push_back(va.bvslt(bEnd).land(vb.bvslt(aEnd)));
-      }
+      conds.push_back(toBV64(ctx, ia).eq(toBV64(ctx, ib)));
     }
   }
   return conds.empty() ? ctx.boolVal(true) : ctx.mkAnd(conds);
+}
+
+static bool allStaticFlatIdxs(const std::vector<SymIdx> &idxs) {
+  for (const SymIdx &idx : idxs)
+    if (!idx.isStatic)
+      return false;
+  return true;
+}
+
+static std::vector<int64_t> collectStaticInBounds(const std::vector<SymIdx> &idxs,
+                                                  int64_t bufNumElems) {
+  std::vector<int64_t> out;
+  out.reserve(idxs.size());
+  for (const SymIdx &idx : idxs)
+    if (idx.staticVal >= 0 && idx.staticVal < bufNumElems)
+      out.push_back(idx.staticVal);
+  return out;
+}
+
+static bool sortedStaticOverlap(std::vector<int64_t> &a, const std::vector<int64_t> &b) {
+  if (a.empty() || b.empty())
+    return false;
+  std::sort(a.begin(), a.end());
+  int64_t aMin = a.front();
+  int64_t aMax = a.back();
+  for (int64_t v : b) {
+    if (v < aMin || v > aMax)
+      continue;
+    if (std::binary_search(a.begin(), a.end(), v))
+      return true;
+  }
+  return false;
 }
 
 Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
@@ -485,11 +622,70 @@ Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
   return ctx().mkOr(conds);
 }
 
-Z3Expr MemoryState::hasPendingWriteTo(const MemDescVal &md, const Z3Expr &pathCond) const {
+Z3Expr MemoryState::hasPendingWriteTo(const MemDescVal &md, const Z3Expr &pathCond,
+                                      const std::vector<SymIdx> *accessFlatIdxs) const {
+  auto bufIt = smem_.find(md.bufId);
+  int64_t bufNumElems = (bufIt != smem_.end()) ? static_cast<int64_t>(bufIt->second.numElems) : 0;
+  bool accessStatic = accessFlatIdxs && allStaticFlatIdxs(*accessFlatIdxs);
+  std::vector<int64_t> accessInBounds;
+  if (accessStatic) {
+    accessInBounds = collectStaticInBounds(*accessFlatIdxs, bufNumElems);
+    if (accessInBounds.empty())
+      return ctx().boolVal(false);
+  }
+
   std::vector<Z3Expr> conds;
   auto checkEntry = [&](const PendingAsyncCopy &c) {
     if (c.bufId != md.bufId)
       return;
+    bool copyStatic = allStaticFlatIdxs(c.flatIndices);
+    if (copyStatic) {
+      auto copyInBounds = collectStaticInBounds(c.flatIndices, bufNumElems);
+      if (copyInBounds.empty())
+        return;
+      if (accessStatic) {
+        if (sortedStaticOverlap(copyInBounds, accessInBounds))
+          conds.push_back(pathCond.land(c.pathCond));
+        return;
+      }
+    }
+    if (accessFlatIdxs && c.dstView.baseShape != md.baseShape &&
+        c.flatIndices.size() * accessFlatIdxs->size() <= 256) {
+      std::vector<Z3Expr> pairConds;
+      Z3Expr boundE = ctx().bvVal(static_cast<uint64_t>(bufNumElems), 64);
+      bool definiteOverlap = false;
+      for (const SymIdx &ci : c.flatIndices) {
+        if (ci.isStatic && (ci.staticVal < 0 || ci.staticVal >= bufNumElems))
+          continue;
+        for (const SymIdx &ai : *accessFlatIdxs) {
+          if (ai.isStatic && (ai.staticVal < 0 || ai.staticVal >= bufNumElems))
+            continue;
+          if (ci.isStatic && ai.isStatic) {
+            if (ci.staticVal == ai.staticVal) {
+              definiteOverlap = true;
+              break;
+            }
+            continue;
+          }
+          Z3Expr cv = toBV64(ctx(), ci);
+          Z3Expr av = toBV64(ctx(), ai);
+          Z3Expr eq = cv.eq(av);
+          if (!ci.isStatic)
+            eq = eq.land(cv.bvult(boundE));
+          else if (!ai.isStatic)
+            eq = eq.land(av.bvult(boundE));
+          pairConds.push_back(std::move(eq));
+        }
+        if (definiteOverlap)
+          break;
+      }
+      if (definiteOverlap) {
+        conds.push_back(pathCond.land(c.pathCond));
+      } else if (!pairConds.empty()) {
+        conds.push_back(pathCond.land(c.pathCond).land(ctx().mkOr(pairConds)));
+      }
+      return;
+    }
     Z3Expr ov = memDescViewsMayOverlap(ctx(), c.dstView, md);
     if (!ov.isFalse())
       conds.push_back(pathCond.land(c.pathCond).land(ov));

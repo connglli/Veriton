@@ -239,7 +239,8 @@ public:
   void commitAsyncGroup();
   void waitAsyncGroups(int32_t keepNum);
   Z3Expr hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const;
-  Z3Expr hasPendingWriteTo(const MemDescVal &md, const Z3Expr &pathCond) const;
+  Z3Expr hasPendingWriteTo(const MemDescVal &md, const Z3Expr &pathCond,
+                           const std::vector<SymIdx> *accessFlatIdxs = nullptr) const;
 
   // ---- Control-flow snapshot / restore / conditional merge ----
   MemorySnapshot snapshot() const;

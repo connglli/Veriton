@@ -16,10 +16,21 @@ static bool passThroughLayoutToSMT(Operation &op, ExecContext &ec) {
     ec.st.errorMsg = "Unsupported conversion cast arity";
     return false;
   }
+  Type inTy = op.getOperand(0).getType();
+  Type outTy = op.getResult(0).getType();
+  bool okTy = false;
+  if (isa<triton::gpu::MemDescType>(inTy) && isa<triton::gpu::MemDescType>(outTy))
+    okTy = getShapeVec(inTy) == getShapeVec(outTy) && getElemType(inTy) == getElemType(outTy);
+  else
+    okTy = typesStructurallyCompatible(inTy, outTy);
+  if (!okTy) {
+    ec.st.errorMsg = "Unsupported non-layout-only conversion cast";
+    return false;
+  }
   const auto &in = ec.env[op.getOperand(0)];
   if (std::holds_alternative<TensorVal>(in)) {
     const auto &a = std::get<TensorVal>(in);
-    ec.setRes(op, 0, TensorVal{getShapeVec(op.getResult(0).getType()), a.elemType, a.elems});
+    ec.setRes(op, 0, TensorVal{getShapeVec(outTy), a.elemType, a.elems});
   } else {
     ec.setRes(op, 0, in);
   }

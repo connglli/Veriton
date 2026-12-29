@@ -277,12 +277,9 @@ bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<V
   }
 
   if (auto o = dyn_cast<scf::ForOp>(op)) {
-    const auto &lbT = std::get<TensorVal>(env[o.getLowerBound()]);
-    const auto &ubT = std::get<TensorVal>(env[o.getUpperBound()]);
-    const auto &stT = std::get<TensorVal>(env[o.getStep()]);
-    const Elem &lbE = lbT.elems[0];
-    const Elem &ubE = ubT.elems[0];
-    const Elem &stE = stT.elems[0];
+    Elem lbE = std::get<TensorVal>(env[o.getLowerBound()]).elems[0];
+    Elem ubE = std::get<TensorVal>(env[o.getUpperBound()]).elems[0];
+    Elem stE = std::get<TensorVal>(env[o.getStep()]).elems[0];
     bool isUnsigned = o.getUnsignedCmp();
     Z3Expr boundsDef = lbE.np.land(ubE.np).land(stE.np);
     st_.addUB(pathCond.land(boundsDef.lnot()));

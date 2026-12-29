@@ -256,7 +256,7 @@ template <> struct OpSMT<math::CopySignOp> {
       Z3Expr np = ea.np.land(eb.np);
       ec.checkFMF2(*o, fmf, ea.val, eb.val, r, np);
       std::optional<Z3Expr> rb;
-      if (ea.rawBits || eb.rawBits) {
+      if (ea.rawBits || eb.rawBits || ec.st.shared().mem.trackFPRawBits) {
         Z3Expr ba = elemToBV(ctx, ea), bb = elemToBV(ctx, eb);
         unsigned bw = ba.bvSize();
         rb = bb.extract(bw - 1, bw - 1).concat(ba.extract(bw - 2, 0));
