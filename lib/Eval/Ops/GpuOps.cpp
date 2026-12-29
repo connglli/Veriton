@@ -286,7 +286,11 @@ template <> struct OpEval<triton::gpu::AsyncCommitGroupOp> {
 template <> struct OpEval<triton::gpu::AsyncWaitOp> {
   static bool eval(triton::gpu::AsyncWaitOp o, EvalContext &ec) {
     int32_t num = o.getNum();
-    while (static_cast<int32_t>(ec.st.pendingAsync.size()) > num) {
+    if (num < 0) {
+      ec.st.err = "Unsupported negative ttg.async_wait num";
+      return false;
+    }
+    while (!ec.st.pendingAsync.empty() && static_cast<int32_t>(ec.st.pendingAsync.size()) > num) {
       auto grp = std::move(ec.st.pendingAsync.front());
       ec.st.pendingAsync.erase(ec.st.pendingAsync.begin());
       for (const auto &c : grp) {

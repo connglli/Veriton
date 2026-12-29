@@ -170,24 +170,6 @@ static uint64_t maskU(uint64_t v, unsigned bw) {
   return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
 }
 
-static std::vector<int64_t> parseContiguityHint(DictionaryAttr attrs) {
-  std::vector<int64_t> out;
-  if (!attrs)
-    return out;
-  Attribute a = attrs.get("tt.contiguity");
-  if (!a)
-    return out;
-  if (auto ia = dyn_cast<IntegerAttr>(a))
-    out.push_back(ia.getInt());
-  else if (auto dense = dyn_cast<DenseIntElementsAttr>(a))
-    for (const llvm::APInt &v : dense.getValues<llvm::APInt>())
-      out.push_back(v.getSExtValue());
-  else if (auto arr = dyn_cast<DenseI32ArrayAttr>(a))
-    for (int32_t v : arr.asArrayRef())
-      out.push_back(v);
-  return out;
-}
-
 static bool buildArgs(FunctionOpInterface fi, const std::map<unsigned, std::string> &argMap,
                       std::vector<veriton::CVal> &args) {
   args.clear();
@@ -233,7 +215,9 @@ static bool buildArgs(FunctionOpInterface fi, const std::map<unsigned, std::stri
       Type ety = veriton::getElemType(ty);
       size_t n = veriton::numelFromShape(sh);
       std::vector<veriton::CElem> elems(n, {false, 0});
-      auto contVec = parseContiguityHint(fi.getArgAttrDict(i));
+      DictionaryAttr argAttrs = fi.getArgAttrDict(i);
+      auto contVec = argAttrs ? veriton::parseHintIntVec(argAttrs.get("tt.contiguity"))
+                              : llvm::SmallVector<int64_t, 4>{};
       bool hasCont = false;
       for (int64_t c : contVec)
         if (c > 1)
@@ -601,6 +585,11 @@ static int runAxisInfoCheck(ModuleOp mod, const std::map<unsigned, std::string> 
       }
     }
   } restoreGuard{origArgAttrs};
+  std::string hintErr;
+  if (!veriton::validateModuleAxisHints(mod, hintErr)) {
+    llvm::outs() << "EVAL_UNSUPPORTED: " << hintErr << "\n";
+    return 2;
+  }
   triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
   for (auto &[op, attrs] : origArgAttrs) {
     if (auto fi = dyn_cast<FunctionOpInterface>(op))

@@ -319,6 +319,14 @@ template <> struct OpEval<triton::HistogramOp> {
     const auto &src = std::get<CTensor>(ec.env[o.getSrc()]);
     const CTensor *mask = o.getMask() ? &std::get<CTensor>(ec.env[o.getMask()]) : nullptr;
     auto dsh = getShapeVec(o.getType());
+    if (dsh.size() != 1 || dsh[0] <= 0) {
+      ec.st.err = "tt.histogram requires a 1D static result tensor";
+      return false;
+    }
+    if (mask && mask->elems.size() != src.elems.size()) {
+      ec.st.err = "tt.histogram mask size mismatch";
+      return false;
+    }
     Type ety = getElemType(o.getType());
     unsigned bw = mlirScalarBitWidth(ety), sbw = mlirScalarBitWidth(src.elemTy);
     int64_t nbins = dsh[0];
@@ -373,7 +381,18 @@ template <> struct OpEval<triton::ExternElementwiseOp> {
     Type rty = o.getType(), dstEt = getElemType(rty);
     unsigned dbw = mlirScalarBitWidth(dstEt);
     auto outShape = getShapeVec(rty);
-    size_t n = numelFromShape(outShape);
+    size_t n = 0;
+    if (!numelFromShapeChecked(outShape, n)) {
+      ec.st.err = "Unsupported tt.extern_elementwise result shape";
+      return false;
+    }
+    for (Value v : o.getSrcs()) {
+      const auto &tv = std::get<CTensor>(ec.env[v]);
+      if (tv.elems.size() != 1 && tv.elems.size() != n) {
+        ec.st.err = "Unsupported tt.extern_elementwise operand shape mismatch";
+        return false;
+      }
+    }
     uint64_t symSeed = 0x123456789ABCDEF0ULL;
     for (char ch : o.getSymbol())
       symSeed = (symSeed * 1099511628211ULL) ^ static_cast<uint8_t>(ch);
@@ -384,11 +403,12 @@ template <> struct OpEval<triton::ExternElementwiseOp> {
       bool p = false;
       for (Value v : o.getSrcs()) {
         const auto &tv = std::get<CTensor>(ec.env[v]);
-        if (tv.elems[i].poison)
+        const CElem &e = (tv.elems.size() == 1) ? tv.elems[0] : tv.elems[i];
+        if (e.poison)
           p = true;
-        uint64_t b = tv.elems[i].bits;
+        uint64_t b = e.bits;
         if (isa<FloatType>(tv.elemTy)) {
-          if (tv.elems[i].anyZero)
+          if (e.anyZero)
             ec.st.approxHit = true;
           b = fromAPFCanon(toAPF(b, tv.elemTy));
         }

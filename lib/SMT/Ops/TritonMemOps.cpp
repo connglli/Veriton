@@ -89,6 +89,11 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
     const auto &valT = std::get<TensorVal>(ec.env[o.getVal()]);
     const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
     Type ety = valT.elemType;
+    if (getElemType(o.getType()) != ety || getShapeVec(o.getType()) != valT.shape ||
+        ptrT.numel() != valT.numel() || (maskT && maskT->numel() != ptrT.numel())) {
+      ec.st.errorMsg = "Unsupported tt.atomic_rmw operand/result type mismatch";
+      return false;
+    }
     bool isFP = isa<FloatType>(ety);
     bool isE4 = isFP8E4M3FN(ety);
     auto rmwOp = o.getAtomicRmwOp();
@@ -227,6 +232,11 @@ template <> struct OpSMT<triton::AtomicCASOp> {
     const auto &cmpT = std::get<TensorVal>(ec.env[o.getCmp()]);
     const auto &valT = std::get<TensorVal>(ec.env[o.getVal()]);
     Type ety = valT.elemType;
+    if (getElemType(o.getType()) != ety || getShapeVec(o.getType()) != valT.shape ||
+        cmpT.elemType != ety || cmpT.shape != valT.shape || ptrT.numel() != valT.numel()) {
+      ec.st.errorMsg = "Unsupported tt.atomic_cas operand/result type mismatch";
+      return false;
+    }
     unsigned nbytes = mlirScalarByteWidth(ety);
     TensorVal out{valT.shape, ety, {}};
     out.elems.reserve(ptrT.numel());

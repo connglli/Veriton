@@ -266,4 +266,84 @@ bool typesStructurallyCompatible(Type a, Type b) {
   return false;
 }
 
+static std::optional<int64_t> apIntToSafeI64(const llvm::APInt &ap, bool isUnsigned) {
+  if (isUnsigned) {
+    if (ap.getActiveBits() > 63)
+      return std::nullopt;
+    return static_cast<int64_t>(ap.getZExtValue());
+  }
+  if (ap.getSignificantBits() > 64)
+    return std::nullopt;
+  return ap.getSExtValue();
+}
+
+llvm::SmallVector<int64_t, 4> parseHintIntVec(Attribute attr) {
+  llvm::SmallVector<int64_t, 4> out;
+  if (!attr)
+    return out;
+  if (auto ia = dyn_cast<IntegerAttr>(attr)) {
+    bool isUnsigned = false;
+    if (auto it = dyn_cast<IntegerType>(ia.getType()))
+      isUnsigned = it.isUnsigned();
+    if (auto v = apIntToSafeI64(ia.getValue(), isUnsigned))
+      out.push_back(*v);
+  } else if (auto da = dyn_cast<DenseIntElementsAttr>(attr)) {
+    bool isUnsigned = false;
+    if (auto it = dyn_cast<IntegerType>(da.getElementType()))
+      isUnsigned = it.isUnsigned();
+    for (const llvm::APInt &ap : da.getValues<llvm::APInt>()) {
+      if (auto v = apIntToSafeI64(ap, isUnsigned))
+        out.push_back(*v);
+      else
+        out.push_back(0);
+    }
+  } else if (auto arr = dyn_cast<DenseI32ArrayAttr>(attr)) {
+    for (int32_t v : arr.asArrayRef())
+      out.push_back(v);
+  }
+  return out;
+}
+
+static bool isSafeTritonAxisHintAttr(Attribute attr) {
+  if (!attr)
+    return true;
+  if (auto ia = dyn_cast<IntegerAttr>(attr))
+    return ia.getValue().getActiveBits() <= 64;
+  if (auto da = dyn_cast<DenseElementsAttr>(attr)) {
+    auto it = dyn_cast<IntegerType>(da.getElementType());
+    return it && it.getWidth() == 32;
+  }
+  return true;
+}
+
+bool validateModuleAxisHints(ModuleOp mod, std::string &errOut) {
+  constexpr llvm::StringLiteral kHints[] = {"tt.divisibility", "tt.contiguity", "tt.constancy"};
+  bool ok = true;
+  mod.walk([&](Operation *op) {
+    if (!ok)
+      return;
+    for (llvm::StringLiteral name : kHints) {
+      if (!isSafeTritonAxisHintAttr(op->getDiscardableAttr(name))) {
+        errOut = "Unsupported AxisInfo hint attribute format for " + name.str();
+        ok = false;
+        return;
+      }
+    }
+    if (auto fi = dyn_cast<FunctionOpInterface>(op)) {
+      for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
+        if (DictionaryAttr attrs = fi.getArgAttrDict(i)) {
+          for (llvm::StringLiteral name : kHints) {
+            if (!isSafeTritonAxisHintAttr(attrs.get(name))) {
+              errOut = "Unsupported AxisInfo hint attribute format for " + name.str();
+              ok = false;
+              return;
+            }
+          }
+        }
+      }
+    }
+  });
+  return ok;
+}
+
 } // namespace veriton

@@ -71,4 +71,12 @@ unsigned mlirScalarByteWidth(mlir::Type ty);
 // (ignoring Triton tensor/descriptor layout encodings).
 bool typesStructurallyCompatible(mlir::Type a, mlir::Type b);
 
+// Safely extracts 64-bit signed hint values from IntegerAttr, DenseIntElementsAttr,
+// or DenseI32ArrayAttr without asserting on non-signless, wide, or non-int attrs.
+llvm::SmallVector<int64_t, 4> parseHintIntVec(mlir::Attribute attr);
+
+// Validates that all tt.divisibility/tt.contiguity/tt.constancy attributes in a
+// module are compatible with Triton's ModuleAxisInfoAnalysis without aborting.
+bool validateModuleAxisHints(mlir::ModuleOp mod, std::string &errOut);
+
 } // namespace veriton

@@ -306,29 +306,13 @@ template <> struct OpEval<scf::ExecuteRegionOp> {
   }
 };
 
-static llvm::SmallVector<int64_t, 4> parseEvalHintVec(DictionaryAttr attrs, StringRef name) {
-  llvm::SmallVector<int64_t, 4> out;
-  Attribute a = attrs.get(name);
-  if (!a)
-    return out;
-  if (auto ia = dyn_cast<IntegerAttr>(a))
-    out.push_back(ia.getInt());
-  else if (auto dense = dyn_cast<DenseElementsAttr>(a))
-    for (const llvm::APInt &v : dense.getValues<llvm::APInt>())
-      out.push_back(v.getSExtValue());
-  else if (auto arr = dyn_cast<DenseI32ArrayAttr>(a))
-    for (int32_t v : arr.asArrayRef())
-      out.push_back(v);
-  return out;
-}
-
 void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState &st,
                              llvm::StringRef role, bool isEntryPrecond) {
   if (!attrs)
     return;
-  auto contVec = parseEvalHintVec(attrs, "tt.contiguity");
-  auto divVec = parseEvalHintVec(attrs, "tt.divisibility");
-  auto consVec = parseEvalHintVec(attrs, "tt.constancy");
+  auto contVec = parseHintIntVec(attrs.get("tt.contiguity"));
+  auto divVec = parseHintIntVec(attrs.get("tt.divisibility"));
+  auto consVec = parseHintIntVec(attrs.get("tt.constancy"));
   if (contVec.empty() && divVec.empty() && consVec.empty())
     return;
   std::string prefix = role.str() + " parameter ";

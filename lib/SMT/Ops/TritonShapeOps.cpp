@@ -181,6 +181,14 @@ template <> struct OpSMT<triton::HistogramOp> {
     const auto &src = std::get<TensorVal>(ec.env[o.getSrc()]);
     const TensorVal *mask = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
     auto dstShape = getShapeVec(o.getType());
+    if (dstShape.size() != 1 || dstShape[0] <= 0) {
+      ec.st.errorMsg = "tt.histogram requires a 1D static result tensor";
+      return false;
+    }
+    if (mask && mask->numel() != src.numel()) {
+      ec.st.errorMsg = "tt.histogram mask size mismatch";
+      return false;
+    }
     Type ety = getElemType(o.getType());
     unsigned bw = mlirScalarBitWidth(ety);
     int64_t nbins = dstShape[0];

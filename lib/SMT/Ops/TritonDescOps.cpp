@@ -29,12 +29,16 @@ static Elem makeDescPadElem(ExecContext &ec, const TensorDescVal &td, Type ety) 
 }
 
 template <typename Fn>
-static void forEachDescElem(ExecContext &ec, const TensorDescVal &td, ValueRange indices,
+static bool forEachDescElem(ExecContext &ec, const TensorDescVal &td, ValueRange indices,
                             llvm::ArrayRef<int64_t> bsh, Type ety, Fn &&fn) {
   Z3Ctx &ctx = ec.ctx();
   unsigned nbytes = mlirScalarByteWidth(ety);
   unsigned ptrBits = ec.st.mem.ptrBits();
   size_t rank = bsh.size(), numel = numelFromShape(bsh);
+  if (rank == 0 || indices.size() != rank || td.shape.size() != rank || td.strides.size() != rank) {
+    ec.st.errorMsg = "Invalid tensor descriptor rank or index count";
+    return false;
+  }
 
   std::vector<Elem> idxElems;
   idxElems.reserve(rank);
@@ -87,18 +91,20 @@ static void forEachDescElem(ExecContext &ec, const TensorDescVal &td, ValueRange
     ec.st.addUB(active.land(strideOk.lnot()));
     fn(f, td.base.val.bvadd(byteOff), inBounds, active);
   }
+  return true;
 }
 
 template <typename Fn>
 static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td, Value xOffV,
                                      Value yOffV, llvm::ArrayRef<int64_t> bsh, Type ety,
                                      const char *opLabel, Fn &&fn) {
-  if (bsh.size() != 2 || td.shape.size() != 2) {
-    ec.st.errorMsg = std::string(opLabel) + " requires 2D descriptor";
+  const auto &xOffT = std::get<TensorVal>(ec.env[xOffV]);
+  if (bsh.size() != 2 || td.shape.size() != 2 || td.strides.size() != 2 ||
+      xOffT.numel() != static_cast<size_t>(bsh[0])) {
+    ec.st.errorMsg = std::string(opLabel) + " requires 2D descriptor with matching offsets";
     return false;
   }
   Z3Ctx &ctx = ec.ctx();
-  const auto &xOffT = std::get<TensorVal>(ec.env[xOffV]);
   const Elem &yOffE = std::get<TensorVal>(ec.env[yOffV]).elems[0];
   unsigned nbytes = mlirScalarByteWidth(ety);
   unsigned ptrBits = ec.st.mem.ptrBits();
@@ -194,13 +200,19 @@ static void forEachBufferElem(ExecContext &ec, Value ptrV, Value offsV, Value ma
 template <> struct OpSMT<triton::MakeTensorDescOp> {
   static bool toSMT(triton::MakeTensorDescOp o, ExecContext &ec) {
     auto descTy = o.getType();
+    auto bsh = descTy.getShape();
+    size_t blockNumel = 0;
+    if (bsh.empty() || !numelFromShapeChecked(bsh, blockNumel) ||
+        o.getShape().size() != bsh.size() || o.getStrides().size() != bsh.size()) {
+      ec.st.errorMsg = "Invalid tt.make_tensor_descriptor rank or block shape";
+      return false;
+    }
     TensorDescVal td;
     td.base = std::get<TensorVal>(ec.env[o.getBase()]).elems[0];
     for (Value v : o.getShape())
       td.shape.push_back(std::get<TensorVal>(ec.env[v]).elems[0]);
     for (Value v : o.getStrides())
       td.strides.push_back(std::get<TensorVal>(ec.env[v]).elems[0]);
-    auto bsh = descTy.getShape();
     td.blockShape.assign(bsh.begin(), bsh.end());
     td.elemType = descTy.getSignlessBlockType().getElementType();
     td.padNaN = ec.ctx().boolVal(o.getPadding() == triton::PaddingOption::PAD_NAN);
@@ -220,11 +232,13 @@ template <> struct OpSMT<triton::DescriptorLoadOp> {
     Elem padElem = makeDescPadElem(ec, td, ety);
     TensorVal out{bsh, ety, {}};
     out.elems.reserve(numelFromShape(bsh));
-    forEachDescElem(ec, td, o.getIndices(), bsh, ety,
-                    [&](size_t, const Z3Expr &addr, const Z3Expr &inBounds, const Z3Expr &active) {
-                      Elem loaded = ec.st.loadBytes(addr, nbytes, ety, active);
-                      out.elems.push_back(iteElem(ctx, inBounds, loaded, padElem));
-                    });
+    if (!forEachDescElem(
+            ec, td, o.getIndices(), bsh, ety,
+            [&](size_t, const Z3Expr &addr, const Z3Expr &inBounds, const Z3Expr &active) {
+              Elem loaded = ec.st.loadBytes(addr, nbytes, ety, active);
+              out.elems.push_back(iteElem(ctx, inBounds, loaded, padElem));
+            }))
+      return false;
     ec.setRes(*o, 0, std::move(out));
     return true;
   }
@@ -234,11 +248,10 @@ template <> struct OpSMT<triton::DescriptorStoreOp> {
   static bool toSMT(triton::DescriptorStoreOp o, ExecContext &ec) {
     const auto &td = std::get<TensorDescVal>(ec.env[o.getDesc()]);
     const auto &valT = std::get<TensorVal>(ec.env[o.getSrc()]);
-    forEachDescElem(ec, td, o.getIndices(), valT.shape, valT.elemType,
-                    [&](size_t f, const Z3Expr &addr, const Z3Expr &, const Z3Expr &active) {
-                      ec.st.storeBytes(addr, valT.elems[f], valT.elemType, active);
-                    });
-    return true;
+    return forEachDescElem(ec, td, o.getIndices(), valT.shape, valT.elemType,
+                           [&](size_t f, const Z3Expr &addr, const Z3Expr &, const Z3Expr &active) {
+                             ec.st.storeBytes(addr, valT.elems[f], valT.elemType, active);
+                           });
   }
 };
 

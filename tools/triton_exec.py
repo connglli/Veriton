@@ -298,7 +298,7 @@ class CudaBuf:
       self._ptr.value = 0
 
 
-def _parse_scalar_val(raw: str, dt, tag: str):
+def _parse_scalar_val(raw: str, dt, tag: str, dt_name: str = ""):
   s = raw.strip()
   if tag == "bool":
     lo = s.lower()
@@ -307,7 +307,7 @@ def _parse_scalar_val(raw: str, dt, tag: str):
     if lo in ("false", "0"):
       return 0
     return int(s, 0) & 1
-  if tag == "float":
+  if tag == "float" or dt_name == "bf16":
     lo = s.lower()
     if lo.startswith(("-0x", "+0x", "-#x", "+#x")):
       raise ValueError(
@@ -315,6 +315,8 @@ def _parse_scalar_val(raw: str, dt, tag: str):
       )
     if lo.startswith(("0x", "#x")):
       bits = int(s[2:], 16)
+      if dt_name == "bf16":
+        return struct.unpack("<f", struct.pack("<I", (bits & 0xFFFF) << 16))[0]
       if dt.itemsize == 2:
         return float(_np().frombuffer(struct.pack("<H", bits & 0xFFFF), dtype=_np().float16)[0])
       if dt.itemsize == 4:
@@ -438,7 +440,7 @@ def parse_all_args(raw_args: list):
         raise ValueError(f"Malformed scalar --arg {spec!r}; expected <dtype>:<val>")
       dt_name, raw_val = parts
       dt, tag = _dtype_info(dt_name)
-      val = _parse_scalar_val(raw_val, dt, tag)
+      val = _parse_scalar_val(raw_val, dt, tag, dt_name)
       eval_arg = str(val) if tag == "bool" else raw_val
       arg_specs[idx] = (val, "scalar", eval_arg, None, dt_name)
   return arg_specs

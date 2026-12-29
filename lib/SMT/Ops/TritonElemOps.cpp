@@ -292,7 +292,17 @@ template <> struct OpSMT<triton::ExternElementwiseOp> {
     }
     auto uf = ec.st.shared().getUF(o.getSymbol().str(), dom, *rng);
     auto outShape = getShapeVec(rty);
-    size_t n = numelFromShape(outShape);
+    size_t n = 0;
+    if (!numelFromShapeChecked(outShape, n)) {
+      ec.st.errorMsg = "Unsupported tt.extern_elementwise result shape";
+      return false;
+    }
+    for (const auto *tv : srcs) {
+      if (tv->numel() != 1 && tv->numel() != n) {
+        ec.st.errorMsg = "Unsupported tt.extern_elementwise operand shape mismatch";
+        return false;
+      }
+    }
     TensorVal out{outShape, dstEt, {}};
     out.elems.reserve(n);
     for (size_t i = 0; i < n; ++i) {
@@ -300,14 +310,14 @@ template <> struct OpSMT<triton::ExternElementwiseOp> {
       args.reserve(srcs.size());
       Z3Expr np = ctx.boolVal(true);
       for (const auto *tv : srcs) {
-        if (isa<FloatType>(tv->elemType) && tv->elems[i].anyZero &&
-            !tv->elems[i].anyZero->isFalse())
+        const Elem &e = (tv->numel() == 1) ? tv->elems[0] : tv->elems[i];
+        if (isa<FloatType>(tv->elemType) && e.anyZero && !e.anyZero->isFalse())
           ec.st.addApprox("fastmath_nsz_sign_observable");
-        Z3Expr argVal = tv->elems[i].val;
+        Z3Expr argVal = e.val;
         if (isFP8E4M3FN(tv->elemType))
           argVal = ctx.ite(fp8E4M3FNIsNaN(ctx, argVal), ctx.bvVal(0x7F, 8), argVal);
         args.push_back(argVal);
-        np = np.land(tv->elems[i].np);
+        np = np.land(e.np);
       }
       Z3Expr res = ctx.mkApp(uf, args);
       if (isFP8E4M3FN(dstEt))

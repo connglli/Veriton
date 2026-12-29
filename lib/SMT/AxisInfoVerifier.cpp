@@ -18,6 +18,10 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   };
 
+  std::string hintErr;
+  if (!validateModuleAxisHints(mod, hintErr))
+    return AxisInfoCheckResult{VerifyStatus::Error, std::move(hintErr), "", {}, 0, elapsed()};
+
   llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> origArgAttrs;
   for (Operation &topOp : mod.getBody()->getOperations()) {
     auto fi = dyn_cast<FunctionOpInterface>(topOp);

@@ -155,17 +155,12 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
           }
         };
         if (Attribute da = attrs.get("tt.divisibility")) {
-          if (auto ia = dyn_cast<IntegerAttr>(da)) {
-            handleDivVal(ia.getInt());
-          } else if (auto dense = dyn_cast<DenseElementsAttr>(da)) {
-            for (const llvm::APInt &v : dense.getValues<llvm::APInt>())
-              handleDivVal(v.getSExtValue());
-          } else if (auto arr = dyn_cast<DenseI32ArrayAttr>(da)) {
-            for (int32_t v : arr.asArrayRef())
-              handleDivVal(v);
-          } else {
+          auto vals = parseHintIntVec(da);
+          if (vals.empty())
             ptrEscapes = true;
-          }
+          else
+            for (int64_t v : vals)
+              handleDivVal(v);
         }
       }
     }
@@ -398,13 +393,11 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
     ++totalPtrElems;
     DictionaryAttr attrs = fi0.getArgAttrDict(i);
     if (attrs) {
-      if (auto da = attrs.getAs<IntegerAttr>("tt.divisibility")) {
-        int64_t dk = da.getInt();
-        if (dk > 1) {
-          uint64_t u = static_cast<uint64_t>(dk);
-          divGcd = (divGcd == 0) ? u : std::gcd(divGcd, u);
-          continue;
-        }
+      auto divVals = parseHintIntVec(attrs.get("tt.divisibility"));
+      if (divVals.size() == 1 && divVals[0] > 1) {
+        uint64_t u = static_cast<uint64_t>(divVals[0]);
+        divGcd = (divGcd == 0) ? u : std::gcd(divGcd, u);
+        continue;
       }
     }
     allScalarHaveDiv = false;

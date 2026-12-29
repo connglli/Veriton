@@ -1,0 +1,85 @@
+// Verify valid-MLIR edge cases never SIGSEGV, SIGABRT, or hit fatal Z3 errors:
+// mixed scalar+tensor extern_elementwise, negative async_wait num, non-signless/
+// float/i128 hint attrs, 0D/mismatched descriptors, 0D/2D histogram, i0 types,
+// and atomic_rmw/atomic_cas mismatched result element types.
+// RUN: %veriton-exec --check-ub --check-poison --func=extern_scalar_vec --arg=0=7 --arg=1="[1,2,3,4]" %s | grep -q "Status: UB-free"
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=extern_scalar_vec --arg=0=7 --arg=1="[1,2,3,4]" %s); rc=$?; test "$rc" -eq 0 && echo "$out" | grep -q "Outcome: OK" && echo "$out" | grep -q "Return poison: no"'
+// RUN: bash -c 'out=$(%veriton-exec --func=neg_async_wait %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "negative"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=neg_async_wait %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: %veriton-exec --check-ub --check-poison --func=hint_edge_attrs %s | grep -q "Status: UB-free"
+// RUN: %veriton-eval --eval --func=hint_edge_attrs %s | grep -q "Outcome: OK"
+// RUN: bash -c 'out=$(%veriton-exec --func=desc_0d %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "descriptor"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=desc_0d %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=desc_bad_arity %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "make_tensor_descriptor"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=desc_bad_arity %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=hist_0d %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "histogram"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=hist_0d %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=hist_2d %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "histogram"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=hist_2d %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-tv --check-axis-info %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @i0_cont(%%x: tensor<4xi0> {tt.contiguity = 4 : i32}) { tt.return } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(%veriton-exec --func=i0_cont %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=i0_cont %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=atomic_rmw_bad_ret %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "atomic_rmw"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=atomic_rmw_bad_ret %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=atomic_cas_bad_ret %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "atomic_cas"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=atomic_cas_bad_ret %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @extern_scalar_vec(%x: i32, %y: tensor<4xi32>) -> tensor<4xi32> {
+    %r = tt.extern_elementwise %x, %y {libname = "", libpath = "", pure = true, symbol = "foo"} : (i32, tensor<4xi32>) -> tensor<4xi32>
+    tt.return %r : tensor<4xi32>
+  }
+
+  tt.func public @neg_async_wait() {
+    ttg.async_wait {num = -1 : i32}
+    tt.return
+  }
+
+  tt.func public @hint_edge_attrs(
+      %a: tensor<4xi32> {tt.divisibility = dense<1.0> : tensor<1xf32>},
+      %b: tensor<4xi32> {tt.contiguity = 4 : ui32},
+      %p: !tt.ptr<i32> {tt.divisibility = 16 : ui32},
+      %c: tensor<4xi32> {tt.divisibility = 100000000000000000000 : i128}) -> tensor<4xi32> {
+    %s = arith.addi %a, %b : tensor<4xi32>
+    %r = arith.addi %s, %c : tensor<4xi32>
+    tt.return %r : tensor<4xi32>
+  }
+
+  tt.func public @desc_0d(%d: !tt.tensordesc<f32>) -> tensor<f32> {
+    %v = tt.descriptor_load %d[] : !tt.tensordesc<f32> -> tensor<f32>
+    tt.return %v : tensor<f32>
+  }
+
+  tt.func public @desc_bad_arity(%p: !tt.ptr<f32>, %c: i32) -> tensor<4x4xf32> {
+    %d = tt.make_tensor_descriptor %p, [], [] : !tt.ptr<f32>, !tt.tensordesc<4x4xf32>
+    %v = tt.descriptor_load %d[%c, %c] : !tt.tensordesc<4x4xf32> -> tensor<4x4xf32>
+    tt.return %v : tensor<4x4xf32>
+  }
+
+  tt.func public @hist_0d(%x: tensor<4xi32>) -> tensor<i32> {
+    %h = tt.histogram %x : tensor<4xi32> -> tensor<i32>
+    tt.return %h : tensor<i32>
+  }
+
+  tt.func public @hist_2d(%x: tensor<4xi32>, %y: tensor<2x4xi32>) -> tensor<2x4xi32> {
+    %h = tt.histogram %x : tensor<4xi32> -> tensor<2x4xi32>
+    %z = arith.addi %y, %h : tensor<2x4xi32>
+    tt.return %z : tensor<2x4xi32>
+  }
+
+  tt.func public @i0_cont(%x: tensor<4xi0> {tt.contiguity = 4 : i32}) {
+    tt.return
+  }
+
+  tt.func public @atomic_rmw_bad_ret(%p: !tt.ptr<i32>, %v: i32) -> f32 {
+    %r = tt.atomic_rmw add, acq_rel, gpu, %p, %v : (!tt.ptr<i32>, i32) -> f32
+    %z = arith.addf %r, %r : f32
+    tt.return %z : f32
+  }
+
+  tt.func public @atomic_cas_bad_ret(%p: !tt.ptr<i32>, %c: i32, %v: i32) -> f32 {
+    %r = tt.atomic_cas acq_rel, gpu, %p, %c, %v : (!tt.ptr<i32>, i32, i32) -> f32
+    %z = arith.addf %r, %r : f32
+    tt.return %z : f32
+  }
+}

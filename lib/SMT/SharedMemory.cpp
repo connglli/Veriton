@@ -400,7 +400,10 @@ void MemoryState::commitAsyncGroup() {
 }
 
 void MemoryState::waitAsyncGroups(int32_t keepNum) {
-  while (static_cast<int32_t>(pendingAsyncGroups_.size()) > keepNum) {
+  if (keepNum < 0)
+    keepNum = 0;
+  while (!pendingAsyncGroups_.empty() &&
+         static_cast<int32_t>(pendingAsyncGroups_.size()) > keepNum) {
     auto grp = std::move(pendingAsyncGroups_.front());
     pendingAsyncGroups_.erase(pendingAsyncGroups_.begin());
     for (const auto &copy : grp)

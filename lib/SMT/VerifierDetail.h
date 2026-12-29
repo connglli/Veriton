@@ -56,29 +56,15 @@ inline Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK) {
   return val.bvurem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw));
 }
 
-inline llvm::SmallVector<int64_t, 4> parseHintDimVec(mlir::Attribute attr) {
-  llvm::SmallVector<int64_t, 4> out;
-  if (auto ia = mlir::dyn_cast_or_null<mlir::IntegerAttr>(attr)) {
-    out.push_back(ia.getInt());
-  } else if (auto da = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(attr)) {
-    for (const llvm::APInt &v : da.getValues<llvm::APInt>())
-      out.push_back(v.getSExtValue());
-  } else if (auto ia32 = mlir::dyn_cast_or_null<mlir::DenseI32ArrayAttr>(attr)) {
-    for (int32_t v : ia32.asArrayRef())
-      out.push_back(v);
-  }
-  return out;
-}
-
 inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::DictionaryAttr attrs,
                                       bool isTargetUB, bool skipScalarDiv,
                                       std::vector<Z3Expr> &outConds,
                                       bool *nszSignObsOut = nullptr) {
   if (!attrs || tv.elems.empty())
     return;
-  auto contVec = parseHintDimVec(attrs.get("tt.contiguity"));
-  auto divVec = parseHintDimVec(attrs.get("tt.divisibility"));
-  auto consVec = parseHintDimVec(attrs.get("tt.constancy"));
+  auto contVec = parseHintIntVec(attrs.get("tt.contiguity"));
+  auto divVec = parseHintIntVec(attrs.get("tt.divisibility"));
+  auto consVec = parseHintIntVec(attrs.get("tt.constancy"));
   if (contVec.empty() && divVec.empty() && consVec.empty())
     return;
 
@@ -156,8 +142,8 @@ inline std::optional<SymVal> makeSymbolicArg(Z3Ctx &ctx, unsigned idx, mlir::Typ
                                              std::vector<Z3Expr> &preconds, std::string &errOut) {
   if (auto tdTy = mlir::dyn_cast<mlir::triton::TensorDescType>(ty)) {
     size_t tdNumel = 0;
-    if (!numelFromShapeChecked(tdTy.getShape(), tdNumel)) {
-      errOut = "Unsupported tensor descriptor shape (dynamic or exceeds element limit)";
+    if (tdTy.getShape().empty() || !numelFromShapeChecked(tdTy.getShape(), tdNumel)) {
+      errOut = "Unsupported tensor descriptor shape (0D, dynamic, or exceeds element limit)";
       return std::nullopt;
     }
     mlir::Type ety = tdTy.getSignlessBlockType().getElementType();
@@ -212,15 +198,13 @@ inline std::optional<SymVal> makeSymbolicArg(Z3Ctx &ctx, unsigned idx, mlir::Typ
   bool isCompactPtr = mlir::isa<mlir::triton::PointerType>(ety) && ptrBits < 64;
   unsigned bakedDivBits = 0;
   if (isCompactPtr && argAttrs && numel == 1) {
-    if (auto divAttr = argAttrs.getAs<mlir::IntegerAttr>("tt.divisibility")) {
-      int64_t divK = divAttr.getInt();
-      if (divK > 1) {
-        uint64_t u = static_cast<uint64_t>(divK);
-        if ((u & (u - 1)) == 0) {
-          unsigned tz = static_cast<unsigned>(std::countr_zero(u));
-          if (tz < ptrBits - 2)
-            bakedDivBits = tz;
-        }
+    auto divVals = parseHintIntVec(argAttrs.get("tt.divisibility"));
+    if (divVals.size() == 1 && divVals[0] > 1) {
+      uint64_t u = static_cast<uint64_t>(divVals[0]);
+      if ((u & (u - 1)) == 0) {
+        unsigned tz = static_cast<unsigned>(std::countr_zero(u));
+        if (tz < ptrBits - 2)
+          bakedDivBits = tz;
       }
     }
   }

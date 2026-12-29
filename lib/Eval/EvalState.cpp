@@ -13,7 +13,7 @@ namespace veriton {
 bool isSupportedEvalType(Type ty) {
   if (auto tdTy = dyn_cast<triton::TensorDescType>(ty)) {
     size_t n = 0;
-    if (!numelFromShapeChecked(tdTy.getShape(), n))
+    if (tdTy.getShape().empty() || !numelFromShapeChecked(tdTy.getShape(), n))
       return false;
     return isSupportedEvalType(tdTy.getSignlessBlockType().getElementType());
   }

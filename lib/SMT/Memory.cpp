@@ -18,10 +18,16 @@ namespace veriton {
 std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, Type ty, unsigned ptrBits) {
   if (isa<IndexType>(ty))
     return ctx.bvSort(64);
-  if (auto it = dyn_cast<IntegerType>(ty))
-    return ctx.bvSort(std::max(1u, it.getWidth()));
-  if (isa<triton::PointerType>(ty))
+  if (auto it = dyn_cast<IntegerType>(ty)) {
+    if (it.getWidth() == 0)
+      return std::nullopt;
+    return ctx.bvSort(it.getWidth());
+  }
+  if (auto pt = dyn_cast<triton::PointerType>(ty)) {
+    if (auto pit = dyn_cast<IntegerType>(pt.getPointeeType()); pit && pit.getWidth() == 0)
+      return std::nullopt;
     return ctx.bvSort(ptrBits);
+  }
   if (isa<Float16Type>(ty))
     return ctx.fpSort(5, 11);
   if (isa<BFloat16Type>(ty))

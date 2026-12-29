@@ -85,6 +85,11 @@ template <> struct OpEval<triton::AtomicRMWOp> {
     const auto &pt = std::get<CTensor>(ec.env[o.getPtr()]);
     const auto &vt = std::get<CTensor>(ec.env[o.getVal()]);
     const CTensor *mt = o.getMask() ? &std::get<CTensor>(ec.env[o.getMask()]) : nullptr;
+    if (getElemType(o.getType()) != vt.elemTy || getShapeVec(o.getType()) != vt.shape ||
+        pt.elems.size() != vt.elems.size() || (mt && mt->elems.size() != pt.elems.size())) {
+      ec.st.err = "Unsupported tt.atomic_rmw operand/result type mismatch";
+      return false;
+    }
     unsigned nb = mlirScalarByteWidth(vt.elemTy), bw = mlirScalarBitWidth(vt.elemTy);
     bool isFP = isa<FloatType>(vt.elemTy);
     auto rmwOp = o.getAtomicRmwOp();
@@ -207,6 +212,11 @@ template <> struct OpEval<triton::AtomicCASOp> {
     const auto &pt = std::get<CTensor>(ec.env[o.getPtr()]);
     const auto &ct = std::get<CTensor>(ec.env[o.getCmp()]);
     const auto &vt = std::get<CTensor>(ec.env[o.getVal()]);
+    if (getElemType(o.getType()) != vt.elemTy || getShapeVec(o.getType()) != vt.shape ||
+        ct.elemTy != vt.elemTy || ct.shape != vt.shape || pt.elems.size() != vt.elems.size()) {
+      ec.st.err = "Unsupported tt.atomic_cas operand/result type mismatch";
+      return false;
+    }
     unsigned nb = mlirScalarByteWidth(vt.elemTy), bw = mlirScalarBitWidth(vt.elemTy);
     CTensor out{vt.shape, vt.elemTy, {}};
     for (size_t i = 0; i < pt.elems.size(); ++i) {
@@ -233,13 +243,19 @@ template <> struct OpEval<triton::AtomicCASOp> {
 template <> struct OpEval<triton::MakeTensorDescOp> {
   static bool eval(triton::MakeTensorDescOp o, EvalContext &ec) {
     auto descTy = o.getType();
+    auto bsh = descTy.getShape();
+    size_t blockNumel = 0;
+    if (bsh.empty() || !numelFromShapeChecked(bsh, blockNumel) ||
+        o.getShape().size() != bsh.size() || o.getStrides().size() != bsh.size()) {
+      ec.st.err = "Invalid tt.make_tensor_descriptor rank or block shape";
+      return false;
+    }
     CTensorDesc td;
     td.base = std::get<CTensor>(ec.env[o.getBase()]).elems[0];
     for (Value v : o.getShape())
       td.shape.push_back(std::get<CTensor>(ec.env[v]).elems[0]);
     for (Value v : o.getStrides())
       td.strides.push_back(std::get<CTensor>(ec.env[v]).elems[0]);
-    auto bsh = descTy.getShape();
     td.blockShape.assign(bsh.begin(), bsh.end());
     td.elemTy = descTy.getSignlessBlockType().getElementType();
     td.padNaN = (o.getPadding() == triton::PaddingOption::PAD_NAN);
@@ -255,6 +271,11 @@ template <> struct OpEval<triton::DescriptorLoadOp> {
     auto bsh = getShapeVec(rty);
     unsigned nb = mlirScalarByteWidth(ety);
     size_t rank = bsh.size(), n = numelFromShape(bsh);
+    if (rank == 0 || o.getIndices().size() != rank || td.shape.size() != rank ||
+        td.strides.size() != rank) {
+      ec.st.err = "Invalid tensor descriptor rank or index count";
+      return false;
+    }
     std::vector<int64_t> idx64(rank), shape64(rank);
     for (size_t d = 0; d < rank; ++d) {
       CElem ie = std::get<CTensor>(ec.env[o.getIndices()[d]]).elems[0];
@@ -305,6 +326,11 @@ template <> struct OpEval<triton::DescriptorStoreOp> {
     auto bsh = vt.shape;
     unsigned nb = mlirScalarByteWidth(vt.elemTy);
     size_t rank = bsh.size(), n = vt.elems.size();
+    if (rank == 0 || o.getIndices().size() != rank || td.shape.size() != rank ||
+        td.strides.size() != rank) {
+      ec.st.err = "Invalid tensor descriptor rank or index count";
+      return false;
+    }
     std::vector<int64_t> idx64(rank), shape64(rank);
     for (size_t d = 0; d < rank; ++d) {
       CElem ie = std::get<CTensor>(ec.env[o.getIndices()[d]]).elems[0];
@@ -347,8 +373,9 @@ template <> struct OpEval<triton::DescriptorGatherOp> {
     CElem yOffE = std::get<CTensor>(ec.env[o.getYOffset()]).elems[0];
     Type rty = o.getType();
     auto bsh = getShapeVec(rty);
-    if (bsh.size() != 2 || td.shape.size() != 2) {
-      ec.st.err = "tt.descriptor_gather requires 2D descriptor";
+    if (bsh.size() != 2 || td.shape.size() != 2 || td.strides.size() != 2 ||
+        xOffT.elems.size() != static_cast<size_t>(bsh[0])) {
+      ec.st.err = "tt.descriptor_gather requires 2D descriptor with matching offsets";
       return false;
     }
     if (yOffE.poison || td.shape[0].poison || td.shape[1].poison) {
@@ -402,8 +429,9 @@ template <> struct OpEval<triton::DescriptorScatterOp> {
     CElem yOffE = std::get<CTensor>(ec.env[o.getYOffset()]).elems[0];
     const auto &vt = std::get<CTensor>(ec.env[o.getSrc()]);
     auto bsh = vt.shape;
-    if (bsh.size() != 2 || td.shape.size() != 2) {
-      ec.st.err = "tt.descriptor_scatter requires 2D descriptor";
+    if (bsh.size() != 2 || td.shape.size() != 2 || td.strides.size() != 2 ||
+        xOffT.elems.size() != static_cast<size_t>(bsh[0])) {
+      ec.st.err = "tt.descriptor_scatter requires 2D descriptor with matching offsets";
       return false;
     }
     if (yOffE.poison || td.shape[0].poison || td.shape[1].poison) {

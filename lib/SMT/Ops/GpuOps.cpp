@@ -263,8 +263,13 @@ template <> struct OpSMT<triton::gpu::AsyncCommitGroupOp> {
 
 template <> struct OpSMT<triton::gpu::AsyncWaitOp> {
   static bool toSMT(triton::gpu::AsyncWaitOp o, ExecContext &ec) {
+    int32_t num = static_cast<int32_t>(o.getNum());
+    if (num < 0) {
+      ec.st.errorMsg = "Unsupported negative ttg.async_wait num";
+      return false;
+    }
     if (!ec.pathCond.isFalse())
-      ec.st.mem.waitAsyncGroups(o.getNum());
+      ec.st.mem.waitAsyncGroups(num);
     if (o->getNumResults() > 0)
       ec.setRes(*o, 0, AsyncTokenVal{});
     return true;
