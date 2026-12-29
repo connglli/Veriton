@@ -294,7 +294,8 @@ template <> struct OpSMT<triton::ExternElementwiseOp> {
     std::string libPath = o.getLibpath().str();
     std::string symName = o.getSymbol().str();
     std::string ufKey = "extern:" + std::to_string(libName.size()) + ":" + libName + ":" +
-                        std::to_string(libPath.size()) + ":" + libPath + ":" + symName;
+                        std::to_string(libPath.size()) + ":" + libPath + ":" +
+                        std::to_string(symName.size()) + ":" + symName;
     auto uf = ec.st.shared().getUF(ufKey, dom, *rng);
     auto outShape = getShapeVec(rty);
     size_t n = 0;

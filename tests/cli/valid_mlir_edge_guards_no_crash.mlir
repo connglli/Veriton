@@ -47,6 +47,14 @@
 // RUN: bash -c 'out=$(%veriton-exec --func=dot_fp8_i32 %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "dot"'
 // RUN: bash -c 'out=$(%veriton-eval --eval --func=dot_fp8_i32 %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
 // RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @src(%%p: !tt.ptr<i8>) -> !tt.ptr<i8> { tt.return %%p : !tt.ptr<i8> } tt.func @tgt(%%p: !tt.ptr<!tt.fp4e2m1x2>) -> !tt.ptr<!tt.fp4e2m1x2> { tt.return %%p : !tt.ptr<!tt.fp4e2m1x2> } }" | %veriton-tv -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "mismatch"'
+// RUN: bash -c 'out=$(%veriton-exec --check-ub --func=extern_uf_arity_collision %s); rc=$?; test "$rc" -eq 0 && echo "$out" | grep -q "Status: UB-free"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @rec(%%x: i32) -> i32 { %%r = tt.call @rec(%%x) : (i32) -> i32 tt.return %%r : i32 } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "cyclic"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @rec(%%x: i32) -> i32 { %%r = tt.call @rec(%%x) : (i32) -> i32 tt.return %%r : i32 } }" | %veriton-eval --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @a(%%x: i32) -> i32 { %%r = tt.call @b(%%x) : (i32) -> i32 tt.return %%r : i32 } tt.func @b(%%x: i32) -> i32 { %%r = tt.call @a(%%x) : (i32) -> i32 tt.return %%r : i32 } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "cyclic"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { llvm.func @ind(%%fp: !llvm.ptr, %%x: i32) -> i32 { %%r = llvm.call %%fp(%%x) : !llvm.ptr, (i32) -> i32 llvm.return %%r : i32 } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "indirect"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { llvm.func @ind(%%fp: !llvm.ptr, %%x: i32) -> i32 { %%r = llvm.call %%fp(%%x) : !llvm.ptr, (i32) -> i32 llvm.return %%r : i32 } }" | %veriton-eval --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { llvm.func @v(i32, ...) -> i32 llvm.func @caller(%%a: i32, %%b: i32) -> i32 { %%r = llvm.call @v(%%a, %%b) vararg(!llvm.func<i32 (i32, ...)>) : (i32, i32) -> i32 llvm.return %%r : i32 } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "variadic"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { llvm.func @v(i32, ...) -> i32 llvm.func @caller(%%a: i32, %%b: i32) -> i32 { %%r = llvm.call @v(%%a, %%b) vararg(!llvm.func<i32 (i32, ...)>) : (i32, i32) -> i32 llvm.return %%r : i32 } }" | %veriton-eval --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @extern_scalar_vec(%x: i32, %y: tensor<4xi32>) -> tensor<4xi32> {
     %r = tt.extern_elementwise %x, %y {libname = "", libpath = "", pure = true, symbol = "foo"} : (i32, tensor<4xi32>) -> tensor<4xi32>
@@ -138,5 +146,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   tt.func public @dot_fp8_i32(%a: tensor<2x2xf8E4M3FN>, %b: tensor<2x2xf8E4M3FN>, %c: tensor<2x2xi32>) -> tensor<2x2xi32> {
     %r = tt.dot %a, %b, %c : tensor<2x2xf8E4M3FN> * tensor<2x2xf8E4M3FN> -> tensor<2x2xi32>
     tt.return %r : tensor<2x2xi32>
+  }
+
+  tt.func public @extern_uf_arity_collision(%x: i32) -> i32 {
+    %a = tt.extern_elementwise %x, %x {libname = "", libpath = "", pure = true, symbol = "f"} : (i32, i32) -> i32
+    %b = tt.extern_elementwise %x {libname = "", libpath = "", pure = true, symbol = "f_2147483751"} : (i32) -> i32
+    %c = tt.extern_elementwise %x {libname = "", libpath = "", pure = true, symbol = "f_2147483753"} : (i32) -> i32
+    %d = tt.extern_elementwise %x {libname = "", libpath = "", pure = true, symbol = "f_2147483754"} : (i32) -> i32
+    %e = tt.extern_elementwise %x {libname = "", libpath = "", pure = true, symbol = "f_2147483755"} : (i32) -> i32
+    %s1 = arith.addi %a, %b : i32
+    %s2 = arith.addi %c, %d : i32
+    %s3 = arith.addi %s1, %s2 : i32
+    %s4 = arith.addi %s3, %e : i32
+    tt.return %s4 : i32
   }
 }

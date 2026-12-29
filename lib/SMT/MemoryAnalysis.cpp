@@ -142,26 +142,33 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
         ptrEscapes = true;
 
     for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
-      if (!isa<triton::PointerType>(getElemType(fi.getArgumentTypes()[i])))
+      Type argElemTy = getElemType(fi.getArgumentTypes()[i]);
+      DictionaryAttr attrs = fi.getArgAttrDict(i);
+      if (!attrs)
         continue;
-      if (DictionaryAttr attrs = fi.getArgAttrDict(i)) {
-        auto handleDivVal = [&](int64_t dk) {
-          if (dk > 1) {
-            uint64_t u = static_cast<uint64_t>(dk);
-            if ((u & (u - 1)) != 0 || u >= (1ULL << 30))
-              ptrEscapes = true;
-            else
-              maxPtrDiv = std::max(maxPtrDiv, u);
-          }
-        };
-        if (Attribute da = attrs.get("tt.divisibility")) {
-          auto vals = parseHintIntVec(da);
-          if (vals.empty())
+      if (isa<FloatType>(argElemTy)) {
+        for (int64_t c : parseHintIntVec(attrs.get("tt.constancy")))
+          if (c > 1)
+            needsFPRawBits = true;
+      }
+      if (!isa<triton::PointerType>(argElemTy))
+        continue;
+      auto handleDivVal = [&](int64_t dk) {
+        if (dk > 1) {
+          uint64_t u = static_cast<uint64_t>(dk);
+          if ((u & (u - 1)) != 0 || u >= (1ULL << 30))
             ptrEscapes = true;
           else
-            for (int64_t v : vals)
-              handleDivVal(v);
+            maxPtrDiv = std::max(maxPtrDiv, u);
         }
+      };
+      if (Attribute da = attrs.get("tt.divisibility")) {
+        auto vals = parseHintIntVec(da);
+        if (vals.empty())
+          ptrEscapes = true;
+        else
+          for (int64_t v : vals)
+            handleDivVal(v);
       }
     }
 

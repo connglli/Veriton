@@ -40,7 +40,7 @@ SharedEnv::~SharedEnv() {
 
 Z3_func_decl SharedEnv::getUF(const std::string &name, const std::vector<Z3Sort> &dom,
                               const Z3Sort &rng) {
-  std::string key = name;
+  std::string key = std::to_string(name.size()) + ":" + name + ":" + std::to_string(dom.size());
   for (const auto &d : dom) {
     key += "_";
     key += std::to_string(Z3_get_sort_id(ctx.raw(), d.raw()));

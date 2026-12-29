@@ -1,12 +1,15 @@
 #include "veriton/Common.h"
 
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/Verifier.h"
+#include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Pass/PassRegistry.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/SourceMgr.h"
 
@@ -371,10 +374,33 @@ static bool isSafeAxisInfoType(Type ty) {
 
 bool validateModuleAxisHints(ModuleOp mod, std::string &errOut) {
   constexpr llvm::StringLiteral kHints[] = {"tt.divisibility", "tt.contiguity", "tt.constancy"};
+  mlir::SymbolTableCollection symTables;
+  llvm::DenseMap<Operation *, llvm::SmallVector<Operation *, 4>> callEdges;
   bool ok = true;
   mod.walk([&](Operation *op) {
     if (!ok)
       return;
+    if (auto callOp = dyn_cast<CallOpInterface>(op)) {
+      Operation *resolved = callOp.resolveCallableInTable(&symTables);
+      auto callee = dyn_cast_or_null<FunctionOpInterface>(resolved);
+      if (!callee) {
+        errOut = "Unsupported indirect or unresolved call for AxisInfo analysis";
+        ok = false;
+        return;
+      }
+      if (callOp->getNumOperands() > callee.getNumArguments()) {
+        errOut = "Unsupported variadic or mismatched call arity for AxisInfo analysis";
+        ok = false;
+        return;
+      }
+      auto caller = op->getParentOfType<FunctionOpInterface>();
+      if (!caller) {
+        errOut = "Unsupported call outside function for AxisInfo analysis";
+        ok = false;
+        return;
+      }
+      callEdges[caller.getOperation()].push_back(callee.getOperation());
+    }
     for (Type rt : op->getResultTypes()) {
       if (!isSafeAxisInfoType(rt)) {
         errOut = "Unsupported unranked, dynamic, or zero-sized type for AxisInfo analysis";
@@ -450,7 +476,31 @@ bool validateModuleAxisHints(ModuleOp mod, std::string &errOut) {
       }
     }
   });
-  return ok;
+  if (!ok)
+    return false;
+  llvm::DenseMap<Operation *, uint8_t> color;
+  auto hasCycle = [&](auto &self, Operation *u) -> bool {
+    color[u] = 1;
+    auto it = callEdges.find(u);
+    if (it != callEdges.end()) {
+      for (Operation *v : it->second) {
+        uint8_t c = color.lookup(v);
+        if (c == 1)
+          return true;
+        if (c == 0 && self(self, v))
+          return true;
+      }
+    }
+    color[u] = 2;
+    return false;
+  };
+  for (const auto &kv : callEdges) {
+    if (color.lookup(kv.first) == 0 && hasCycle(hasCycle, kv.first)) {
+      errOut = "Unsupported cyclic call graph for AxisInfo analysis";
+      return false;
+    }
+  }
+  return true;
 }
 
 } // namespace veriton
