@@ -249,6 +249,30 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
                 elapsed()};
       }
     }
+    if (!st.hitUnrollBound.isFalse() && !st.ub.isTrue()) {
+      Z3Solver boundSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
+      for (const auto &p : preconds)
+        if (!p.isTrue())
+          boundSolver.add(p);
+      if (!st.ub.isFalse())
+        boundSolver.add(st.ub.lnot());
+      boundSolver.add(st.hitUnrollBound.lnot());
+      if (boundSolver.check() != Z3_L_TRUE) {
+        Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
+        for (const auto &p : preconds)
+          if (!p.isTrue())
+            defSolver.add(p);
+        if (!st.ub.isFalse())
+          defSolver.add(st.ub.lnot());
+        if (defSolver.check() != Z3_L_FALSE)
+          return {VerifyStatus::Unknown,
+                  "All defined executions exceed unroll bound; increase --unroll",
+                  "",
+                  {},
+                  checked,
+                  elapsed()};
+      }
+    }
   }
 
   if (!opts.funcFilter.empty() && !matchedAny)

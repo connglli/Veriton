@@ -154,20 +154,6 @@ bool parseI64(llvm::StringRef s, int64_t &out, unsigned radix) {
   return !s.getAsInteger(radix, out);
 }
 
-bool parseDouble(llvm::StringRef s, double &out) {
-  s = s.trim();
-  if (s.empty())
-    return false;
-  std::string tmp = s.str();
-  errno = 0;
-  char *end = nullptr;
-  double v = std::strtod(tmp.c_str(), &end);
-  if (end == tmp.c_str() || *end != '\0' || (errno == ERANGE && !std::isfinite(v)))
-    return false;
-  out = v;
-  return true;
-}
-
 bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs, std::map<unsigned, std::string> &out,
                          std::string &errOut) {
   for (const std::string &a : rawArgs) {

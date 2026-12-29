@@ -162,7 +162,7 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
   };
   auto srcFI = dyn_cast<FunctionOpInterface>(srcFunc);
   auto tgtFI = dyn_cast<FunctionOpInterface>(tgtFunc);
-  if (!srcFI || !tgtFI)
+  if (!srcFI || !tgtFI || srcFI.isExternal() || tgtFI.isExternal())
     return {};
   auto argTys = srcFI.getArgumentTypes();
   auto tgtArgTys = tgtFI.getArgumentTypes();

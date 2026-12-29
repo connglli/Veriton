@@ -13,6 +13,10 @@ namespace veriton {
 
 bool ConcreteExec::execFunc(Operation *fn, const std::vector<CVal> &args, std::vector<CVal> &rets,
                             std::vector<std::pair<Value, CVal>> *rec) {
+  if (!fn || fn->getNumRegions() == 0 || fn->getRegion(0).empty()) {
+    st_.err = "Cannot execute external function declaration";
+    return false;
+  }
   Region &body = fn->getRegion(0);
   Block &entry = body.front();
   llvm::DenseMap<Value, CVal> env;

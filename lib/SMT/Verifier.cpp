@@ -45,6 +45,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
   auto tgtFI = dyn_cast<FunctionOpInterface>(tgtFunc);
   if (!srcFI || !tgtFI)
     return {VerifyStatus::Error, "Operations are not FunctionOpInterface", {}, elapsed()};
+  if (srcFI.isExternal() || tgtFI.isExternal())
+    return {VerifyStatus::Error, "Cannot verify external function declaration", {}, elapsed()};
 
   auto srcArgTys = srcFI.getArgumentTypes();
   auto tgtArgTys = tgtFI.getArgumentTypes();
@@ -111,6 +113,13 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
       msg += " " + a;
     return {VerifyStatus::Unknown, msg, {}, elapsed()};
   }
+
+  if (!srcResTys.empty() && srcRets.size() != srcResTys.size() && srcSt.ub.isFalse() &&
+      srcSt.hitUnrollBound.isFalse())
+    return {VerifyStatus::Error, "src: Function did not produce return values", {}, elapsed()};
+  if (!tgtResTys.empty() && tgtRets.size() != tgtResTys.size() && tgtSt.ub.isFalse() &&
+      tgtSt.hitUnrollBound.isFalse())
+    return {VerifyStatus::Error, "tgt: Function did not produce return values", {}, elapsed()};
 
   // Syntactic fast-path: build return and memory queries before allocating Z3Solver
   // so syntactically identical transformations finish with zero solver calls.
@@ -206,7 +215,38 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
                         /*hasSmtStats=*/true};
   };
 
+  // Guard against vacuous proofs where every defined execution hits the unroll bound
+  // (e.g., a static loop with trip count > --unroll or a CFG loop that never returns).
+  auto isVacuousUnrollBound = [&]() -> bool {
+    if (srcSt.hitUnrollBound.isFalse() && tgtSt.hitUnrollBound.isFalse())
+      return false;
+    if (srcSt.ub.isTrue())
+      return false;
+    Z3Solver boundSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
+    for (const auto &p : preconds)
+      if (!p.isTrue())
+        boundSolver.add(p);
+    if (!srcSt.ub.isFalse())
+      boundSolver.add(srcSt.ub.lnot());
+    if (!srcSt.hitUnrollBound.isFalse())
+      boundSolver.add(srcSt.hitUnrollBound.lnot());
+    if (!tgtSt.hitUnrollBound.isFalse())
+      boundSolver.add(tgtSt.hitUnrollBound.lnot());
+    if (boundSolver.check() == Z3_L_TRUE)
+      return false;
+    Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 1000));
+    for (const auto &p : preconds)
+      if (!p.isTrue())
+        defSolver.add(p);
+    if (!srcSt.ub.isFalse())
+      defSolver.add(srcSt.ub.lnot());
+    return defSolver.check() != Z3_L_FALSE;
+  };
+
   if (!needUBCheck && !needRetCheck && !needMemCheck && !needVolCheck) {
+    if (isVacuousUnrollBound())
+      return finish(VerifyStatus::Unknown,
+                    "All defined executions exceed unroll bound; increase --unroll");
     stats.syntacticFastPath = true;
     return finish(VerifyStatus::Correct, "Transformation seems to be correct!");
   }
@@ -391,6 +431,10 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
       return finish(VerifyStatus::Unknown,
                     "Solver unknown on volatile accesses: " + solver.reasonUnknown());
   }
+
+  if (isVacuousUnrollBound())
+    return finish(VerifyStatus::Unknown,
+                  "All defined executions exceed unroll bound; increase --unroll");
 
   return finish(VerifyStatus::Correct, "Transformation seems to be correct!");
 }

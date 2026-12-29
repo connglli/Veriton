@@ -49,7 +49,6 @@ bool parseArgAssignments(llvm::ArrayRef<std::string> rawArgs, std::map<unsigned,
 // Exception-free numeric parsers (safe under -fno-exceptions).
 bool parseU64(llvm::StringRef s, uint64_t &out, unsigned radix = 0);
 bool parseI64(llvm::StringRef s, int64_t &out, unsigned radix = 0);
-bool parseDouble(llvm::StringRef s, double &out);
 
 //===----------------------------------------------------------------------===//
 // Shared scalar / tensor shape & indexing helpers
