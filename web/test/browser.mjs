@@ -3,6 +3,7 @@
 
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,16 +11,35 @@ const testDir = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(testDir, "..");
 const distDir = join(webRoot, "dist");
 const chromeBin = process.env.CHROME_BIN || "/usr/bin/google-chrome";
-const port = Number(process.env.WEB_TEST_PORT || "18765");
+
+function getFreePort() {
+  return new Promise((resolvePort, rejectPort) => {
+    const srv = createServer();
+    srv.unref();
+    srv.on("error", rejectPort);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const chosen = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? rejectPort(err) : resolvePort(chosen)));
+    });
+  });
+}
+
+const port = process.env.WEB_TEST_PORT ? Number(process.env.WEB_TEST_PORT) : await getFreePort();
 const url = `http://127.0.0.1:${port}/`;
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function waitForHttp(targetUrl, timeoutMs = 10000) {
+async function waitForHttp(targetUrl, serverProc, timeoutMs = 10000) {
+  let serverExit = null;
+  serverProc.once("exit", (code, sig) => {
+    serverExit = `http.server exited early (code=${code}, signal=${sig})`;
+  });
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (serverExit) throw new Error(serverExit);
     try {
       const resp = await fetch(targetUrl);
       if (resp.ok) return;
@@ -114,7 +134,7 @@ const chrome = spawn(
 
 let cdp = null;
 try {
-  await waitForHttp(url);
+  await waitForHttp(url, server);
 
   const wsUrl = await new Promise((resolveWs, rejectWs) => {
     let stderrBuf = "";
@@ -149,7 +169,14 @@ try {
   });
 
   await cdp.send("Page.navigate", { url });
-  await sleep(1000);
+  const domDeadline = Date.now() + 15000;
+  while (Date.now() < domDeadline) {
+    const ready = await cdp.eval(
+      `Boolean(document.getElementById('run') && (document.getElementById('examples')?.options.length || 0) > 0)`,
+    );
+    if (ready) break;
+    await sleep(100);
+  }
 
   // 1. Default example: verified tensor add commutativity
   await cdp.eval(`document.getElementById('run').click()`);

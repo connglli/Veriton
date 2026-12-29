@@ -37,18 +37,28 @@ export async function invoke(create, request, binary, started = performance.now(
     },
   };
 
+  /** @type {((err: unknown) => void) | null} */
+  let rejectInstantiate = null;
+  const instantiateErr = new Promise((_resolve, reject) => {
+    rejectInstantiate = reject;
+  });
+
   if (binary instanceof WebAssembly.Module) {
     options.instantiateWasm = (imports, receive) => {
-      WebAssembly.instantiate(binary, imports).then((instance) => {
-        receive(instance, binary);
-      });
+      WebAssembly.instantiate(binary, imports)
+        .then((instance) => {
+          receive(instance, binary);
+        })
+        .catch((err) => {
+          rejectInstantiate?.(err);
+        });
       return {};
     };
   } else {
     options.wasmBinary = binary;
   }
 
-  const tool = await create(options);
+  const tool = await Promise.race([create(options), instantiateErr]);
   for (const [path, text] of Object.entries(request.files ?? {})) {
     const slash = path.lastIndexOf("/");
     if (slash > 0) tool.FS.mkdirTree(path.slice(0, slash));
@@ -58,7 +68,7 @@ export async function invoke(create, request, binary, started = performance.now(
   const ready = performance.now();
   let exit = 2;
   try {
-    exit = tool.callMain(request.args);
+    exit = tool.callMain([...request.args]);
   } catch (err) {
     if (err && typeof err === "object" && "status" in err && typeof err.status === "number") {
       exit = err.status;

@@ -100,15 +100,22 @@ emcmake="$sdk/upstream/emscripten/emcmake"
 
 # 2. Isolated Triton checkout (never mutates a user's native checkout)
 triton_src="$BUILD_ROOT/triton-src"
-if [[ ! -e "$triton_src" ]]; then
-  if [[ -n "${VERITON_WEB_TRITON_SRC:-}" ]]; then
-    run git clone --shared "$VERITON_WEB_TRITON_SRC" "$triton_src"
-    run git -C "$triton_src" checkout --detach "$TRITON_PIN"
+triton_stamp="$triton_src/.veriton-stamp"
+if [[ ! -f "$triton_stamp" || "$(cat "$triton_stamp")" != "$TRITON_PIN" ]]; then
+  if [[ -d "$triton_src/.git" ]] && [[ "$(git -C "$triton_src" rev-parse HEAD 2>/dev/null || true)" == "$TRITON_PIN" ]]; then
+    printf '%s\n' "$TRITON_PIN" >"$triton_stamp"
   else
-    run git init "$triton_src"
-    run git -C "$triton_src" remote add origin https://github.com/triton-lang/triton.git
-    run git -C "$triton_src" fetch --depth 1 origin "$TRITON_PIN"
-    run git -C "$triton_src" checkout FETCH_HEAD
+    rm -rf "$triton_src"
+    if [[ -n "${VERITON_WEB_TRITON_SRC:-}" ]]; then
+      run git clone --shared "$VERITON_WEB_TRITON_SRC" "$triton_src"
+      run git -C "$triton_src" checkout --detach "$TRITON_PIN"
+    else
+      run git init "$triton_src"
+      run git -C "$triton_src" remote add origin https://github.com/triton-lang/triton.git
+      run git -C "$triton_src" fetch --depth 1 origin "$TRITON_PIN"
+      run git -C "$triton_src" checkout FETCH_HEAD
+    fi
+    printf '%s\n' "$TRITON_PIN" >"$triton_stamp"
   fi
 fi
 require_revision "$triton_src" "$TRITON_PIN"
@@ -124,13 +131,20 @@ if [[ -n "${VERITON_WEB_LLVM_SRC:-}" ]]; then
   require_revision "$llvm_src" "$llvm_pin"
 else
   llvm_src="$BUILD_ROOT/llvm-src"
-  if [[ ! -e "$llvm_src/.git" ]]; then
-    run git init "$llvm_src"
-    run git -C "$llvm_src" remote add origin https://github.com/llvm/llvm-project.git
-    run git -C "$llvm_src" sparse-checkout init --cone
-    run git -C "$llvm_src" sparse-checkout set cmake llvm mlir third-party libc
-    run git -C "$llvm_src" fetch --depth 1 --filter=blob:none origin "$llvm_pin"
-    run git -C "$llvm_src" checkout FETCH_HEAD
+  llvm_stamp="$llvm_src/.veriton-stamp"
+  if [[ ! -f "$llvm_stamp" || "$(cat "$llvm_stamp")" != "$llvm_pin" ]]; then
+    if [[ -d "$llvm_src/.git" ]] && [[ "$(git -C "$llvm_src" rev-parse HEAD 2>/dev/null || true)" == "$llvm_pin" ]]; then
+      printf '%s\n' "$llvm_pin" >"$llvm_stamp"
+    else
+      rm -rf "$llvm_src"
+      run git init "$llvm_src"
+      run git -C "$llvm_src" remote add origin https://github.com/llvm/llvm-project.git
+      run git -C "$llvm_src" sparse-checkout init --cone
+      run git -C "$llvm_src" sparse-checkout set cmake llvm mlir third-party libc
+      run git -C "$llvm_src" fetch --depth 1 --filter=blob:none origin "$llvm_pin"
+      run git -C "$llvm_src" checkout FETCH_HEAD
+      printf '%s\n' "$llvm_pin" >"$llvm_stamp"
+    fi
   fi
   require_revision "$llvm_src" "$llvm_pin"
 fi
@@ -203,15 +217,28 @@ if [[ -n "${VERITON_WEB_Z3_SRC:-}" ]]; then
   require_revision "$z3_src" "$Z3_PIN"
 else
   z3_src="$BUILD_ROOT/z3-src"
-  if [[ ! -e "$z3_src" ]]; then
-    run git clone --depth 1 --branch "$Z3_TAG" https://github.com/Z3Prover/z3.git "$z3_src"
+  z3_src_stamp="$z3_src/.veriton-stamp"
+  if [[ ! -f "$z3_src_stamp" || "$(cat "$z3_src_stamp")" != "$Z3_PIN" ]]; then
+    if [[ -d "$z3_src/.git" ]] && [[ "$(git -C "$z3_src" rev-parse HEAD 2>/dev/null || true)" == "$Z3_PIN" ]]; then
+      printf '%s\n' "$Z3_PIN" >"$z3_src_stamp"
+    else
+      rm -rf "$z3_src"
+      run git clone --depth 1 --branch "$Z3_TAG" https://github.com/Z3Prover/z3.git "$z3_src"
+      printf '%s\n' "$Z3_PIN" >"$z3_src_stamp"
+    fi
   fi
   require_revision "$z3_src" "$Z3_PIN"
 fi
 
 z3_build="$BUILD_ROOT/z3-wasm"
 z3_install="$BUILD_ROOT/z3-install"
-if [[ ! -f "$z3_install/lib/libz3.a" ]]; then
+z3_install_stamp="$z3_install/.veriton-stamp"
+z3_install_key="${Z3_PIN}:${EMSDK_VERSION}"
+if [[ -f "$z3_install/lib/libz3.a" && ! -f "$z3_install_stamp" && -f "$z3_build/build.ninja" ]]; then
+  printf '%s\n' "$z3_install_key" >"$z3_install_stamp"
+fi
+if [[ ! -f "$z3_install/lib/libz3.a" || ! -f "$z3_install_stamp" || "$(cat "$z3_install_stamp")" != "$z3_install_key" ]]; then
+  rm -rf "$z3_install"
   run "$emcmake" cmake -S "$z3_src" -B "$z3_build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DZ3_BUILD_LIBZ3_SHARED=OFF \
@@ -225,6 +252,7 @@ if [[ ! -f "$z3_install/lib/libz3.a" ]]; then
     "-DCMAKE_INSTALL_PREFIX=$z3_install"
   run cmake --build "$z3_build" --parallel "$jobs" --target libz3
   run cmake --install "$z3_build"
+  printf '%s\n' "$z3_install_key" >"$z3_install_stamp"
 fi
 
 # 6. Cross-compile only the LLVM + MLIR libraries needed by Triton & Veriton

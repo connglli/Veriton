@@ -20,6 +20,7 @@ interface ActiveRun {
   tool: ToolName;
   tokens: string[];
   startedAt: number;
+  timeoutSec: number;
 }
 
 interface RunOutput {
@@ -123,7 +124,19 @@ function updateEditorHint() {
 
 function isInfoOnlyArgs(tokens: string[]): boolean {
   return tokens.some(
-    (t) => t === "-h" || t === "--help" || t === "-help" || t === "--version" || t === "--list-ops",
+    (t) =>
+      t === "-h" ||
+      t === "--help" ||
+      t === "-help" ||
+      t === "--help-hidden" ||
+      t === "-help-hidden" ||
+      t === "--help-list" ||
+      t === "-help-list" ||
+      t === "--help-list-hidden" ||
+      t === "-help-list-hidden" ||
+      t === "--version" ||
+      t === "-version" ||
+      t === "--list-ops",
   );
 }
 
@@ -234,7 +247,9 @@ function classifyVerdict(tool: ToolName, tokens: string[], out: RunOutput): [Ver
   if (tool === "veriton-tv") {
     if (out.exit === 0) return ["verified", "VERIFIED"];
     if (out.exit === 1) return ["refuted", "REFUTED"];
-    if (out.stdout.includes("UNKNOWN:")) return ["unknown", "UNKNOWN"];
+    if (out.stdout.includes("UNKNOWN:") || /"status"\s*:\s*"unknown"/.test(out.stdout)) {
+      return ["unknown", "UNKNOWN"];
+    }
     return ["error", "ERROR"];
   }
   if (tool === "veriton-exec") {
@@ -244,8 +259,13 @@ function classifyVerdict(tool: ToolName, tokens: string[], out: RunOutput): [Ver
     return ["error", "ERROR"];
   }
   if (out.exit === 0) return ["verified", "OK"];
-  if (out.exit === 1) return ["refuted", "MISMATCH"];
+  if (out.exit === 1) {
+    return tokens.includes("--eval") ? ["refuted", "UB"] : ["refuted", "MISMATCH"];
+  }
   if (out.exit === 3) return ["unknown", "UB"];
+  if (out.stdout.includes("EVAL_BOUND_HIT") || out.stdout.includes("EVAL_APPROX")) {
+    return ["unknown", "UNKNOWN"];
+  }
   return ["error", "ERROR"];
 }
 
@@ -297,6 +317,12 @@ function ensureWorker(): Worker {
         setWasmBadge("ready", `WASM Ready (${mb} MB gz)`);
       } else if (msg.phase === "running") {
         setStatus("running", "RUNNING");
+        const cur = activeRun;
+        if (cur && msg.id === cur.id && cur.timeoutSec > 0 && timeoutTimer === null) {
+          timeoutTimer = window.setTimeout(() => {
+            cancelActiveRun(`Wall timeout (${cur.timeoutSec}s)`);
+          }, cur.timeoutSec * 1000);
+        }
       }
       return;
     }
@@ -322,10 +348,10 @@ function ensureWorker(): Worker {
 
   worker.addEventListener("error", (ev) => {
     finishRun();
+    terminateWorker();
     setWasmBadge("error", "Worker Crashed");
     setStatus("error", "ERROR", "Worker error");
     renderFormattedOutput("", ev.message || "Unexpected Web Worker failure.");
-    terminateWorker();
   });
 
   return worker;
@@ -351,11 +377,13 @@ function runCurrent() {
     return;
   }
 
+  const timeoutSec = Number(el.timeoutSelect.value);
   const run: ActiveRun = {
     id: ++nextRunId,
     tool: inv.tool,
     tokens: inv.tokens,
     startedAt: performance.now(),
+    timeoutSec: Number.isFinite(timeoutSec) && timeoutSec > 0 ? timeoutSec : 0,
   };
   activeRun = run;
 
@@ -371,13 +399,6 @@ function runCurrent() {
     const secs = (performance.now() - run.startedAt) / 1000;
     el.elapsed.textContent = `${secs.toFixed(1)} s`;
   }, 100);
-
-  const timeoutSec = Number(el.timeoutSelect.value);
-  if (timeoutSec > 0) {
-    timeoutTimer = window.setTimeout(() => {
-      cancelActiveRun(`Wall timeout (${timeoutSec}s)`);
-    }, timeoutSec * 1000);
-  }
 
   ensureWorker().postMessage({
     type: "run",

@@ -45,7 +45,7 @@ If `Z3_INCLUDE_DIR` and `Z3_LIBRARY` are already set in `triton_link.cmake` or i
 
 ## Usage
 
-Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` to list tool options (MLIR/LLVM internal flags are hidden by default and available via `--help-hidden`).
+Run `build/veriton-tv -h`, `build/veriton-exec -h`, `build/veriton-eval -h`, or `build/triton-exec -h` to list tool options (MLIR/LLVM internal flags are hidden by default and available via `--help-hidden`).
 
 ```bash
 # 1. Translation validation & AxisInfo soundness (veriton-tv)
@@ -68,6 +68,7 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 ./build/veriton-eval --passes="triton-licm" --arg=0=#x00000001 kernel.mlir
 ./build/veriton-eval --check-axis-info --arg=0=#x7fffffff kernel.mlir
 ./build/veriton-eval --eval --cex-full --arg=0=2.5 kernel.mlir
+./build/veriton-eval --eval --dump-mem --arg=0=0x10000 --mem=0x10000=01000000 --program-id=0 --num-programs=1 kernel.mlir
 
 # 4. Veriton-free Triton GPU & multi-profile oracle (build/triton-exec)
 ./build/triton-exec --list-profiles
@@ -80,8 +81,17 @@ Run `build/veriton-tv -h`, `build/veriton-exec -h`, or `build/veriton-eval -h` t
 
 - `veriton-tv`: `0` = verified correct, `1` = counterexample / verifier failure found, `2` = error, unsupported IR, or Z3 unknown.
 - `veriton-exec`: `0` = completed cleanly, `1` = always-UB (or reachable UB/poison when `--check-ub` / `--check-poison` is set), `2` = error, unsupported IR, or Z3 unknown.
-- `veriton-eval`: `0` = equal / concrete check passed, `1` = concrete mismatch / UB / AxisInfo violation confirmed, `2` = error, unsupported IR, or unroll bound hit, `3` = source (or `--check-axis-info` target) triggered UB on supplied inputs.
-- `triton-exec`: `0` = ran/compiled cleanly (or `--diff` / `--compare-eval` outputs match bit-for-bit across written and unwritten buffer bytes), `1` = output mismatch detected, `2` = error or unavailable GPU/profile.
+- `veriton-eval`: `0` = equal / concrete check passed, `1` = concrete mismatch / UB / AxisInfo violation confirmed, `2` = error, unsupported IR, approximation, or unroll bound hit, `3` = source (or `--check-axis-info` target) triggered UB on supplied inputs.
+- `triton-exec`: `0` = ran/compiled cleanly (or `--diff` / `--compare-eval` outputs match bit-for-bit across written and unwritten buffer bytes, or `--check-gpu` succeeded), `1` = output mismatch detected (or `--check-gpu` unavailable), `2` = CLI or runtime error.
+
+## Web Playground
+
+The `web/` directory builds a static WebAssembly playground running `veriton-tv`, `veriton-exec`, and `veriton-eval` locally in the browser:
+
+```bash
+./web/build.sh --jobs 4
+python3 -m http.server 8000 --directory web/dist
+```
 
 ## Testing
 
