@@ -1,11 +1,13 @@
 #include "EvalRegistry.h"
 
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 using namespace mlir;
 
@@ -246,32 +248,39 @@ bool ConcreteExec::execStructuredControlFlow(Operation &op, llvm::DenseMap<Value
 
 bool ConcreteExec::execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
                           std::vector<std::pair<Value, CVal>> *rec) {
-  auto checkScalarTy = [&](Type ty) -> bool {
-    if (auto st = dyn_cast<ShapedType>(ty)) {
-      size_t n = 0;
-      if (!numelFromShapeChecked(st.getShape(), n)) {
-        st_.err = "Unsupported tensor/memdesc shape (dynamic or exceeds element limit)";
+  auto checkOpTy = [&](Type ty) -> bool {
+    if (isa<triton::gpu::AsyncTokenType>(ty))
+      return true;
+    if (auto bdTy = dyn_cast<triton::amdgpu::BufferDescType>(ty)) {
+      if (!isSupportedEvalType(bdTy.getElementType())) {
+        st_.err = "Unsupported buffer descriptor element type";
         return false;
       }
+      return true;
     }
-    Type ety = getElemType(ty);
-    if (auto it = dyn_cast<IntegerType>(ety); it && (it.getWidth() == 0 || it.getWidth() > 64)) {
-      st_.err = "Unsupported integer width";
-      return false;
+    if (auto mdTy = dyn_cast<triton::gpu::MemDescType>(ty)) {
+      size_t n = 0;
+      if (!numelFromShapeChecked(mdTy.getShape(), n)) {
+        st_.err = "Unsupported memdesc shape (dynamic or exceeds element limit)";
+        return false;
+      }
+      if (!isSupportedEvalType(mdTy.getElementType())) {
+        st_.err = "Unsupported memdesc element type";
+        return false;
+      }
+      return true;
     }
-    if (isa<FloatType>(ety) &&
-        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type, Float8E4M3FNType>(
-            ety)) {
-      st_.err = "Unsupported floating-point type";
+    if (!isSupportedEvalType(ty)) {
+      st_.err = "Unsupported op operand/result type";
       return false;
     }
     return true;
   };
   for (Type rty : op.getResultTypes())
-    if (!checkScalarTy(rty))
+    if (!checkOpTy(rty))
       return false;
   for (Type oty : op.getOperandTypes())
-    if (!checkScalarTy(oty))
+    if (!checkOpTy(oty))
       return false;
   EvalContext ec{*this, st_, env, rec};
   if (auto res = EvalOpRegistry::instance().dispatch(op, ec))

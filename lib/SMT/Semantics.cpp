@@ -1,5 +1,9 @@
 #include "OpRegistry.h"
 
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+
 #include <algorithm>
 #include <cassert>
 
@@ -117,18 +121,59 @@ std::vector<std::string> SMTOpRegistry::supportedOps() const {
 bool SymbolicExecutor::execOp(Operation &op, llvm::DenseMap<Value, SymVal> &env,
                               const Z3Expr &pathCond, std::vector<RecordedVal> *recorded) {
   auto checkOpTy = [&](Type ty) -> bool {
-    if (auto st = dyn_cast<ShapedType>(ty)) {
-      size_t n = 0;
-      if (!numelFromShapeChecked(st.getShape(), n)) {
-        st_.errorMsg = "Unsupported tensor/memdesc shape (dynamic or exceeds element limit)";
+    if (isa<triton::gpu::AsyncTokenType>(ty))
+      return true;
+    if (auto bdTy = dyn_cast<triton::amdgpu::BufferDescType>(ty)) {
+      if (!mlirScalarToZ3Sort(st_.ctx(), bdTy.getElementType(), st_.mem.ptrBits())) {
+        st_.errorMsg = "Unsupported buffer descriptor element type";
         return false;
       }
+      return true;
     }
-    Type ety = getElemType(ty);
-    if (isa<FloatType>(ety) &&
-        !isa<Float16Type, BFloat16Type, Float32Type, Float64Type, Float8E5M2Type, Float8E4M3FNType>(
-            ety)) {
-      st_.errorMsg = "Unsupported floating-point type";
+    if (auto tdTy = dyn_cast<triton::TensorDescType>(ty)) {
+      size_t n = 0;
+      if (tdTy.getShape().empty() || !numelFromShapeChecked(tdTy.getShape(), n)) {
+        st_.errorMsg =
+            "Unsupported tensor descriptor shape (0D, dynamic, or exceeds element limit)";
+        return false;
+      }
+      if (!mlirScalarToZ3Sort(st_.ctx(), tdTy.getSignlessBlockType().getElementType(),
+                              st_.mem.ptrBits())) {
+        st_.errorMsg = "Unsupported tensor descriptor element type";
+        return false;
+      }
+      return true;
+    }
+    if (auto mdTy = dyn_cast<triton::gpu::MemDescType>(ty)) {
+      size_t n = 0;
+      if (!numelFromShapeChecked(mdTy.getShape(), n)) {
+        st_.errorMsg = "Unsupported memdesc shape (dynamic or exceeds element limit)";
+        return false;
+      }
+      if (!mlirScalarToZ3Sort(st_.ctx(), mdTy.getElementType(), st_.mem.ptrBits())) {
+        st_.errorMsg = "Unsupported memdesc element type";
+        return false;
+      }
+      return true;
+    }
+    if (auto st = dyn_cast<ShapedType>(ty)) {
+      if (!isa<RankedTensorType>(ty) || !st.hasRank()) {
+        st_.errorMsg = "Unsupported shaped type";
+        return false;
+      }
+      size_t n = 0;
+      if (!numelFromShapeChecked(st.getShape(), n)) {
+        st_.errorMsg = "Unsupported tensor shape (dynamic or exceeds element limit)";
+        return false;
+      }
+      if (!mlirScalarToZ3Sort(st_.ctx(), st.getElementType(), st_.mem.ptrBits())) {
+        st_.errorMsg = "Unsupported tensor element type";
+        return false;
+      }
+      return true;
+    }
+    if (!mlirScalarToZ3Sort(st_.ctx(), ty, st_.mem.ptrBits())) {
+      st_.errorMsg = "Unsupported scalar type";
       return false;
     }
     return true;

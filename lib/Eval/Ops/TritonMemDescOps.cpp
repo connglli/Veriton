@@ -264,13 +264,32 @@ template <> struct OpEval<triton::MakeTensorDescOp> {
   }
 };
 
+static bool isValidRankReducedDescShape(llvm::ArrayRef<int64_t> accessShape,
+                                        llvm::ArrayRef<int64_t> descBlockShape) {
+  if (accessShape.size() > descBlockShape.size())
+    return false;
+  size_t drop = descBlockShape.size() - accessShape.size();
+  for (size_t i = 0; i < drop; ++i)
+    if (descBlockShape[i] != 1)
+      return false;
+  for (size_t i = 0; i < accessShape.size(); ++i)
+    if (descBlockShape[drop + i] != accessShape[i])
+      return false;
+  return true;
+}
+
 template <> struct OpEval<triton::DescriptorLoadOp> {
   static bool eval(triton::DescriptorLoadOp o, EvalContext &ec) {
     const auto &td = std::get<CTensorDesc>(ec.env[o.getDesc()]);
     Type rty = o.getType(), ety = getElemType(rty);
     auto bsh = getShapeVec(rty);
+    if (!isValidRankReducedDescShape(bsh, td.blockShape)) {
+      ec.st.err = "Invalid tensor descriptor load block shape";
+      return false;
+    }
+    const auto &fullBsh = td.blockShape;
     unsigned nb = mlirScalarByteWidth(ety);
-    size_t rank = bsh.size(), n = numelFromShape(bsh);
+    size_t rank = fullBsh.size(), n = numelFromShape(fullBsh);
     if (rank == 0 || o.getIndices().size() != rank || td.shape.size() != rank ||
         td.strides.size() != rank) {
       ec.st.err = "Invalid tensor descriptor rank or index count";
@@ -293,7 +312,7 @@ template <> struct OpEval<triton::DescriptorLoadOp> {
     out.elems.reserve(n);
     llvm::SmallVector<int64_t, 4> coords;
     for (size_t f = 0; f < n; ++f) {
-      coordsFromFlat(f, bsh, coords);
+      coordsFromFlat(f, fullBsh, coords);
       bool inB = true, strideBad = td.base.poison;
       uint64_t tot = 0;
       for (size_t d = 0; d < rank; ++d) {
@@ -323,9 +342,13 @@ template <> struct OpEval<triton::DescriptorStoreOp> {
   static bool eval(triton::DescriptorStoreOp o, EvalContext &ec) {
     const auto &td = std::get<CTensorDesc>(ec.env[o.getDesc()]);
     const auto &vt = std::get<CTensor>(ec.env[o.getSrc()]);
-    auto bsh = vt.shape;
+    if (!isValidRankReducedDescShape(vt.shape, td.blockShape)) {
+      ec.st.err = "Invalid tensor descriptor store block shape";
+      return false;
+    }
+    const auto &fullBsh = td.blockShape;
     unsigned nb = mlirScalarByteWidth(vt.elemTy);
-    size_t rank = bsh.size(), n = vt.elems.size();
+    size_t rank = fullBsh.size(), n = vt.elems.size();
     if (rank == 0 || o.getIndices().size() != rank || td.shape.size() != rank ||
         td.strides.size() != rank) {
       ec.st.err = "Invalid tensor descriptor rank or index count";
@@ -343,7 +366,7 @@ template <> struct OpEval<triton::DescriptorStoreOp> {
     }
     llvm::SmallVector<int64_t, 4> coords;
     for (size_t f = 0; f < n; ++f) {
-      coordsFromFlat(f, bsh, coords);
+      coordsFromFlat(f, fullBsh, coords);
       bool inB = true, strideBad = td.base.poison;
       uint64_t tot = 0;
       for (size_t d = 0; d < rank; ++d) {

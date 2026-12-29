@@ -28,6 +28,20 @@ static Elem makeDescPadElem(ExecContext &ec, const TensorDescVal &td, Type ety) 
   return zeroElem;
 }
 
+static bool isValidRankReducedDescShape(llvm::ArrayRef<int64_t> accessShape,
+                                        llvm::ArrayRef<int64_t> descBlockShape) {
+  if (accessShape.size() > descBlockShape.size())
+    return false;
+  size_t drop = descBlockShape.size() - accessShape.size();
+  for (size_t i = 0; i < drop; ++i)
+    if (descBlockShape[i] != 1)
+      return false;
+  for (size_t i = 0; i < accessShape.size(); ++i)
+    if (descBlockShape[drop + i] != accessShape[i])
+      return false;
+  return true;
+}
+
 template <typename Fn>
 static bool forEachDescElem(ExecContext &ec, const TensorDescVal &td, ValueRange indices,
                             llvm::ArrayRef<int64_t> bsh, Type ety, Fn &&fn) {
@@ -227,13 +241,17 @@ template <> struct OpSMT<triton::DescriptorLoadOp> {
     const auto &td = std::get<TensorDescVal>(ec.env[o.getDesc()]);
     Type rty = o.getType();
     auto bsh = getShapeVec(rty);
+    if (!isValidRankReducedDescShape(bsh, td.blockShape)) {
+      ec.st.errorMsg = "Invalid tensor descriptor load block shape";
+      return false;
+    }
     Type ety = getElemType(rty);
     unsigned nbytes = mlirScalarByteWidth(ety);
     Elem padElem = makeDescPadElem(ec, td, ety);
     TensorVal out{bsh, ety, {}};
     out.elems.reserve(numelFromShape(bsh));
     if (!forEachDescElem(
-            ec, td, o.getIndices(), bsh, ety,
+            ec, td, o.getIndices(), td.blockShape, ety,
             [&](size_t, const Z3Expr &addr, const Z3Expr &inBounds, const Z3Expr &active) {
               Elem loaded = ec.st.loadBytes(addr, nbytes, ety, active);
               out.elems.push_back(iteElem(ctx, inBounds, loaded, padElem));
@@ -248,7 +266,11 @@ template <> struct OpSMT<triton::DescriptorStoreOp> {
   static bool toSMT(triton::DescriptorStoreOp o, ExecContext &ec) {
     const auto &td = std::get<TensorDescVal>(ec.env[o.getDesc()]);
     const auto &valT = std::get<TensorVal>(ec.env[o.getSrc()]);
-    return forEachDescElem(ec, td, o.getIndices(), valT.shape, valT.elemType,
+    if (!isValidRankReducedDescShape(valT.shape, td.blockShape)) {
+      ec.st.errorMsg = "Invalid tensor descriptor store block shape";
+      return false;
+    }
+    return forEachDescElem(ec, td, o.getIndices(), td.blockShape, valT.elemType,
                            [&](size_t f, const Z3Expr &addr, const Z3Expr &, const Z3Expr &active) {
                              ec.st.storeBytes(addr, valT.elems[f], valT.elemType, active);
                            });

@@ -24,6 +24,15 @@
 // RUN: bash -c 'out=$(%veriton-eval --eval --func=atomic_rmw_bad_ret %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
 // RUN: bash -c 'out=$(%veriton-exec --func=atomic_cas_bad_ret %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "atomic_cas"'
 // RUN: bash -c 'out=$(%veriton-eval --eval --func=atomic_cas_bad_ret %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=fp4_load %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=fp4_load %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-exec --func=ptr_i0_gather %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=ptr_i0_gather %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<2x4xi32> {tt.divisibility = 16 : i32}) -> tensor<2x4xi32> { tt.return %%x : tensor<2x4xi32> } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<2x4xi32> {tt.divisibility = 16 : i32}) -> tensor<2x4xi32> { tt.return %%x : tensor<2x4xi32> } }" | %veriton-eval --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<4xi32> {tt.divisibility = dense<4> : tensor<1xui32>}) -> tensor<4xi32> { tt.return %%x : tensor<4xi32> } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func private @c(%%x: i32 {tt.divisibility = 18446744073709551615 : i128}) -> i32 { tt.return %%x : i32 } tt.func @f(%%x: i32) -> i32 { %%r = tt.call @c(%%x) : (i32) -> i32 tt.return %%r : i32 } }" | %veriton-tv --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported"'
+// RUN: bash -c 'out=$(printf "%%s\n" "module { tt.func @f(%%x: tensor<4xi32>) -> tensor<4xi32> { %%y = arith.addi %%x, %%x {tt.divisibility = dense<4> : tensor<2xi32>} : tensor<4xi32> tt.return %%y : tensor<4xi32> } }" | %veriton-eval --check-axis-info -); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @extern_scalar_vec(%x: i32, %y: tensor<4xi32>) -> tensor<4xi32> {
     %r = tt.extern_elementwise %x, %y {libname = "", libpath = "", pure = true, symbol = "foo"} : (i32, tensor<4xi32>) -> tensor<4xi32>
@@ -81,5 +90,19 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     %r = tt.atomic_cas acq_rel, gpu, %p, %c, %v : (!tt.ptr<i32>, i32, i32) -> f32
     %z = arith.addf %r, %r : f32
     tt.return %z : f32
+  }
+
+  tt.func public @fp4_load(%p: !tt.ptr<i8>) -> i8 {
+    %p2 = tt.bitcast %p : !tt.ptr<i8> -> !tt.ptr<!tt.fp4e2m1x2>
+    %v = tt.load %p2 : !tt.ptr<!tt.fp4e2m1x2>
+    %r = tt.bitcast %v : !tt.fp4e2m1x2 -> i8
+    tt.return %r : i8
+  }
+
+  tt.func public @ptr_i0_gather(%x: i64, %idx: tensor<4xi32>) -> i64 {
+    %p = tt.int_to_ptr %x : i64 -> !tt.ptr<i0>
+    %pt = tt.splat %p : !tt.ptr<i0> -> tensor<4x!tt.ptr<i0>>
+    %g = tt.gather %pt[%idx] {axis = 0 : i32} : (tensor<4x!tt.ptr<i0>>, tensor<4xi32>) -> tensor<4x!tt.ptr<i0>>
+    tt.return %x : i64
   }
 }

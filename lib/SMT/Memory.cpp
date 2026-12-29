@@ -24,7 +24,10 @@ std::optional<Z3Sort> mlirScalarToZ3Sort(Z3Ctx &ctx, Type ty, unsigned ptrBits) 
     return ctx.bvSort(it.getWidth());
   }
   if (auto pt = dyn_cast<triton::PointerType>(ty)) {
-    if (auto pit = dyn_cast<IntegerType>(pt.getPointeeType()); pit && pit.getWidth() == 0)
+    Type pty = pt.getPointeeType();
+    if (isa<ShapedType, triton::TensorDescType>(pty))
+      return std::nullopt;
+    if (!mlirScalarToZ3Sort(ctx, pty, ptrBits))
       return std::nullopt;
     return ctx.bvSort(ptrBits);
   }

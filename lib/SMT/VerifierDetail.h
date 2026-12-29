@@ -125,9 +125,13 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::Dic
                                   : tv.elems[f].val.eq(tv.elems[baseF].val));
         if (!isTargetUB) {
           outConds.push_back(tv.elems[f].np.eq(tv.elems[baseF].np));
-          outConds.push_back(valEq);
-          if (tv.elems[f].rawBits && tv.elems[baseF].rawBits)
-            outConds.push_back(tv.elems[f].rawBits->eq(*tv.elems[baseF].rawBits));
+          if (isFP8E4M3FN(tv.elemType)) {
+            outConds.push_back(tv.elems[f].val.eq(tv.elems[baseF].val));
+          } else {
+            outConds.push_back(valEq);
+            if (tv.elems[f].rawBits && tv.elems[baseF].rawBits)
+              outConds.push_back(tv.elems[f].rawBits->eq(*tv.elems[baseF].rawBits));
+          }
         } else {
           outConds.push_back(tv.elems[baseF].np.land(tv.elems[f].np).land(valEq.lnot()));
         }

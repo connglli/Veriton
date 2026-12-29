@@ -298,6 +298,14 @@ class CudaBuf:
       self._ptr.value = 0
 
 
+def _f32_to_bf16_rne(val: float) -> int:
+  """Convert a Python float to IEEE-754 RNE 16-bit bfloat16 raw bits."""
+  u32 = struct.unpack("<I", struct.pack("<f", val))[0]
+  if (u32 & 0x7FFFFFFF) > 0x7F800000:
+    return ((u32 >> 16) | 0x0040) & 0xFFFF
+  return ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16) & 0xFFFF
+
+
 def _parse_scalar_val(raw: str, dt, tag: str, dt_name: str = ""):
   s = raw.strip()
   if tag == "bool":
@@ -323,7 +331,11 @@ def _parse_scalar_val(raw: str, dt, tag: str, dt_name: str = ""):
         return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
       if dt.itemsize == 8:
         return struct.unpack("<d", struct.pack("<Q", bits & 0xFFFFFFFFFFFFFFFF))[0]
-    return float(s)
+    fval = float(s)
+    if dt_name == "bf16":
+      bits = _f32_to_bf16_rne(fval)
+      return struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+    return fval
   if s.startswith("#x"):
     v = int(s[2:], 16)
   else:
@@ -441,7 +453,13 @@ def parse_all_args(raw_args: list):
       dt_name, raw_val = parts
       dt, tag = _dtype_info(dt_name)
       val = _parse_scalar_val(raw_val, dt, tag, dt_name)
-      eval_arg = str(val) if tag == "bool" else raw_val
+      if tag == "bool":
+        eval_arg = str(val)
+      elif dt_name == "bf16":
+        bits16 = (struct.unpack("<I", struct.pack("<f", val))[0] >> 16) & 0xFFFF
+        eval_arg = f"0x{bits16:04x}"
+      else:
+        eval_arg = raw_val
       arg_specs[idx] = (val, "scalar", eval_arg, None, dt_name)
   return arg_specs
 

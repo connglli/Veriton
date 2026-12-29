@@ -181,7 +181,7 @@ Type getElemType(Type ty) {
 
 llvm::SmallVector<int64_t, 4> getShapeVec(Type ty) {
   llvm::SmallVector<int64_t, 4> res;
-  if (auto st = dyn_cast<ShapedType>(ty)) {
+  if (auto st = dyn_cast<ShapedType>(ty); st && st.hasRank()) {
     for (int64_t d : st.getShape())
       res.push_back(d);
   }
@@ -260,8 +260,13 @@ bool typesStructurallyCompatible(Type a, Type b) {
   }
   if (auto pa = dyn_cast<triton::PointerType>(a)) {
     auto pb = dyn_cast<triton::PointerType>(b);
-    return pb &&
-           mlirScalarByteWidth(pa.getPointeeType()) == mlirScalarByteWidth(pb.getPointeeType());
+    if (!pb)
+      return false;
+    auto ia = dyn_cast<IntegerType>(pa.getPointeeType());
+    auto ib = dyn_cast<IntegerType>(pb.getPointeeType());
+    if ((ia && ia.getWidth() == 0) || (ib && ib.getWidth() == 0))
+      return false;
+    return mlirScalarByteWidth(pa.getPointeeType()) == mlirScalarByteWidth(pb.getPointeeType());
   }
   return false;
 }
@@ -304,14 +309,37 @@ llvm::SmallVector<int64_t, 4> parseHintIntVec(Attribute attr) {
   return out;
 }
 
-static bool isSafeTritonAxisHintAttr(Attribute attr) {
+static int64_t axisInfoExpectedRank(Type ty) {
+  if (auto tt = dyn_cast<TensorType>(ty))
+    return tt.hasRank() ? tt.getRank() : -1;
+  if (auto pt = dyn_cast<triton::PointerType>(ty))
+    if (auto tt = dyn_cast<TensorType>(pt.getPointeeType()))
+      return tt.hasRank() ? tt.getRank() : -1;
+  return 1;
+}
+
+static bool isSafeTritonAxisHintAttr(Attribute attr, int64_t expectedRank) {
   if (!attr)
     return true;
-  if (auto ia = dyn_cast<IntegerAttr>(attr))
-    return ia.getValue().getActiveBits() <= 64;
+  if (auto ia = dyn_cast<IntegerAttr>(attr)) {
+    Type ty = ia.getType();
+    if (!ty.isIndex() && !ty.isSignlessInteger())
+      return false;
+    const llvm::APInt &ap = ia.getValue();
+    if (ap.getActiveBits() > 64 || ap.getSignificantBits() > 64 || ap.getSExtValue() <= 0)
+      return false;
+    return expectedRank == 1;
+  }
   if (auto da = dyn_cast<DenseElementsAttr>(attr)) {
     auto it = dyn_cast<IntegerType>(da.getElementType());
-    return it && it.getWidth() == 32;
+    if (!it || !it.isSignless() || it.getWidth() != 32)
+      return false;
+    if (expectedRank < 0 || da.getNumElements() != expectedRank)
+      return false;
+    for (int32_t v : da.getValues<int32_t>())
+      if (v <= 0)
+        return false;
+    return true;
   }
   return true;
 }
@@ -323,17 +351,32 @@ bool validateModuleAxisHints(ModuleOp mod, std::string &errOut) {
     if (!ok)
       return;
     for (llvm::StringLiteral name : kHints) {
-      if (!isSafeTritonAxisHintAttr(op->getDiscardableAttr(name))) {
-        errOut = "Unsupported AxisInfo hint attribute format for " + name.str();
-        ok = false;
-        return;
+      Attribute a = op->getDiscardableAttr(name);
+      if (!a)
+        continue;
+      if (op->getNumResults() == 0) {
+        if (!isSafeTritonAxisHintAttr(a, 1)) {
+          errOut = "Unsupported AxisInfo hint attribute format for " + name.str();
+          ok = false;
+          return;
+        }
+      } else {
+        for (Type rt : op->getResultTypes()) {
+          if (!isSafeTritonAxisHintAttr(a, axisInfoExpectedRank(rt))) {
+            errOut = "Unsupported AxisInfo hint attribute format for " + name.str();
+            ok = false;
+            return;
+          }
+        }
       }
     }
     if (auto fi = dyn_cast<FunctionOpInterface>(op)) {
+      auto argTys = fi.getArgumentTypes();
       for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
         if (DictionaryAttr attrs = fi.getArgAttrDict(i)) {
+          int64_t expectedRank = axisInfoExpectedRank(argTys[i]);
           for (llvm::StringLiteral name : kHints) {
-            if (!isSafeTritonAxisHintAttr(attrs.get(name))) {
+            if (!isSafeTritonAxisHintAttr(attrs.get(name), expectedRank)) {
               errOut = "Unsupported AxisInfo hint attribute format for " + name.str();
               ok = false;
               return;
