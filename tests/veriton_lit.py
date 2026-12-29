@@ -157,7 +157,7 @@ def _canonical_atom(s):
   if m:
     kind, eb, sb = m.group(1), int(m.group(2)), int(m.group(3))
     if kind == "NaN":
-      return ("nan",)
+      return ("nan", None)
     if kind == "+zero":
       return ("bits", 0)
     if kind == "-zero":
@@ -177,9 +177,24 @@ def _canonical_atom(s):
   if m:
     txt, hx = m.group(1), m.group(2)
     if "NaN" in txt or "nan" in txt:
-      return ("nan",)
+      return ("nan", int(hx, 16))
     return ("bits", int(hx, 16))
   return ("raw", s)
+
+
+def _canonical_equal(a, b):
+  if a[0] == "vec" and b[0] == "vec":
+    return len(a[1]) == len(b[1]) and all(
+      _canonical_equal(x, y) for x, y in zip(a[1], b[1], strict=True)
+    )
+  if a[0] == "nan" and b[0] == "nan":
+    return True
+  # f8E4M3FN is printed as bv(8) (#x7f / #xff) in veriton-exec and `NaN (0x7f)` in veriton-eval.
+  if a[0] == "bits" and b[0] == "nan" and b[1] in (0x7F, 0xFF):
+    return a[1] in (0x7F, 0xFF)
+  if b[0] == "bits" and a[0] == "nan" and a[1] in (0x7F, 0xFF):
+    return b[1] in (0x7F, 0xFF)
+  return a == b
 
 
 def _canonical_value(s):
@@ -308,7 +323,7 @@ class VeritonTestFormat(lit.formats.ShTest):
             )
           c_exec = _canonical_value(z3_val)
           c_eval = _canonical_value(erets[ridx])
-          if c_exec != c_eval:
+          if not _canonical_equal(c_exec, c_eval):
             return (
               f"veriton-exec <-> veriton-eval return mismatch on @{fn} ret_{ridx}!\n"
               f"Command: {' '.join(cmd)}\n"
@@ -345,7 +360,9 @@ class VeritonTestFormat(lit.formats.ShTest):
             f"got exit={ep.returncode}, outcome={outcome!r}, poison={ret_poison!r}\nOutput:\n{eout}"
           )
         for ridx, z3_val in m["rets"].items():
-          if ridx in erets and _canonical_value(z3_val) != _canonical_value(erets[ridx]):
+          if ridx in erets and not _canonical_equal(
+            _canonical_value(z3_val), _canonical_value(erets[ridx])
+          ):
             return (
               f"veriton-exec <-> veriton-eval poison return mismatch on @{fn} ret_{ridx}!\n"
               f"Command: {' '.join(cmd)}\n"
