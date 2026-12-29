@@ -1,5 +1,6 @@
 // Upstream Triton AxisInfo pass test: test/Analysis/test-alignment.mlir (chunks 31,32,33,34,35,36,37,38,40,41)
-// RUN: %veriton-tv --smt-to=5000 --check-axis-info %s | grep -q "All checked AxisInfo facts are sound!"
+// CHECK-AXIS-INFO
+// TEST-ARGS: --unroll=12 --smt-to=5000
 module {
 tt.func @shift(%arg0: i32 {tt.divisibility = 4 : i32}) {
   %s = tt.splat %arg0 : i32 -> tensor<128xi32>

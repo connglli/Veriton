@@ -1,5 +1,6 @@
 // Upstream Triton pass test: test/Triton/canonicalize.mlir (chunks 23,24,25,26,27)
-// RUN: %veriton-tv --smt-to=5000 --passes=canonicalize %s | grep -q "0 incorrect transformations"
+// PASSES: canonicalize
+// TEST-ARGS: --smt-to=5000
 module {
 tt.func @no_canonicalize_non_constant_offset(%base: tensor<128x!tt.ptr<f32>>, %offset: tensor<128xi64>) -> tensor<128x!tt.ptr<f32>> {
   %ptr_as_int = tt.ptr_to_int %base : tensor<128x!tt.ptr<f32>> -> tensor<128xi64>

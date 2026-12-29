@@ -1,4 +1,5 @@
 // Upstream Triton compiled @triton.jit kernel: python/test/unit/language/test_standard.py (test_flip 2D dim=1)
+// REQUIRES: triton-gpu
 // RUN: %triton-exec --compare-eval=%veriton-eval --arg=0=buf:i32:4,1,3,2,9,5,8,6 --arg=1=buf:i32:8 %s | grep -q "ORACLE_MATCH"
 // RUN: %veriton-tv --passes=inline,triton-combine,canonicalize,cse %s | grep -q "Transformation seems to be correct!"
 module {

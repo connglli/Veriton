@@ -1,4 +1,5 @@
 // Upstream Triton compiled @triton.jit kernel: python/test/unit/language/test_core.py (tl.cdiv, Python floordiv //, and modulo %)
+// REQUIRES: triton-gpu
 // RUN: %triton-exec --compare-eval=%veriton-eval --arg=0=buf:i32:7,-7,10,-10 --arg=1=buf:i32:3,3,-3,-3 --arg=2=buf:i32:4 --arg=3=buf:i32:4 --arg=4=buf:i32:4 %s | grep -q "ORACLE_MATCH"
 // RUN: %veriton-tv --passes=inline,triton-combine,canonicalize,cse %s | grep -q "Transformation seems to be correct!"
 module {

@@ -1,8 +1,9 @@
 // Upstream Triton executable tests: python/test/unit/language/test_core.py
 // Verifies masked tt.load with explicit `other`, masked tt.load without `other` (poison on false lanes),
 // and masked tt.store leaving masked-off memory untouched via veriton-eval (--mem/--dump-mem) and veriton-exec.
-// RUN: %veriton-eval --eval --dump-mem --func=masked_rw --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=0a000000140000001e00000028000000 --mem=0x20000=99000000990000009900000099000000 %s | grep -q "ret_0 = \[0xa, 0x14, 0x63, 0x63\]"
-// RUN: %veriton-eval --eval --dump-mem --func=masked_rw --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=0a000000140000001e00000028000000 --mem=0x20000=99000000990000009900000099000000 %s | grep -vq "mem\[0x20008\]"
+// RUN: %veriton-eval --eval --dump-mem --func=masked_rw --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=0a000000140000001e00000028000000 --mem=0x20000=99000000990000009900000099000000 %s > %t.rw
+// RUN: grep -q "ret_0 = \[0xa, 0x14, 0x63, 0x63\]" %t.rw
+// RUN: not grep -q "mem\[0x20008\]" %t.rw
 // RUN: %veriton-eval --eval --func=masked_load_no_other --arg=0=0x10000 --mem=0x10000=0100000002000000 %s | grep -q "Return poison: yes"
 // RUN: %veriton-exec --func=masked_load_no_other %s | grep -q "Poison return counterexample"
 module {

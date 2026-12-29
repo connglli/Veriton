@@ -1,4 +1,5 @@
 // Upstream Triton compiled @triton.jit kernel: python/test/unit/language/test_core.py (atomic_xchg/and/or/xor/min + f32 atomic_add)
+// REQUIRES: triton-gpu
 // RUN: %triton-exec --compare-eval=%veriton-eval --arg=0=buf:i32:5,6,7,8 --arg=1=buf:f32:1.0,2.0,-3.0,0.5 --arg=2=buf:i32:4 --arg=3=buf:f32:4 %s | grep -q "ORACLE_MATCH"
 // RUN: %veriton-tv --passes=inline,triton-combine,canonicalize,cse %s | grep -q "Transformation seems to be correct!"
 module {

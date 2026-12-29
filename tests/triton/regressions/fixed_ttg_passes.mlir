@@ -1,7 +1,9 @@
 // Upstream Triton valid pass suite: test/TritonGPU/combine-select-if.mlir & combine.mlir
 // Verifies tritongpu-combine-tensor-select-and-if and tritongpu-remove-layout-conversions.
-// RUN: %veriton-tv --passes=tritongpu-combine-tensor-select-and-if %s | grep -q "0 incorrect transformations"
-// RUN: %veriton-tv --passes=tritongpu-remove-layout-conversions,cse %s | grep -q "0 incorrect transformations"
+// RUN: %veriton-tv --passes=tritongpu-combine-tensor-select-and-if %s > %t.1
+// RUN: grep -q "0 incorrect transformations" %t.1 && grep -q "0 failed-to-prove transformations" %t.1 && grep -q "0 Veriton errors" %t.1
+// RUN: %veriton-tv --passes=tritongpu-remove-layout-conversions,cse %s > %t.2
+// RUN: grep -q "0 incorrect transformations" %t.2 && grep -q "0 failed-to-prove transformations" %t.2 && grep -q "0 Veriton errors" %t.2
 #layout0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 #layout1 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {

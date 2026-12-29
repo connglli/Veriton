@@ -1,4 +1,5 @@
 // Upstream Triton compiled @triton.jit kernel: python/test/regression/test_functional_regressions.py (test_reverse_range)
+// REQUIRES: triton-gpu
 // RUN: %triton-exec --compare-eval=%veriton-eval --arg=0=buf:f32:10,20,30,40,50,60,70,80 --arg=1=buf:f32:4 %s | grep -q "ORACLE_MATCH"
 // RUN: %veriton-tv --passes=inline,triton-combine,canonicalize,cse %s | grep -q "Transformation seems to be correct!"
 module {

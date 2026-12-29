@@ -1,4 +1,5 @@
 // Upstream Triton compiled @triton.jit kernel: python/test/unit/language/test_tensor_descriptor.py (frontend-emitted 2D tensor descriptor load/store)
+// REQUIRES: triton-python
 // RUN: %triton-exec --compile-only --profile=sm90 %s | grep -q "COMPILED profile=sm90"
 // RUN: %veriton-tv --passes=triton-rewrite-tensor-descriptor-to-pointer,canonicalize %s | grep -q "Transformation seems to be correct!"
 module {

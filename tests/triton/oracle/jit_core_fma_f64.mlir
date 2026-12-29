@@ -1,4 +1,5 @@
 // Upstream Triton compiled @triton.jit kernel: python/test/unit/language/test_core.py (f64 tl.fma cancellation precision)
+// REQUIRES: triton-gpu
 // RUN: %triton-exec --compare-eval=%veriton-eval --arg=0=buf:f64:1.0000001,-2.5,3.0,0.0 --arg=1=buf:f64:1.0000001,4.0,-0.5,1.0 --arg=2=buf:f64:-1.0,0.25,1.5,-0.0 --arg=3=buf:f64:4 %s | grep -q "ORACLE_MATCH"
 // RUN: %veriton-tv --passes=inline,triton-combine,canonicalize,cse %s | grep -q "Transformation seems to be correct!"
 module {

@@ -1,10 +1,12 @@
 // Upstream Triton executable tests: python/test/unit/language/test_core.py
 // (test_histogram_silent_data_corruption & test_histogram_compare_mask).
 // 1-bin histogram must not touch z[1]; compare-masked histogram store only writes nonzero bins.
-// RUN: %veriton-eval --eval --dump-mem --func=hist_1bin --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=00000000 --mem=0x20000=0500000009000000 %s | grep -q "mem\[0x20000\] = 0x01"
-// RUN: %veriton-eval --eval --dump-mem --func=hist_1bin --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=00000000 --mem=0x20000=0500000009000000 %s | grep -vq "mem\[0x20004\]"
-// RUN: %veriton-eval --eval --dump-mem --func=hist_compare_mask --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=00000000020000000200000000000000 --mem=0x20000=00000000000000000000000000000000 %s | grep -q "mem\[0x20000\] = 0x02"
-// RUN: %veriton-eval --eval --dump-mem --func=hist_compare_mask --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=00000000020000000200000000000000 --mem=0x20000=00000000000000000000000000000000 %s | grep -vq "mem\[0x20004\]"
+// RUN: %veriton-eval --eval --dump-mem --func=hist_1bin --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=00000000 --mem=0x20000=0500000009000000 %s > %t.1bin
+// RUN: grep -q "mem\[0x20000\] = 0x01" %t.1bin
+// RUN: not grep -q "mem\[0x20004\]" %t.1bin
+// RUN: %veriton-eval --eval --dump-mem --func=hist_compare_mask --arg=0=0x10000 --arg=1=0x20000 --mem=0x10000=00000000020000000200000000000000 --mem=0x20000=00000000000000000000000000000000 %s > %t.cmp
+// RUN: grep -q "mem\[0x20000\] = 0x02" %t.cmp
+// RUN: not grep -q "mem\[0x20004\]" %t.cmp
 // RUN: %veriton-exec --func=hist_compare_mask %s | grep -q "Sample defined execution"
 module {
   tt.func public @hist_1bin(%x_ptr: !tt.ptr<i32>, %z_ptr: !tt.ptr<i32>) {

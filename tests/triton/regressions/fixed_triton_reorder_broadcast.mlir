@@ -1,6 +1,6 @@
 // Upstream Triton valid pass suite: test/Triton/reorder-broadcast.mlir
 // Verifies triton-reorder-broadcast preserves semantics across splat, broadcast, and expand_dims.
-// RUN: %veriton-tv --passes=triton-reorder-broadcast %s | grep -q "0 incorrect transformations"
+// PASSES: triton-reorder-broadcast
 module {
   tt.func public @reorder_splat_add(%a: i32, %b: i32) -> tensor<8xi32> {
     %sa = tt.splat %a : i32 -> tensor<8xi32>

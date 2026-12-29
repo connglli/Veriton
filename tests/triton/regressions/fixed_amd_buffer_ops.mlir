@@ -2,8 +2,10 @@
 // & amd-fold-true-cmpi.mlir.
 // Verifies AMDGPU buffer-op conversion (bounded i64 + negative-kept + shared addptr #9907)
 // and range-based true-cmpi folding.
-// RUN: %veriton-tv --passes=tritonamdgpu-convert-buffer-ops{gfx-arch=gfx942} %s | grep -q "0 incorrect transformations"
-// RUN: %veriton-tv --passes=tritonamdgpu-fold-true-cmpi,canonicalize %s | grep -q "0 incorrect transformations"
+// RUN: %veriton-tv --passes=tritonamdgpu-convert-buffer-ops{gfx-arch=gfx942} %s > %t.1
+// RUN: grep -q "0 incorrect transformations" %t.1 && grep -q "0 failed-to-prove transformations" %t.1 && grep -q "0 Veriton errors" %t.1
+// RUN: %veriton-tv --passes=tritonamdgpu-fold-true-cmpi,canonicalize %s > %t.2
+// RUN: grep -q "0 incorrect transformations" %t.2 && grep -q "0 failed-to-prove transformations" %t.2 && grep -q "0 Veriton errors" %t.2
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @load_i64_offset_bounded(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<4xf32, #blocked> {

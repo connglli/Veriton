@@ -1,5 +1,6 @@
 // Upstream Triton pass test: test/Triton/canonicalize.mlir (chunks 8,9,17,18,19,20,21,22)
-// RUN: %veriton-tv --smt-to=5000 --passes=canonicalize %s | grep -q "0 incorrect transformations"
+// PASSES: canonicalize
+// TEST-ARGS: --smt-to=5000
 module {
 tt.func @fold_addptr(%arg: tensor<64x64x!tt.ptr<f16>>) -> (tensor<64x64x!tt.ptr<f16>>) {
   %c0_i32 = arith.constant dense<0> : tensor<64x64xi32>

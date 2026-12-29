@@ -1,5 +1,6 @@
 // Upstream Triton pass test: test/Triton/combine.mlir (part 2)
-// RUN: %veriton-tv --smt-to=5000 --passes=triton-combine %s | grep -q "0 incorrect transformations"
+// PASSES: triton-combine
+// TEST-ARGS: --smt-to=5000
 module {
 tt.func @test_not_combine_addptr_pattern_1(%base: !tt.ptr<f32>, %idx0: tensor<8xi32>) -> tensor<8x!tt.ptr<f32>> {
     %off1 = arith.constant 15 : i32

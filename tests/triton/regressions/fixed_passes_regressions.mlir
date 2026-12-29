@@ -1,8 +1,11 @@
 // Upstream Triton fixed regression passes: combine, canonicalize, licm, descriptor rewrite.
 // Verify Veriton reports zero false positives on upstream Triton's fixed optimization passes.
-// RUN: %veriton-tv %s | grep -q "0 incorrect transformations"
-// RUN: %veriton-tv --passes=triton-licm,canonicalize %s | grep -q "0 incorrect transformations"
-// RUN: %veriton-tv --passes=triton-rewrite-tensor-descriptor-to-pointer,canonicalize %s | grep -q "0 incorrect transformations"
+// RUN: %veriton-tv %s > %t.1
+// RUN: grep -q "0 incorrect transformations" %t.1 && grep -q "0 failed-to-prove transformations" %t.1 && grep -q "0 Veriton errors" %t.1
+// RUN: %veriton-tv --passes=triton-licm,canonicalize %s > %t.2
+// RUN: grep -q "0 incorrect transformations" %t.2 && grep -q "0 failed-to-prove transformations" %t.2 && grep -q "0 Veriton errors" %t.2
+// RUN: %veriton-tv --passes=triton-rewrite-tensor-descriptor-to-pointer,canonicalize %s > %t.3
+// RUN: grep -q "0 incorrect transformations" %t.3 && grep -q "0 failed-to-prove transformations" %t.3 && grep -q "0 Veriton errors" %t.3
 module {
   tt.func public @addptr_i8_no_overflow_combine(%base: !tt.ptr<f32>) -> tensor<4x!tt.ptr<f32>> {
     %c127 = arith.constant dense<127> : tensor<4xi8>

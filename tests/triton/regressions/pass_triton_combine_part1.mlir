@@ -1,5 +1,6 @@
 // Upstream Triton pass test: test/Triton/combine.mlir (part 1)
-// RUN: %veriton-tv --smt-to=5000 --passes=triton-combine %s | grep -q "0 incorrect transformations"
+// PASSES: triton-combine
+// TEST-ARGS: --smt-to=5000
 module {
 tt.func @test_combine_dot_add_invalid_pattern() -> (tensor<128x128xf32>, tensor<128x128xf32>) {
     %a = arith.constant dense<1.0> : tensor<128x128xf32>

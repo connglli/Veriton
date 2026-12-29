@@ -1,6 +1,6 @@
 // Upstream Triton valid pass suite: test/Triton/canonicalize.mlir
 // Verifies canonicalize across ptr_to_int/int_to_ptr round-trips, byte offsets, split/join, and fp8 neg-zero.
-// RUN: %veriton-tv --passes=canonicalize %s | grep -q "0 incorrect transformations"
+// PASSES: canonicalize
 module {
   tt.func public @int_to_ptr_roundtrip(%ptr: tensor<4x!tt.ptr<f32>>) -> tensor<4x!tt.ptr<f32>> {
     %i = tt.ptr_to_int %ptr : tensor<4x!tt.ptr<f32>> -> tensor<4xi64>

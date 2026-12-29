@@ -1,4 +1,5 @@
 // Upstream Triton compiled @triton.jit kernel: python/test/unit/language/test_matmul.py (frontend-emitted i8x32 dot on sm80)
+// REQUIRES: triton-python
 // RUN: %triton-exec --compile-only --profile=sm80 %s | grep -q "COMPILED profile=sm80"
 // RUN: %veriton-tv --passes=inline,triton-combine,canonicalize,cse %s | grep -q "Transformation seems to be correct!"
 module {

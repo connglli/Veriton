@@ -1,5 +1,6 @@
 // Upstream Triton pass test: test/Triton/canonicalize.mlir (chunks 0,1,2,3,4,5,6,7)
-// RUN: %veriton-tv --smt-to=5000 --passes=canonicalize %s | grep -q "0 incorrect transformations"
+// PASSES: canonicalize
+// TEST-ARGS: --smt-to=5000
 module {
 tt.func @false_store_predicates(%ptr: !tt.ptr<i32>, %value: i32, %pred: i1, %ptrs: tensor<4x!tt.ptr<i32>>, %values: tensor<4xi32>) {
   %false = arith.constant false

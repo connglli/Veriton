@@ -1,5 +1,6 @@
 // Upstream Triton pass test: test/Triton/canonicalize.mlir (chunk 10)
-// RUN: %veriton-tv --smt-to=5000 --passes=canonicalize %s | grep -q "0 incorrect transformations"
+// PASSES: canonicalize
+// TEST-ARGS: --smt-to=5000
 #blocked0 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
 #sliced0 = #ttg.slice<{dim = 1, parent = #blocked0}>
 

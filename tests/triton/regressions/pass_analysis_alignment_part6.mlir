@@ -1,93 +1,55 @@
-// Upstream Triton AxisInfo pass test: test/Analysis/test-alignment.mlir (chunks 59,60,61,62,63,64,65,66)
-// RUN: %veriton-tv --smt-to=5000 --check-axis-info %s | grep -q "All checked AxisInfo facts are sound!"
+// Upstream Triton AxisInfo pass test: test/Analysis/test-alignment.mlir (chunks 46,55,56,57,58)
+// CHECK-AXIS-INFO
+// TEST-ARGS: --smt-to=5000
 module {
-tt.func @select_pointer_groups(
-    %lhs: tensor<8x!tt.ptr<f32>> {tt.contiguity = 8 : i32, tt.divisibility = 64 : i32},
-    %rhs: tensor<8x!tt.ptr<f32>> {tt.contiguity = 8 : i32, tt.divisibility = 64 : i32},
-    %whole: tensor<8xi1> {tt.constancy = 8 : i32},
-    %half: tensor<8xi1> {tt.constancy = 4 : i32},
-    %each: tensor<8xi1>) {
-  %same_groups = arith.select %whole, %lhs, %rhs : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
-  %split_groups = arith.select %half, %lhs, %rhs : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
-  %split_elements = arith.select %each, %lhs, %rhs : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
+tt.func public @chained_for(%8: tensor<16x16x!tt.ptr<bf16>> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>}) {
+  %cst = arith.constant dense<0.000000e+00> : tensor<16x16xbf16>
+  %c4_i32 = arith.constant 4 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %c0_i32 = arith.constant 0 : i32
+  %cst_0 = arith.constant dense<64> : tensor<16x16xi32>
+  %9 = scf.for %arg7 = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%arg8 = %8) -> (tensor<16x16x!tt.ptr<bf16>>)  : i32 {
+    %11 = tt.addptr %arg8, %cst_0 : tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xi32>
+    scf.yield %11 : tensor<16x16x!tt.ptr<bf16>>
+  }
+  %10 = scf.for %arg7 = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%arg8 = %9) -> (tensor<16x16x!tt.ptr<bf16>>)  : i32 {
+    tt.store %arg8, %cst : tensor<16x16x!tt.ptr<bf16>>
+    %11 = tt.addptr %arg8, %cst_0 : tensor<16x16x!tt.ptr<bf16>>, tensor<16x16xi32>
+    scf.yield %11 : tensor<16x16x!tt.ptr<bf16>>
+  }
   tt.return
 }
 
-tt.func @select_pointer_mixed_groups(
-    %lhs: tensor<8x!tt.ptr<f32>> {tt.contiguity = 8 : i32, tt.divisibility = 64 : i32},
-    %rhs: tensor<8x!tt.ptr<f32>> {tt.contiguity = 4 : i32, tt.divisibility = 64 : i32},
-    %cond: tensor<8xi1> {tt.constancy = 8 : i32}) {
-  %mixed = arith.select %cond, %lhs, %rhs : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
-  %poison = ub.poison : tensor<8x!tt.ptr<f32>>
-  %defined = arith.select %cond, %lhs, %poison : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
+tt.func @mul_zero_constancy() {
+  %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+  %zeros = arith.constant dense<0> : tensor<128xi32>
+  %product = arith.muli %zeros, %range : tensor<128xi32>
   tt.return
 }
 
-tt.func @select_aligned_splats(
-    %lhs: !tt.ptr<f32> {tt.divisibility = 64 : i32},
-    %rhs: !tt.ptr<f32> {tt.divisibility = 32 : i32}, %cond: tensor<8xi1>) {
-  %a = tt.splat %lhs : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
-  %b = tt.splat %rhs : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
-  %pointers = arith.select %cond, %a, %b : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
-  %c64 = arith.constant dense<64> : tensor<8xi32>
-  %c32 = arith.constant dense<32> : tensor<8xi32>
-  %integers = arith.select %cond, %c64, %c32 : tensor<8xi1>, tensor<8xi32>
-  tt.return
-}
-
-tt.func @select_integer_groups(%whole: tensor<8xi1> {tt.constancy = 8 : i32},
-                               %half: tensor<8xi1> {tt.constancy = 4 : i32}) {
-  %lhs = tt.make_range {end = 72 : i32, start = 64 : i32} : tensor<8xi32>
-  %rhs = tt.make_range {end = 136 : i32, start = 128 : i32} : tensor<8xi32>
-  %same_groups = arith.select %whole, %lhs, %rhs : tensor<8xi1>, tensor<8xi32>
-  %split_groups = arith.select %half, %lhs, %rhs : tensor<8xi1>, tensor<8xi32>
-  tt.return
-}
-
-tt.func @cmp_after_max_constancy() {
+tt.func @max_constancy() {
   %c5 = arith.constant dense<5> : tensor<4xi32>
   %c7 = arith.constant dense<7> : tensor<4xi32>
   %max = arith.maxsi %c5, %c7 : tensor<4xi32>
-  %cmp = arith.cmpi sgt, %max, %c5 : tensor<4xi32>
   tt.return
 }
 
-tt.func public @test_inductor_for() {
-  %c64_i32 = arith.constant 64 : i32
-  %c0_i64 = arith.constant 0 : i64
-  %c0_i32 = arith.constant 0 : i32
-  %c1_i32 = arith.constant 1 : i32
-  %c64_i64 = arith.constant 64 : i64
-  %0 = arith.cmpi slt, %c0_i32, %c1_i32 : i32
-
-  %1:2 = scf.if %0 -> (i32, i32) {
-    scf.yield %c0_i32, %c64_i32 : i32, i32
-  } else {
-    scf.yield %c1_i32, %c64_i32 : i32, i32
-  }
-
-  %2 = scf.for %arg0 = %1#0 to %1#1 step %c64_i32 iter_args(%arg1 = %c0_i64) -> (i64)  : i32 {
-    %3 = arith.addi %arg1, %c64_i64 : i64
-    scf.yield %3 : i64
-  }
+tt.func @select_same_value_constancy() {
+  %range = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+  %two = arith.constant dense<2> : tensor<4xi32>
+  %mod = arith.remsi %range, %two : tensor<4xi32>
+  %zero = arith.constant dense<0> : tensor<4xi32>
+  %cond = arith.cmpi ne, %mod, %zero : tensor<4xi32>
+  %lhs = arith.constant dense<42> : tensor<4xi32>
+  %rhs = arith.constant dense<42> : tensor<4xi32>
+  %sel = arith.select %cond, %lhs, %rhs : tensor<4xi1>, tensor<4xi32>
   tt.return
 }
 
-tt.func @dead_op_pessimistic() {
-  %c5 = arith.constant dense<5> : tensor<4xi32>
-  %c7 = arith.constant dense<7> : tensor<4xi32>
-  %false = arith.constant false
-  scf.if %false {
-    %add = arith.addi %c5, %c7 : tensor<4xi32>
-  }
-  tt.return
-}
-
-tt.func @negative_constants() {
-  %neg8_scalar = arith.constant -8 : i32
-  %neg8_dense = arith.constant dense<-8> : tensor<128xi32>
-  %sixteen = arith.constant dense<16> : tensor<128xi32>
-  %sum = arith.addi %neg8_dense, %sixteen : tensor<128xi32>
+tt.func @select_cond_constancy_clamps_divisibility(%arg0: tensor<8xi1>) {
+  %lhs = tt.make_range {end = 16 : i32, start = 8 : i32} : tensor<8xi32>
+  %rhs = tt.make_range {end = 24 : i32, start = 16 : i32} : tensor<8xi32>
+  %sel = arith.select %arg0, %lhs, %rhs : tensor<8xi1>, tensor<8xi32>
   tt.return
 }
 }

@@ -1,5 +1,6 @@
 // Upstream Triton pass test: test/Triton/combine.mlir (part 4)
-// RUN: %veriton-tv --smt-to=5000 --passes=triton-combine %s | grep -q "0 incorrect transformations"
+// PASSES: triton-combine
+// TEST-ARGS: --smt-to=5000
 module {
 tt.func @test_canonicalize_reshape_expand_dims(%arg0: tensor<8xf32>) -> tensor<8xf32> {
     %0 = tt.expand_dims %arg0 {axis = 0 : i32} : tensor<8xf32> -> tensor<1x8xf32>

@@ -6,7 +6,8 @@
 // RUN: %triton-exec --compile-only --profile=sm90 %s | grep -q "COMPILED profile=sm90"
 // RUN: %triton-exec --compile-only --profile=sm100 %s | grep -q "COMPILED profile=sm100"
 // RUN: %triton-exec --compile-only --profile=gfx942 %s | grep -q "COMPILED profile=gfx942"
-// RUN: %veriton-tv %s | grep -q "0 incorrect transformations"
+// RUN: %veriton-tv %s > %t.1
+// RUN: grep -q "0 incorrect transformations" %t.1 && grep -q "0 failed-to-prove transformations" %t.1 && grep -q "0 Veriton errors" %t.1
 module {
   tt.func public @k_f8e4_to_f32(%src: !tt.ptr<f8E4M3FN> {tt.divisibility = 16 : i32},
                                 %dst: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {

@@ -1,6 +1,6 @@
 // Upstream Triton valid pass suite: test/Triton/combine.mlir
 // Verifies canonicalize + triton-combine across addptr, masked load/store, views, and nested transposes.
-// RUN: %veriton-tv --passes=canonicalize,triton-combine %s | grep -q "0 incorrect transformations"
+// PASSES: canonicalize,triton-combine
 module {
   tt.func public @combine_addptr_i32(%base: !tt.ptr<f32>) -> tensor<8x!tt.ptr<f32>> {
     %off0 = arith.constant 10 : i32

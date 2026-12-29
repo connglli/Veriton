@@ -1,7 +1,9 @@
 // Upstream Triton valid pass suite: test/Triton/inline-hints.mlir & loop-unroll.mlir
 // Verifies interprocedural inlining and loop-unroll (both odd-trip epilogue and dynamic-bound) passes.
-// RUN: %veriton-tv --passes=inline,canonicalize %s | grep -q "0 incorrect transformations"
-// RUN: %veriton-tv --passes=triton-loop-unroll --unroll=6 %s | grep -q "0 incorrect transformations"
+// RUN: %veriton-tv --passes=inline,canonicalize %s > %t.1
+// RUN: grep -q "0 incorrect transformations" %t.1 && grep -q "0 failed-to-prove transformations" %t.1 && grep -q "0 Veriton errors" %t.1
+// RUN: %veriton-tv --passes=triton-loop-unroll --unroll=6 %s > %t.2
+// RUN: grep -q "0 incorrect transformations" %t.2 && grep -q "0 failed-to-prove transformations" %t.2 && grep -q "0 Veriton errors" %t.2
 module {
   tt.func private @helper_add_mul(%a: tensor<4xi32>, %b: tensor<4xi32>) -> tensor<4xi32> {
     %s = arith.addi %a, %b : tensor<4xi32>

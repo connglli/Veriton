@@ -1,5 +1,6 @@
 // Upstream Triton pass test: test/Triton/combine.mlir (part 3)
-// RUN: %veriton-tv --smt-to=5000 --passes=triton-combine %s | grep -q "0 incorrect transformations"
+// PASSES: triton-combine
+// TEST-ARGS: --smt-to=5000
 module {
 tt.func @test_not_combine_select_masked_load_false_depends_on_load(%ptr: tensor<8x!tt.ptr<f32>>, %cond: i1, %old_other: tensor<8xf32>) -> tensor<8xf32> {
     %mask = tt.splat %cond : i1 -> tensor<8xi1>

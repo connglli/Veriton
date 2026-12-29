@@ -1,4 +1,5 @@
 // Upstream Triton compiled @triton.jit kernel: python/test/unit/language/test_core.py (double-rounding-free f64/i64 -> bf16)
+// REQUIRES: triton-gpu
 // RUN: %triton-exec --compare-eval=%veriton-eval --arg=0=buf:f64:1.0039063096046448,-1.0039063096046448,3.0,0.0 --arg=1=buf:i64:16777217,9007199254740993,-16777217,0 --arg=2=buf:bf16:4 --arg=3=buf:bf16:4 %s | grep -q "ORACLE_MATCH"
 // RUN: %veriton-tv --passes=inline,triton-combine,canonicalize,cse %s | grep -q "Transformation seems to be correct!"
 module {
