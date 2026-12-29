@@ -57,7 +57,8 @@ bool SymbolicExecutor::execBlockOps(Block &blk, llvm::DenseMap<Value, SymVal> &e
         yielded.push_back(env[v]);
       return true;
     }
-    if (!execOp(op, env, pathCond, recorded))
+    Z3Expr livePath = st_.guardActive(pathCond);
+    if (!execOp(op, env, livePath, recorded))
       return false;
   }
   return true;
@@ -323,17 +324,20 @@ bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<V
       uint64_t curIvU = lbU & mask;
       bool ivOverflowed = false;
       for (unsigned iter = 0; iter < st_.maxUnroll && inBounds(curIvU); ++iter) {
+        Z3Expr curIterPath = st_.guardActive(loopPath);
+        if (curIterPath.isFalse())
+          break;
         SymVal ivSym = TensorVal{{}, ivTy, {Elem{ctx.bvVal(curIvU, bw), ctx.boolVal(true)}}};
         env[body.getArgument(0)] = ivSym;
         if (recorded)
-          recorded->push_back(RecordedVal{body.getArgument(0), ivSym, loopPath});
+          recorded->push_back(RecordedVal{body.getArgument(0), ivSym, curIterPath});
         for (size_t i = 0; i < curArgs.size(); ++i) {
           env[body.getArgument(i + 1)] = curArgs[i];
           if (recorded)
-            recorded->push_back(RecordedVal{body.getArgument(i + 1), curArgs[i], loopPath});
+            recorded->push_back(RecordedVal{body.getArgument(i + 1), curArgs[i], curIterPath});
         }
         std::vector<SymVal> nextArgs;
-        if (!execBlockOps(body, env, loopPath, nextArgs, recorded)) {
+        if (!execBlockOps(body, env, curIterPath, nextArgs, recorded)) {
           eraseRegionVals(env, o.getRegion());
           return false;
         }
@@ -341,7 +345,7 @@ bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<V
         bool ivOv =
             isUnsigned ? (curIvU > mask - stepM) : (toSigned(curIvU) > maxSigned - toSigned(stepM));
         if (ivOv) {
-          st_.addUB(loopPath);
+          st_.addUB(curIterPath);
           ivOverflowed = true;
           break;
         }
@@ -364,7 +368,9 @@ bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<V
       if (stepCond.simplify().isFalse())
         break;
       auto snap0 = st_.snapshot();
-      Z3Expr iterPath = loopPath.land(stepCond);
+      Z3Expr iterPath = st_.guardActive(loopPath.land(stepCond));
+      if (iterPath.isFalse())
+        break;
       SymVal ivSym = TensorVal{{}, ivTy, {curIv}};
       env[body.getArgument(0)] = ivSym;
       if (recorded)
@@ -420,7 +426,9 @@ bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<V
 
     for (unsigned step = 0; step < st_.maxUnroll; ++step) {
       auto snap0 = st_.snapshot();
-      Z3Expr beforePath = pathCond.land(alive);
+      Z3Expr beforePath = st_.guardActive(pathCond.land(alive));
+      if (beforePath.isFalse())
+        break;
       for (size_t i = 0; i < curArgs.size(); ++i) {
         env[beforeBlk.getArgument(i)] = curArgs[i];
         if (recorded)
@@ -435,7 +443,7 @@ bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<V
       st_.mergeFromIf(alive, snapB, snap0);
 
       const Elem &ce = std::get<TensorVal>(condRes[0]).elems[0];
-      st_.addUB(pathCond.land(alive).land(ce.np.lnot()));
+      st_.addUB(beforePath.land(ce.np.lnot()));
       Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
       std::vector<SymVal> yielded(condRes.begin() + 1, condRes.end());
 
@@ -459,7 +467,7 @@ bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<V
         break;
       }
       auto snap1 = st_.snapshot();
-      Z3Expr afterPath = pathCond.land(stepCond);
+      Z3Expr afterPath = st_.guardActive(pathCond.land(stepCond));
       for (size_t i = 0; i < yielded.size(); ++i) {
         env[afterBlk.getArgument(i)] = yielded[i];
         if (recorded)

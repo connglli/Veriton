@@ -125,7 +125,13 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry, llvm::DenseMap<Valu
   std::vector<std::vector<IncomingEdge>> nextIncoming(numBlks);
   std::vector<IncomingEdge> returnEdges;
 
-  curIncoming[0].push_back(IncomingEdge{initPathCond, st_.mem.snapshot(), std::move(initEnv), {}});
+  Z3Expr entryCond = st_.guardActive(initPathCond);
+  if (entryCond.isFalse()) {
+    outRets.clear();
+    return true;
+  }
+  MemorySnapshot initMem = st_.mem.snapshot();
+  curIncoming[0].push_back(IncomingEdge{entryCond, initMem, std::move(initEnv), {}});
 
   Z3Expr globalUB = st_.ub;
   Z3Expr globalHitUnroll = st_.hitUnrollBound;
@@ -242,7 +248,9 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry, llvm::DenseMap<Valu
         if (isBackedge) {
           unsigned limit = edgeCond.isTrue() ? constMaxPasses : symMaxPasses;
           if (pass >= limit) {
-            globalHitUnroll = globalHitUnroll.lor(edgeCond.land(globalUB.lnot()));
+            Z3Expr liveHit = globalUB.isFalse() ? edgeCond : edgeCond.land(globalUB.lnot());
+            if (!liveHit.isFalse())
+              globalHitUnroll = liveHit.isTrue() ? ctx.boolVal(true) : globalHitUnroll.lor(liveHit);
             return;
           }
         }
@@ -254,23 +262,45 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry, llvm::DenseMap<Valu
         bucket.push_back(IncomingEdge{edgeCond, snap, env, std::move(args)});
       };
 
+      auto mergeBlockStatus = [&]() {
+        if (!st_.ub.isFalse()) {
+          Z3Expr newUB = globalHitUnroll.isFalse() ? st_.ub : st_.ub.land(globalHitUnroll.lnot());
+          if (!newUB.isFalse())
+            globalUB = newUB.isTrue() ? ctx.boolVal(true) : globalUB.lor(newUB);
+        }
+        if (!st_.hitUnrollBound.isFalse()) {
+          Z3Expr newHit =
+              globalUB.isFalse() ? st_.hitUnrollBound : st_.hitUnrollBound.land(globalUB.lnot());
+          if (!newHit.isFalse())
+            globalHitUnroll = newHit.isTrue() ? ctx.boolVal(true) : globalHitUnroll.lor(newHit);
+        }
+      };
+
+      auto blockExitCond = [&]() -> Z3Expr {
+        if (st_.ub.isTrue())
+          return ctx.boolVal(false);
+        return st_.guardActive(reachCond);
+      };
+
       bool terminated = false;
       for (Operation &op : *blk) {
         if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp>(op)) {
-          std::vector<SymVal> rets;
-          rets.reserve(op.getNumOperands());
-          for (Value v : op.getOperands())
-            rets.push_back(env[v]);
-          globalUB = globalUB.lor(st_.ub);
-          globalHitUnroll = globalHitUnroll.lor(st_.hitUnrollBound);
-          returnEdges.push_back(IncomingEdge{reachCond, st_.mem.snapshot(), {}, std::move(rets)});
+          mergeBlockStatus();
+          Z3Expr exitCond = blockExitCond();
+          if (!exitCond.isFalse() && !exitCond.simplify().isFalse()) {
+            std::vector<SymVal> rets;
+            rets.reserve(op.getNumOperands());
+            for (Value v : op.getOperands())
+              rets.push_back(env[v]);
+            returnEdges.push_back(IncomingEdge{exitCond, st_.mem.snapshot(), {}, std::move(rets)});
+          }
           terminated = true;
           break;
         }
         if (auto br = dyn_cast<cf::BranchOp>(op)) {
-          globalUB = globalUB.lor(st_.ub);
-          globalHitUnroll = globalHitUnroll.lor(st_.hitUnrollBound);
-          pushSuccEdge(br.getDest(), br.getDestOperands(), reachCond, st_.mem.snapshot());
+          mergeBlockStatus();
+          Z3Expr exitCond = blockExitCond();
+          pushSuccEdge(br.getDest(), br.getDestOperands(), exitCond, st_.mem.snapshot());
           terminated = true;
           break;
         }
@@ -278,12 +308,13 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry, llvm::DenseMap<Valu
           const auto &ct = std::get<TensorVal>(env[cbr.getCondition()]);
           const Elem &ce = ct.elems[0];
           Z3Expr condDef = (ce.np.isTrue() || ce.np.isFalse()) ? ce.np : ce.np.simplify();
-          st_.addUB(reachCond.land(condDef.lnot()));
-          globalUB = globalUB.lor(st_.ub);
-          globalHitUnroll = globalHitUnroll.lor(st_.hitUnrollBound);
+          Z3Expr termLive = st_.guardActive(reachCond);
+          st_.addUB(termLive.land(condDef.lnot()));
+          mergeBlockStatus();
 
+          Z3Expr exitCond = blockExitCond();
           Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
-          Z3Expr liveCond = reachCond.land(condDef);
+          Z3Expr liveCond = exitCond.land(condDef);
           MemorySnapshot snap = st_.mem.snapshot();
           pushSuccEdge(cbr.getTrueDest(), cbr.getTrueDestOperands(), liveCond.land(cBool), snap);
           pushSuccEdge(cbr.getFalseDest(), cbr.getFalseDestOperands(), liveCond.land(cBool.lnot()),
@@ -291,14 +322,16 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry, llvm::DenseMap<Valu
           terminated = true;
           break;
         }
-        if (!execOp(op, env, reachCond, recorded))
+        Z3Expr liveCond = st_.guardActive(reachCond);
+        if (!execOp(op, env, liveCond, recorded))
           return false;
       }
 
       if (!terminated) {
-        globalUB = globalUB.lor(st_.ub);
-        globalHitUnroll = globalHitUnroll.lor(st_.hitUnrollBound);
-        returnEdges.push_back(IncomingEdge{reachCond, st_.mem.snapshot(), {}, {}});
+        mergeBlockStatus();
+        Z3Expr exitCond = blockExitCond();
+        if (!exitCond.isFalse() && !exitCond.simplify().isFalse())
+          returnEdges.push_back(IncomingEdge{exitCond, st_.mem.snapshot(), {}, {}});
       }
     }
 
@@ -315,10 +348,11 @@ bool SymbolicExecutor::execCFG(Region &region, Block *entry, llvm::DenseMap<Valu
       return false;
     st_.mem.restore(finalMem);
   } else {
+    st_.mem.restore(initMem);
     outRets.clear();
   }
   st_.ub = globalUB;
-  st_.hitUnrollBound = globalHitUnroll.land(globalUB.lnot());
+  st_.hitUnrollBound = globalHitUnroll;
   return true;
 }
 

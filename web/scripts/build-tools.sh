@@ -301,6 +301,7 @@ mlir_targets=(
   MLIRControlFlowDialect
   MLIRControlFlowToLLVM
   MLIRFuncDialect
+  MLIRFuncInlinerExtension
   MLIRFuncTransforms
   MLIRGPUDialect
   MLIRGPUTransforms

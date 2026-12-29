@@ -71,21 +71,29 @@ public:
     approxs.emplace_back(tag.str());
   }
   void addHitUnrollBound(const Z3Expr &cond) {
-    Z3Expr live = cond.land(ub.lnot());
+    if (cond.isFalse() || ub.isTrue())
+      return;
+    Z3Expr live = ub.isFalse() ? cond : cond.land(ub.lnot());
     if (!live.isFalse())
-      hitUnrollBound = hitUnrollBound.lor(live);
+      hitUnrollBound = live.isTrue() ? shared_.ctx.boolVal(true) : hitUnrollBound.lor(live);
+  }
+  Z3Expr guardActive(const Z3Expr &active) const {
+    if (active.isFalse() || hitUnrollBound.isTrue())
+      return shared_.ctx.boolVal(false);
+    return hitUnrollBound.isFalse() ? active : active.land(hitUnrollBound.lnot());
   }
   Elem loadBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy, const Z3Expr &active) {
-    return mem.loadBytes(addr, nbytes, elemTy, active, ub);
+    return mem.loadBytes(addr, nbytes, elemTy, guardActive(active), ub);
   }
   Elem loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,
                          const Z3Expr &active) {
-    return mem.loadVolatileBytes(addr, nbytes, elemTy, active, ub);
+    return mem.loadVolatileBytes(addr, nbytes, elemTy, guardActive(active), ub);
   }
   void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy, const Z3Expr &active) {
-    if (e.anyZero && !e.anyZero->isFalse() && !active.isFalse())
+    Z3Expr live = guardActive(active);
+    if (e.anyZero && !e.anyZero->isFalse() && !live.isFalse())
       addApprox("fastmath_nsz_sign_observable");
-    mem.storeBytes(addr, e, elemTy, active, ub);
+    mem.storeBytes(addr, e, elemTy, live, ub);
   }
 
   SymStateSnapshot snapshot() const;

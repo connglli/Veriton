@@ -61,9 +61,12 @@ SymState::SymState(SharedEnv &shared, unsigned maxUnroll, std::string prefix)
       maxUnroll(maxUnroll), shared_(shared), prefix_(std::move(prefix)) {}
 
 void SymState::addUB(const Z3Expr &cond) {
-  if (cond.isFalse())
+  if (cond.isFalse() || hitUnrollBound.isTrue())
     return;
-  ub = cond.isTrue() ? ctx().boolVal(true) : ub.lor(cond);
+  Z3Expr live = hitUnrollBound.isFalse() ? cond : cond.land(hitUnrollBound.lnot());
+  if (live.isFalse())
+    return;
+  ub = live.isTrue() ? ctx().boolVal(true) : ub.lor(live);
 }
 
 SymStateSnapshot SymState::snapshot() const {
