@@ -280,8 +280,12 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
           cmpElem(sd.shape[d], td.shape[d], i32Ty);
         for (size_t d = 0; d < sd.strides.size(); ++d)
           cmpElem(sd.strides[d], td.strides[d], i64Ty);
-        if (sd.padNaN != td.padNaN)
-          anyValViol = true;
+        if (!sd.padPoison) {
+          if (td.padPoison)
+            anyPoisonViol = true;
+          else if (sd.padNaN != td.padNaN)
+            anyValViol = true;
+        }
       } else if (std::holds_alternative<CBufferDesc>(sRets[i])) {
         const auto &sb = std::get<CBufferDesc>(sRets[i]);
         const auto &tb = std::get<CBufferDesc>(tRets[i]);

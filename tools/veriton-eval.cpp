@@ -170,6 +170,24 @@ static uint64_t maskU(uint64_t v, unsigned bw) {
   return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
 }
 
+static std::vector<int64_t> parseContiguityHint(DictionaryAttr attrs) {
+  std::vector<int64_t> out;
+  if (!attrs)
+    return out;
+  Attribute a = attrs.get("tt.contiguity");
+  if (!a)
+    return out;
+  if (auto ia = dyn_cast<IntegerAttr>(a))
+    out.push_back(ia.getInt());
+  else if (auto dense = dyn_cast<DenseIntElementsAttr>(a))
+    for (const llvm::APInt &v : dense.getValues<llvm::APInt>())
+      out.push_back(v.getSExtValue());
+  else if (auto arr = dyn_cast<DenseI32ArrayAttr>(a))
+    for (int32_t v : arr.asArrayRef())
+      out.push_back(v);
+  return out;
+}
+
 static bool buildArgs(FunctionOpInterface fi, const std::map<unsigned, std::string> &argMap,
                       std::vector<veriton::CVal> &args) {
   args.clear();
@@ -212,9 +230,36 @@ static bool buildArgs(FunctionOpInterface fi, const std::map<unsigned, std::stri
       args.push_back(std::move(*parsed));
     } else {
       auto sh = veriton::getShapeVec(ty);
-      args.push_back(
-          veriton::CTensor{sh, veriton::getElemType(ty),
-                           std::vector<veriton::CElem>(veriton::numelFromShape(sh), {false, 0})});
+      Type ety = veriton::getElemType(ty);
+      size_t n = veriton::numelFromShape(sh);
+      std::vector<veriton::CElem> elems(n, {false, 0});
+      auto contVec = parseContiguityHint(fi.getArgAttrDict(i));
+      bool hasCont = false;
+      for (int64_t c : contVec)
+        if (c > 1)
+          hasCont = true;
+      if (hasCont && !sh.empty() && isa<IntegerType, IndexType, triton::PointerType>(ety)) {
+        unsigned bw = veriton::mlirScalarBitWidth(ety);
+        unsigned ptrStride = 1;
+        if (auto pt = dyn_cast<triton::PointerType>(ety))
+          ptrStride = veriton::mlirScalarByteWidth(pt.getPointeeType());
+        size_t rank = sh.size();
+        llvm::SmallVector<size_t, 4> strides(rank, 1);
+        for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
+          strides[d] = strides[d + 1] * static_cast<size_t>(sh[d + 1]);
+        for (size_t f = 0; f < n; ++f) {
+          uint64_t v = 0;
+          for (size_t d = 0; d < rank; ++d) {
+            int64_t cont = (d < contVec.size() && contVec[d] > 1) ? contVec[d] : 1;
+            if (cont > 1) {
+              int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(sh[d]));
+              v += static_cast<uint64_t>(cd % cont) * ptrStride;
+            }
+          }
+          elems[f] = {false, maskU(v, bw)};
+        }
+      }
+      args.push_back(veriton::CTensor{sh, ety, std::move(elems)});
     }
   }
   return true;
@@ -339,7 +384,7 @@ static int comparePair(Operation *sf, Operation *tf, llvm::StringRef fnName,
           return 1;
         }
       }
-      if (sd.padNaN != td.padNaN) {
+      if (!sd.padPoison && (td.padPoison || sd.padNaN != td.padNaN)) {
         llvm::outs() << "CONFIRMED_VAL: ret[" << i << "].pad mismatch\n";
         return 1;
       }
@@ -400,20 +445,31 @@ static int comparePair(Operation *sf, Operation *tf, llvm::StringRef fnName,
 static int evalSingleFunc(Operation *fn, const std::string &name,
                           const std::map<unsigned, std::string> &argMap,
                           const MemInitList &memInits, const GridConfig &grid) {
+  auto fi = cast<FunctionOpInterface>(fn);
   std::vector<veriton::CVal> args;
-  if (!buildArgs(cast<FunctionOpInterface>(fn), argMap, args))
+  if (!buildArgs(fi, argMap, args))
     return 2;
 
   veriton::EvalState st;
   st.maxUnroll = UnrollArg;
   applyGridAndMem(st, memInits, grid);
+  for (unsigned i = 0; i < args.size(); ++i) {
+    if (!std::holds_alternative<veriton::CTensor>(args[i]))
+      continue;
+    veriton::checkConcreteArgHintsUB(std::get<veriton::CTensor>(args[i]), fi.getArgAttrDict(i), st,
+                                     "entry");
+  }
   std::vector<veriton::CVal> rets;
-  if (!veriton::ConcreteExec(st).execFunc(fn, args, rets)) {
+  if (!st.ub && !veriton::ConcreteExec(st).execFunc(fn, args, rets)) {
     llvm::outs() << "EVAL_UNSUPPORTED: " << st.err << "\n";
     return 2;
   }
   if (st.boundHit) {
     llvm::outs() << "EVAL_BOUND_HIT\n";
+    return 2;
+  }
+  if (st.approxHit) {
+    llvm::outs() << "EVAL_APPROX: unmodeled approximation encountered\n";
     return 2;
   }
   llvm::outs() << "----------------------------------------\n";
@@ -470,7 +526,10 @@ static int evalSingleFunc(Operation *fn, const std::string &name,
           llvm::outs() << ", ";
         llvm::outs() << veriton::fmtEvalElem(td.strides[d], i64Ty);
       }
-      llvm::outs() << "], pad=" << (td.padNaN ? "nan" : "zero") << "}\n";
+      if (td.padPoison)
+        anyPoison = true;
+      llvm::outs() << "], pad=" << (td.padPoison ? "poison" : (td.padNaN ? "nan" : "zero"))
+                   << "}\n";
     } else if (std::holds_alternative<veriton::CBufferDesc>(rets[i])) {
       const auto &bd = std::get<veriton::CBufferDesc>(rets[i]);
       Type i32Ty = IntegerType::get(fn->getContext(), 32);

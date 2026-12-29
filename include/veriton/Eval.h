@@ -59,6 +59,7 @@ struct CTensorDesc {
   llvm::SmallVector<int64_t, 4> blockShape;
   mlir::Type elemTy;
   bool padNaN = false;
+  bool padPoison = false;
 };
 
 struct CToken {};

@@ -308,7 +308,12 @@ def _parse_scalar_val(raw: str, dt, tag: str):
       return 0
     return int(s, 0) & 1
   if tag == "float":
-    if s.lower().startswith(("0x", "#x")):
+    lo = s.lower()
+    if lo.startswith(("-0x", "+0x", "-#x", "+#x")):
+      raise ValueError(
+        f"Signed hex float literal {raw!r} is unsupported; use unsigned 0x... raw IEEE bits"
+      )
+    if lo.startswith(("0x", "#x")):
       bits = int(s[2:], 16)
       if dt.itemsize == 2:
         return float(_np().frombuffer(struct.pack("<H", bits & 0xFFFF), dtype=_np().float16)[0])
@@ -337,7 +342,12 @@ def _parse_float_bits_array(tokens: list, dt):
   raw_u = np.empty(len(tokens), dtype=uint_dt)
   for i, raw in enumerate(tokens):
     s = raw.strip()
-    if s.lower().startswith(("0x", "#x")):
+    lo = s.lower()
+    if lo.startswith(("-0x", "+0x", "-#x", "+#x")):
+      raise ValueError(
+        f"Signed hex float literal {raw!r} is unsupported; use unsigned 0x... raw IEEE bits"
+      )
+    if lo.startswith(("0x", "#x")):
       raw_u[i] = int(s[2:], 16) & mask
     else:
       raw_u[i] = np.array([float(s)], dtype=dt).view(uint_dt)[0]
@@ -348,7 +358,7 @@ def _is_single_float_literal(rest: str) -> bool:
   s = rest.strip().lower()
   if not s:
     return False
-  if s.startswith(("0x", "#x", "-0x", "+0x")):
+  if s.startswith(("0x", "#x")):
     return True
   if s in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
     return True
@@ -480,6 +490,7 @@ def execute_ir(
         f"Cannot execute non-CUDA profile {profile!r} on CUDA GPU; pass --compile-only"
       )
   compiled = compile_ir(path, profile, stage, num_warps, num_stages)
+  CudaBuf.init_cuda()
   ordered_idxs = sorted(arg_specs.keys())
   runtime_args = []
   bufs = {}

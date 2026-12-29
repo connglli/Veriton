@@ -47,27 +47,8 @@ template <> struct OpEval<arith::ConstantOp> {
 template <> struct OpEval<ub::PoisonOp> {
   static bool eval(ub::PoisonOp o, EvalContext &ec) {
     Type rty = o.getType();
-    if (auto tdTy = dyn_cast<triton::TensorDescType>(rty)) {
-      auto blockShape = getShapeVec(tdTy.getBlockType());
-      size_t rank = blockShape.size();
-      ec.setR(*o, 0,
-              CTensorDesc{{true, 0},
-                          std::vector<CElem>(rank, {true, 0}),
-                          std::vector<CElem>(rank, {true, 0}),
-                          blockShape,
-                          getElemType(tdTy.getBlockType()),
-                          false});
-      return true;
-    }
-    if (auto bdTy = dyn_cast<triton::amdgpu::BufferDescType>(rty)) {
-      ec.setR(*o, 0, CBufferDesc{{true, 0}, {true, 0}, bdTy.getElementType()});
-      return true;
-    }
-    if (isa<triton::gpu::AsyncTokenType>(rty)) {
-      ec.setR(*o, 0, CToken{});
-      return true;
-    }
-    if (isa<triton::gpu::MemDescType>(rty) || !isSupportedEvalType(rty)) {
+    if (!isa<IntegerType, IndexType, FloatType, triton::PointerType, RankedTensorType>(rty) ||
+        !isSupportedEvalType(rty)) {
       ec.st.err = "Unsupported ub.poison type";
       return false;
     }

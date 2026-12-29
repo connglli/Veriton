@@ -7,7 +7,12 @@
 // RUN: bash -c '%veriton-eval --eval --func=id_vec --arg=0="[1, 2,]" %s >/dev/null 2>&1; test $? -eq 2'
 // RUN: bash -c '%veriton-eval --eval --func=id_vec --arg=0="[1, bad...tok]" %s >/dev/null 2>&1; test $? -eq 2'
 // RUN: bash -c '%veriton-eval --eval --func=id_fp8 --arg=0=inf %s >/dev/null 2>&1; test $? -eq 2'
-// RUN: bash -c '%veriton-eval --eval --func=id_i32 --arg=0=010 %s | grep -q "ret_0 = 0xa"'
+// RUN: bash -c '%veriton-eval --eval --func=id_i32 --arg=0=012 %s | grep -q "ret_0 = 0xc"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=id_i32 --arg=0=3 %s); rc=$?; test "$rc" -eq 1 && echo "$out" | grep -q "Outcome: UB"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=reassoc_fn --arg=0=1.0 %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_APPROX"'
+// RUN: bash -c 'out=$(%veriton-eval --func=cont_vec %s %s); rc=$?; test "$rc" -eq 0 && echo "$out" | grep -q "DISAGREE_EQUAL"'
+// RUN: bash -c 'out=$(%veriton-eval --eval --func=poison_desc %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -q "EVAL_UNSUPPORTED"'
+// RUN: bash -c 'out=$(%veriton-tv --concrete-precheck --passes=canonicalize --func=poison_desc %s); rc=$?; test "$rc" -eq 2 && echo "$out" | grep -qi "unsupported\|cannot"'
 //
 // 2. Unsupported pointer pointee (!tt.ptr<i128>) rejected cleanly with exit 2.
 // RUN: bash -c '%veriton-eval --eval --func=ptr_i128 %s >/dev/null 2>&1; test $? -eq 2'
@@ -57,6 +62,15 @@ module {
     %c4 = arith.constant 4 : i32
     %c1 = arith.constant 1 : i64
     %d = tt.make_tensor_descriptor %p, [%c4], [%c1] : !tt.ptr<f32>, !tt.tensordesc<4xf32>
+    tt.return %d : !tt.tensordesc<4xf32>
+  }
+
+  tt.func public @cont_vec(%v: tensor<4xi32> {tt.contiguity = dense<4> : tensor<1xi32>, tt.divisibility = dense<16> : tensor<1xi32>}) -> tensor<4xi32> {
+    tt.return %v : tensor<4xi32>
+  }
+
+  tt.func public @poison_desc() -> !tt.tensordesc<4xf32> {
+    %d = ub.poison : !tt.tensordesc<4xf32>
     tt.return %d : !tt.tensordesc<4xf32>
   }
 }
