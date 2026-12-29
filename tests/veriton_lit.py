@@ -33,6 +33,30 @@ import subprocess
 import lit.formats
 import lit.Test
 
+_KNOWN_DIRECTIVES = {
+  "RUN",
+  "TEST-ARGS",
+  "PASSES",
+  "CHECK-AXIS-INFO",
+  "ERROR",
+  "EXPECT-EVAL",
+  "CHECK",
+  "CHECK-NOT",
+  "SKIP-EVAL-CROSSCHECK",
+}
+
+_IGNORED_COMMENT_PREFIXES = {
+  "NOTE",
+  "TODO",
+  "FIXME",
+  "REQUIRES",
+  "UNSUPPORTED",
+  "XFAIL",
+  "COM",
+  "DEFINE",
+  "REDEFINE",
+}
+
 
 def _parse_directives(path):
   test_args = []
@@ -42,6 +66,7 @@ def _parse_directives(path):
   expected_eval = None
   checks = []
   check_nots = []
+  unknown_directives = []
   skip_eval_crosscheck = False
   has_run = False
   with open(path, encoding="utf-8", errors="ignore") as f:
@@ -65,6 +90,12 @@ def _parse_directives(path):
         check_nots.append(s[len("// CHECK-NOT:") :].strip())
       elif s == "// SKIP-EVAL-CROSSCHECK":
         skip_eval_crosscheck = True
+      else:
+        m = re.match(r"^//\s*([A-Z][A-Z0-9_-]+)\s*(?::|$)", s)
+        if m:
+          key = m.group(1)
+          if key not in _KNOWN_DIRECTIVES and key not in _IGNORED_COMMENT_PREFIXES:
+            unknown_directives.append(key)
   return {
     "has_run": has_run,
     "test_args": test_args,
@@ -74,6 +105,7 @@ def _parse_directives(path):
     "expected_eval": expected_eval,
     "checks": checks,
     "check_nots": check_nots,
+    "unknown_directives": unknown_directives,
     "skip_eval_crosscheck": skip_eval_crosscheck,
   }
 
@@ -322,7 +354,14 @@ class VeritonTestFormat(lit.formats.ShTest):
       except subprocess.TimeoutExpired:
         return None, f"veriton-eval timed out during cross-check: {' '.join(cmd)}"
 
-    for fn_info in _parse_exec_models(exec_out):
+    models = _parse_exec_models(exec_out)
+    if not models:
+      return (
+        f"veriton-exec <-> veriton-eval cross-check found no parsed functions in output:\n"
+        f"{exec_out}"
+      )
+
+    for fn_info in models:
       fn = fn_info["func"]
       # Check 1: Sample defined execution -> Outcome: OK + exact return values
       if fn_info["defined"] is not None:
@@ -406,6 +445,11 @@ class VeritonTestFormat(lit.formats.ShTest):
     dirs = _parse_directives(path)
     if dirs["has_run"] or path.endswith(".test"):
       return super().execute(test, litConfig)
+    if dirs["unknown_directives"]:
+      return (
+        lit.Test.FAIL,
+        f"Unrecognized declarative directive(s) in {path}: {', '.join(dirs['unknown_directives'])}",
+      )
 
     # Declarative veriton-exec test (*.exec.mlir)
     if path.endswith(".exec.mlir"):
@@ -432,15 +476,18 @@ class VeritonTestFormat(lit.formats.ShTest):
             lit.Test.FAIL,
             f"Command: {' '.join(cmd)}\nFound forbidden CHECK-NOT substring: {cnot!r}\nOutput:\n{out}",
           )
-      if proc.returncode not in (0, 1):
+      has_check_ub = "--check-ub" in dirs["test_args"]
+      has_check_poison = "--check-poison" in dirs["test_args"]
+      expect_fail = (
+        any("Status: Always UB" in c for c in dirs["checks"])
+        or (has_check_ub and any("Status: UB reachable" in c for c in dirs["checks"]))
+        or (has_check_poison and any("Return poison: reachable" in c for c in dirs["checks"]))
+      )
+      expected_rc = 1 if expect_fail else 0
+      if proc.returncode != expected_rc:
         return (
           lit.Test.FAIL,
-          f"Command: {' '.join(cmd)}\nUnexpected exit code {proc.returncode}\nOutput:\n{out}",
-        )
-      if not dirs["checks"] and not dirs["check_nots"] and proc.returncode != 0:
-        return (
-          lit.Test.FAIL,
-          f"Command: {' '.join(cmd)}\nExpected exit=0, got {proc.returncode}\nOutput:\n{out}",
+          f"Command: {' '.join(cmd)}\nExpected exit={expected_rc}, got {proc.returncode}\nOutput:\n{out}",
         )
       if not dirs["skip_eval_crosscheck"]:
         cc_err = self._crosscheck_exec_with_eval(path, dirs, out)
