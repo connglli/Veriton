@@ -68,6 +68,10 @@ static Z3_solver buildTacticSolver(Z3_context c) {
   Z3_params_dec_ref(c, sp);
 
   TacticRef propVals = mkTactic(c, "propagate-values");
+  TacticRef ctxSimpBase = mkTactic(c, "ctx-simplify");
+  TacticRef skip = mkTactic(c, "skip");
+  TacticRef ctxSimpBounded(c, Z3_tactic_try_for(c, ctxSimpBase.t, 200));
+  TacticRef ctxSimp(c, Z3_tactic_or_else(c, ctxSimpBounded.t, skip.t));
   TacticRef qfbv = mkTactic(c, "qfbv");
   TacticRef qffpbvBase = mkTactic(c, "qffpbv");
   Z3_params fpParams = Z3_mk_params(c);
@@ -86,15 +90,19 @@ static Z3_solver buildTacticSolver(Z3_context c) {
   ProbeRef thresh(c, Z3_probe_const(c, 2000.0));
   ProbeRef isLargeGoal(c, Z3_probe_gt(c, goalSize.p, thresh.p));
 
-  // For very large QFBV goals (e.g. 1024-lane tensors), try word-level smt
-  // briefly before eager bit-blasting in qfbv.
+  // For small QFBV / QFFPBV goals, run a bounded ctx-simplify before bit-blasting
+  // so contextual select/if rewrites collapse cleanly. For very large QFBV goals
+  // (e.g. 1024-lane tensors), try word-level smt briefly before eager bit-blasting.
   TacticRef smtFast(c, Z3_tactic_try_for(c, smt.t, 1500));
   TacticRef largeQFBV(c, Z3_tactic_or_else(c, smtFast.t, qfbv.t));
-  TacticRef qfbvDispatch = condTactic(c, isLargeGoal, largeQFBV, qfbv);
+  TacticRef smallQFBV = andThen(c, ctxSimp, qfbv);
+  TacticRef qfbvDispatch = condTactic(c, isLargeGoal, largeQFBV, smallQFBV);
+  TacticRef smallQFFPBV = andThen(c, ctxSimp, qffpbv);
+  TacticRef qffpbvDispatch = condTactic(c, isLargeGoal, qffpbv, smallQFFPBV);
 
   // General fallback for arrays/UFs: solve-eqs + simplify -> smt.
   TacticRef arrayFallback = andThen(c, andThen(c, solveEqs, simp), smt);
-  TacticRef fpOrFallback = condTactic(c, isQFFPBV, qffpbv, arrayFallback);
+  TacticRef fpOrFallback = condTactic(c, isQFFPBV, qffpbvDispatch, arrayFallback);
   TacticRef dispatch = condTactic(c, isQFBV, qfbvDispatch, fpOrFallback);
   TacticRef pipeline = andThen(c, andThen(c, simp, propVals), dispatch);
 
@@ -103,10 +111,10 @@ static Z3_solver buildTacticSolver(Z3_context c) {
 
 } // namespace
 
-Z3Solver::Z3Solver(Z3Ctx &ctx, unsigned timeoutMs) : ctx_(ctx.raw()) {
+Z3Solver::Z3Solver(Z3Ctx &ctx, unsigned timeoutMs) : ctx_(ctx.raw()), timeoutMs_(timeoutMs) {
   s_ = buildTacticSolver(ctx_);
   Z3_solver_inc_ref(ctx_, s_);
-  setTimeout(timeoutMs);
+  setTimeout(timeoutMs_);
 }
 
 Z3Solver::~Z3Solver() {
@@ -114,7 +122,19 @@ Z3Solver::~Z3Solver() {
     Z3_solver_dec_ref(ctx_, s_);
 }
 
+void Z3Solver::reset() {
+  // Rebuild the tactic solver rather than calling Z3_solver_reset(): in Z3 5.5,
+  // resetting a solver built from try_for/or_else tactics can retain stale state
+  // across queries and yield invalid SAT models.
+  if (s_)
+    Z3_solver_dec_ref(ctx_, s_);
+  s_ = buildTacticSolver(ctx_);
+  Z3_solver_inc_ref(ctx_, s_);
+  setTimeout(timeoutMs_);
+}
+
 void Z3Solver::setTimeout(unsigned timeoutMs) {
+  timeoutMs_ = timeoutMs;
   Z3_params p = Z3_mk_params(ctx_);
   Z3_params_inc_ref(ctx_, p);
   Z3_params_set_uint(ctx_, p, Z3_mk_string_symbol(ctx_, "timeout"), timeoutMs);

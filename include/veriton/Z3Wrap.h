@@ -373,7 +373,7 @@ public:
   Z3Solver(Z3Solver &&o) noexcept : ctx_(o.ctx_), s_(o.s_) { o.s_ = nullptr; }
 
   void setTimeout(unsigned timeoutMs);
-  void reset() { Z3_solver_reset(ctx_, s_); }
+  void reset();
   void push() { Z3_solver_push(ctx_, s_); }
   void pop() { Z3_solver_pop(ctx_, s_, 1); }
   void add(const Z3Expr &e) { Z3_solver_assert(ctx_, s_, e.raw()); }
@@ -386,6 +386,7 @@ public:
 private:
   Z3_context ctx_;
   Z3_solver s_;
+  unsigned timeoutMs_ = 15000;
 };
 
 std::string z3VersionString();
