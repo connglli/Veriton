@@ -50,6 +50,9 @@ struct SharedEnv {
   std::map<std::string, Z3_func_decl> ufns;
 
   explicit SharedEnv(Z3Ctx &c, const GlobalMemConfig &memCfg = {});
+  ~SharedEnv();
+  SharedEnv(const SharedEnv &) = delete;
+  SharedEnv &operator=(const SharedEnv &) = delete;
   Z3_func_decl getUF(const std::string &name, const std::vector<Z3Sort> &dom, const Z3Sort &rng);
 };
 
@@ -61,6 +64,12 @@ public:
   SharedEnv &shared() { return shared_; }
 
   void addUB(const Z3Expr &cond);
+  void addApprox(llvm::StringRef tag) {
+    for (const auto &existing : approxs)
+      if (existing == tag)
+        return;
+    approxs.emplace_back(tag.str());
+  }
   void addHitUnrollBound(const Z3Expr &cond) {
     Z3Expr live = cond.land(ub.lnot());
     if (!live.isFalse())
@@ -75,7 +84,7 @@ public:
   }
   void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy, const Z3Expr &active) {
     if (e.anyZero && !e.anyZero->isFalse() && !active.isFalse())
-      approxs.push_back("fastmath_nsz_sign_observable");
+      addApprox("fastmath_nsz_sign_observable");
     mem.storeBytes(addr, e, elemTy, active, ub);
   }
 

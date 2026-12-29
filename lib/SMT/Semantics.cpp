@@ -29,19 +29,25 @@ SharedEnv::SharedEnv(Z3Ctx &c, const GlobalMemConfig &memCfg) : ctx(c), mem(c, m
   }
 }
 
+SharedEnv::~SharedEnv() {
+  for (auto &[k, f] : ufns)
+    Z3_dec_ref(ctx.raw(), Z3_func_decl_to_ast(ctx.raw(), f));
+}
+
 Z3_func_decl SharedEnv::getUF(const std::string &name, const std::vector<Z3Sort> &dom,
                               const Z3Sort &rng) {
   std::string key = name;
   for (const auto &d : dom) {
     key += "_";
-    key += std::to_string(reinterpret_cast<uintptr_t>(d.raw()));
+    key += std::to_string(Z3_get_sort_id(ctx.raw(), d.raw()));
   }
   key += "->";
-  key += std::to_string(reinterpret_cast<uintptr_t>(rng.raw()));
+  key += std::to_string(Z3_get_sort_id(ctx.raw(), rng.raw()));
   auto it = ufns.find(key);
   if (it != ufns.end())
     return it->second;
   Z3_func_decl f = ctx.mkFuncDecl("uf_" + std::to_string(ufns.size()) + "_" + name, dom, rng);
+  Z3_inc_ref(ctx.raw(), Z3_func_decl_to_ast(ctx.raw(), f));
   ufns[key] = f;
   return f;
 }

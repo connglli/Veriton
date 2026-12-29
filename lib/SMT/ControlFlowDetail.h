@@ -44,6 +44,8 @@ inline bool sameSymVal(const SymVal &a, const SymVal &b) {
     for (size_t i = 0; i < ma.subviewOffsets.size(); ++i)
       if (!sameSymIdx(ma.subviewOffsets[i], mb.subviewOffsets[i]))
         return false;
+    if ((!ma.np && mb.np) || (ma.np && !mb.np) || (ma.np && mb.np && ma.np->raw() != mb.np->raw()))
+      return false;
     return true;
   }
   if (std::holds_alternative<BufferDescVal>(a)) {

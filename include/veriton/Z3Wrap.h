@@ -370,7 +370,9 @@ public:
   ~Z3Solver();
   Z3Solver(const Z3Solver &) = delete;
   Z3Solver &operator=(const Z3Solver &) = delete;
-  Z3Solver(Z3Solver &&o) noexcept : ctx_(o.ctx_), s_(o.s_) { o.s_ = nullptr; }
+  Z3Solver(Z3Solver &&o) noexcept : ctx_(o.ctx_), s_(o.s_), timeoutMs_(o.timeoutMs_) {
+    o.s_ = nullptr;
+  }
 
   void setTimeout(unsigned timeoutMs);
   void reset();

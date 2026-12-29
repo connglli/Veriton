@@ -107,10 +107,17 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
 
   if (!srcSt.approxs.empty() || !tgtSt.approxs.empty()) {
     std::string msg = "Approximations used:";
+    std::vector<std::string> seen;
+    auto addTag = [&](const std::string &a) {
+      if (std::find(seen.begin(), seen.end(), a) == seen.end()) {
+        seen.push_back(a);
+        msg += " " + a;
+      }
+    };
     for (const auto &a : srcSt.approxs)
-      msg += " " + a;
+      addTag(a);
     for (const auto &a : tgtSt.approxs)
-      msg += " " + a;
+      addTag(a);
     return {VerifyStatus::Unknown, msg, {}, elapsed()};
   }
 

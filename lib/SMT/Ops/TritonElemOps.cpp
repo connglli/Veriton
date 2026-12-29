@@ -89,7 +89,7 @@ template <> struct OpSMT<triton::BitcastOp> {
     }
     auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       if (e.anyZero && !e.anyZero->isFalse())
-        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+        ec.st.addApprox("fastmath_nsz_sign_observable");
       Z3Expr bv = elemToBV(ctx, e);
       if (dstSortOpt->isFP())
         return Elem{ctx.fpFromBV(bv, *dstSortOpt), e.np, bv, std::nullopt};
@@ -200,7 +200,7 @@ template <> struct OpSMT<triton::ClampFOp> {
         [&](const Elem &ex, const Elem &elo, const Elem &ehi) {
           if ((ex.anyZero && !ex.anyZero->isFalse()) || (elo.anyZero && !elo.anyZero->isFalse()) ||
               (ehi.anyZero && !ehi.anyZero->isFalse()))
-            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+            ec.st.addApprox("fastmath_nsz_sign_observable");
           Z3Expr vx = isE4 ? fp8E4M3FNToF16(ctx, ex.val) : ex.val;
           Z3Expr vlo = isE4 ? fp8E4M3FNToF16(ctx, elo.val) : elo.val;
           Z3Expr vhi = isE4 ? fp8E4M3FNToF16(ctx, ehi.val) : ehi.val;
@@ -302,7 +302,7 @@ template <> struct OpSMT<triton::ExternElementwiseOp> {
       for (const auto *tv : srcs) {
         if (isa<FloatType>(tv->elemType) && tv->elems[i].anyZero &&
             !tv->elems[i].anyZero->isFalse())
-          ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+          ec.st.addApprox("fastmath_nsz_sign_observable");
         Z3Expr argVal = tv->elems[i].val;
         if (isFP8E4M3FN(tv->elemType))
           argVal = ctx.ite(fp8E4M3FNIsNaN(ctx, argVal), ctx.bvVal(0x7F, 8), argVal);

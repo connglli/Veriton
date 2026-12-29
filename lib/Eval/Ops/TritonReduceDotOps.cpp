@@ -15,6 +15,9 @@ template <> struct OpEval<triton::DotOp> {
     if (o.getInputPrecision() != triton::InputPrecision::IEEE &&
         (a.elemTy.isF32() || b.elemTy.isF32()))
       ec.st.approxHit = true;
+    if (o.getMaxNumImpreciseAcc() > 0 && (isa<Float8E4M3FNType, Float8E5M2Type>(a.elemTy) ||
+                                          isa<Float8E4M3FNType, Float8E5M2Type>(b.elemTy)))
+      ec.st.approxHit = true;
     int64_t batch = 1, M = 0, K = 0, N = 0;
     if (a.shape.size() == 2) {
       M = a.shape[0];

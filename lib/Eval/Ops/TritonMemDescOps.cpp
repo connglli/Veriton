@@ -221,8 +221,8 @@ template <> struct OpEval<triton::AtomicCASOp> {
       }
       if (isa<FloatType>(vt.elemTy) && (old.anyZero || ct.elems[i].anyZero))
         ec.st.approxHit = true;
-      if (maskU(old.bits, bw) == maskU(ct.elems[i].bits, bw))
-        ec.st.storeBytes(pt.elems[i].bits, vt.elems[i], vt.elemTy);
+      bool doSwap = maskU(old.bits, bw) == maskU(ct.elems[i].bits, bw);
+      ec.st.storeBytes(pt.elems[i].bits, doSwap ? vt.elems[i] : old, vt.elemTy);
       out.elems.push_back(old);
     }
     ec.setR(*o, 0, std::move(out));

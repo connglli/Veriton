@@ -283,7 +283,7 @@ struct ExecContext {
     if (mlir::arith::bitEnumContainsAny(
             fmf, mlir::arith::FastMathFlags::reassoc | mlir::arith::FastMathFlags::arcp |
                      mlir::arith::FastMathFlags::contract | mlir::arith::FastMathFlags::afn)) {
-      st.approxs.push_back("fastmath(" + op.getName().getStringRef().str() + ")");
+      st.addApprox("fastmath(" + op.getName().getStringRef().str() + ")");
     }
     if (mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nnan))
       np = np.land(ea.fpIsNaN().lnot()).land(res.fpIsNaN().lnot());
@@ -296,7 +296,7 @@ struct ExecContext {
     if (mlir::arith::bitEnumContainsAny(
             fmf, mlir::arith::FastMathFlags::reassoc | mlir::arith::FastMathFlags::arcp |
                      mlir::arith::FastMathFlags::contract | mlir::arith::FastMathFlags::afn)) {
-      st.approxs.push_back("fastmath(" + op.getName().getStringRef().str() + ")");
+      st.addApprox("fastmath(" + op.getName().getStringRef().str() + ")");
     }
     if (mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nnan))
       np = np.land(ea.fpIsNaN().lnot()).land(eb.fpIsNaN().lnot()).land(res.fpIsNaN().lnot());
@@ -347,15 +347,15 @@ struct ExecContext {
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
     if (kind == FPBinKind::Div && hasNsz)
-      st.approxs.push_back("fastmath_nsz_sign_observable");
+      st.addApprox("fastmath_nsz_sign_observable");
     auto computeAZ = [&](const Elem &ea, const Elem &eb,
                          const Z3Expr &resIsZero) -> std::optional<Z3Expr> {
       bool aHasAZ = ea.anyZero && !ea.anyZero->isFalse();
       bool bHasAZ = eb.anyZero && !eb.anyZero->isFalse();
       if (kind == FPBinKind::Div && bHasAZ)
-        st.approxs.push_back("fastmath_nsz_sign_observable");
+        st.addApprox("fastmath_nsz_sign_observable");
       if ((kind == FPBinKind::AddSub || kind == FPBinKind::Rem) && !hasNsz && (aHasAZ || bHasAZ))
-        st.approxs.push_back("fastmath_nsz_sign_observable");
+        st.addApprox("fastmath_nsz_sign_observable");
       if (hasNsz)
         return resIsZero;
       if (kind == FPBinKind::Mul && (aHasAZ || bHasAZ))

@@ -76,9 +76,11 @@ std::optional<SymVal> SymbolicExecutor::iteSymVal(const Z3Expr &c, const SymVal 
   if (std::holds_alternative<MemDescVal>(a) && std::holds_alternative<MemDescVal>(b)) {
     const auto &ma = std::get<MemDescVal>(a);
     const auto &mb = std::get<MemDescVal>(b);
+    bool offCompat = ma.subviewOffsets.size() == mb.subviewOffsets.size() ||
+                     (ma.subviewOffsets.empty() && mb.subviewOffsets.size() == ma.shape.size()) ||
+                     (mb.subviewOffsets.empty() && ma.subviewOffsets.size() == ma.shape.size());
     if (ma.bufId == mb.bufId && ma.shape == mb.shape && ma.baseShape == mb.baseShape &&
-        ma.perm == mb.perm && ma.prefixIndices.size() == mb.prefixIndices.size() &&
-        ma.subviewOffsets.size() == mb.subviewOffsets.size()) {
+        ma.perm == mb.perm && ma.prefixIndices.size() == mb.prefixIndices.size() && offCompat) {
       MemDescVal out = ma;
       auto mergeIdx = [&](const SymIdx &x, const SymIdx &y) -> SymIdx {
         if (x.isStatic && y.isStatic && x.staticVal == y.staticVal)
@@ -89,8 +91,13 @@ std::optional<SymVal> SymbolicExecutor::iteSymVal(const Z3Expr &c, const SymVal 
       };
       for (size_t i = 0; i < ma.prefixIndices.size(); ++i)
         out.prefixIndices[i] = mergeIdx(ma.prefixIndices[i], mb.prefixIndices[i]);
-      for (size_t i = 0; i < ma.subviewOffsets.size(); ++i)
-        out.subviewOffsets[i] = mergeIdx(ma.subviewOffsets[i], mb.subviewOffsets[i]);
+      size_t offN = std::max(ma.subviewOffsets.size(), mb.subviewOffsets.size());
+      out.subviewOffsets.resize(offN, SymIdx::fromConst(0));
+      for (size_t i = 0; i < offN; ++i) {
+        SymIdx oa = i < ma.subviewOffsets.size() ? ma.subviewOffsets[i] : SymIdx::fromConst(0);
+        SymIdx ob = i < mb.subviewOffsets.size() ? mb.subviewOffsets[i] : SymIdx::fromConst(0);
+        out.subviewOffsets[i] = mergeIdx(oa, ob);
+      }
       if (ma.np || mb.np) {
         Z3Expr aNp = ma.np ? *ma.np : st_.ctx().boolVal(true);
         Z3Expr bNp = mb.np ? *mb.np : st_.ctx().boolVal(true);
@@ -131,7 +138,10 @@ std::optional<SymVal> SymbolicExecutor::iteSymVal(const Z3Expr &c, const SymVal 
     out.padNaN = st_.ctx().ite(c, da.padNaN, db.padNaN);
     return SymVal{std::move(out)};
   }
-  return a;
+  if (std::holds_alternative<AsyncTokenVal>(a) && std::holds_alternative<AsyncTokenVal>(b))
+    return a;
+  st_.errorMsg = "Cannot merge incompatible value kinds across control flow";
+  return std::nullopt;
 }
 
 //===----------------------------------------------------------------------===//
@@ -375,6 +385,22 @@ bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<V
   }
 
   if (auto o = dyn_cast<scf::WhileOp>(op)) {
+    if (pathCond.isFalse()) {
+      for (unsigned i = 0; i < o.getNumResults(); ++i) {
+        Type rt = o.getResult(i).getType();
+        if (isa<triton::gpu::AsyncTokenType>(rt)) {
+          setRes(i, AsyncTokenVal{});
+          continue;
+        }
+        auto sh = getShapeVec(rt);
+        Type et = getElemType(rt);
+        setRes(i, TensorVal{sh, et,
+                            std::vector<Elem>(numelFromShape(sh),
+                                              Elem{defaultScalarVal(ctx, et, st_.mem.ptrBits()),
+                                                   ctx.boolVal(true)})});
+      }
+      return true;
+    }
     std::vector<SymVal> curArgs;
     for (Value v : o.getInits())
       curArgs.push_back(env[v]);

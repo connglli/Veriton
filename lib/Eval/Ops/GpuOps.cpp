@@ -251,6 +251,10 @@ template <> struct OpEval<triton::gpu::AsyncCopyGlobalToLocalOp> {
       ec.st.err = "Invalid async_copy memdesc view rank";
       return false;
     }
+    if (ec.st.hasPendingWrite(md.bufId, *idxs)) {
+      ec.st.setUB("async_copy WAW race");
+      return true;
+    }
     ec.st.curAsync.push_back({md.bufId, std::move(*idxs), std::move(vals)});
     ec.setR(*o, 0, CToken{});
     return true;
@@ -469,6 +473,12 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
         ec.st.err = "Invalid tc_gen5_mma view rank";
         return false;
       }
+      if (ec.st.hasPendingWrite(mdA.bufId, *ixAOpt) || ec.st.hasPendingWrite(mdB.bufId, *ixBOpt)) {
+        ec.st.setUB("tc_gen5_mma async_copy hazard");
+        return true;
+      }
+      if (o.getTwoCtas() || o.getMulticast() || o.getIsAsync() || !o.getBarriers().empty())
+        ec.st.approxHit = true;
       const auto &ixA = *ixAOpt, &ixB = *ixBOpt, &ixD = *ixDOpt;
       auto safeRead = [](const CSharedBuf &b, int64_t k) -> CElem {
         return (k >= 0 && static_cast<size_t>(k) < b.elems.size()) ? b.elems[static_cast<size_t>(k)]
@@ -481,6 +491,8 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
         tyA = mdA.elemTy;
       if (!tyB)
         tyB = mdB.elemTy;
+      if (tyA.isF32() || tyB.isF32())
+        ec.st.approxHit = true;
       bool isFP = isa<FloatType>(mdD.elemTy), isU = o.getIsUnsigned(), useD = (ue.bits & 1) != 0;
       if (isFP && (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) || !isSupportedEvalType(tyA) ||
                    !isSupportedEvalType(tyB))) {

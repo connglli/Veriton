@@ -42,7 +42,11 @@ template <> struct OpSMT<triton::DotOp> {
     // Per Triton's DotOp spec, inputPrecision only applies to f32 inputs.
     if (o.getInputPrecision() != triton::InputPrecision::IEEE &&
         (a.elemType.isF32() || b.elemType.isF32()))
-      ec.st.approxs.push_back("dot_non_ieee");
+      ec.st.addApprox("dot_non_ieee");
+    if (o.getMaxNumImpreciseAcc() > 0 &&
+        (isFP8E4M3FN(a.elemType) || isa<Float8E5M2Type>(a.elemType) || isFP8E4M3FN(b.elemType) ||
+         isa<Float8E5M2Type>(b.elemType)))
+      ec.st.addApprox("dot_imprecise_acc");
     int64_t batch = 1, M = 0, K = 0, N = 0;
     if (a.shape.size() == 2) {
       M = a.shape[0];
@@ -62,7 +66,7 @@ template <> struct OpSMT<triton::DotOp> {
       auto checkAZ = [&](const TensorVal &tv) {
         for (const auto &e : tv.elems) {
           if (e.anyZero && !e.anyZero->isFalse()) {
-            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+            ec.st.addApprox("fastmath_nsz_sign_observable");
             return;
           }
         }

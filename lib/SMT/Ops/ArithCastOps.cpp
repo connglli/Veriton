@@ -216,7 +216,7 @@ template <> struct OpSMT<arith::BitcastOp> {
     }
     auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       if (e.anyZero && !e.anyZero->isFalse())
-        ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+        ec.st.addApprox("fastmath_nsz_sign_observable");
       Z3Expr bv = elemToBV(ctx, e);
       if (dstSortOpt->isFP())
         return Elem{ctx.fpFromBV(bv, *dstSortOpt), e.np, bv, std::nullopt};

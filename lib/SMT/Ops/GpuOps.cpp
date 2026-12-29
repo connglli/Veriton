@@ -225,8 +225,9 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
       ec.st.addUB(active.land(ep.np.lnot()));
       Elem loaded = ec.st.loadBytes(ep.val, nbytes, md.elemType, active);
       if (maskT) {
-        Elem fb =
-            otherT ? otherT->elems[i] : Elem{defaultScalarVal(ctx, md.elemType), ctx.boolVal(true)};
+        Elem fb = otherT ? otherT->elems[i]
+                         : Elem{defaultScalarVal(ctx, md.elemType, ec.st.mem.ptrBits()),
+                                ctx.boolVal(true)};
         vals.push_back(iteElem(ctx, m, loaded, fb));
       } else {
         vals.push_back(loaded);
@@ -323,7 +324,7 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
       if (isa<FloatType>(md.elemType) && !doAbs) {
         for (const auto &e : out.elems) {
           if (e.anyZero && !e.anyZero->isFalse()) {
-            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+            ec.st.addApprox("fastmath_nsz_sign_observable");
             break;
           }
         }
@@ -438,8 +439,15 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     if (!idxA || !idxB || !idxD)
       return false;
 
-    auto elemsA = ec.st.mem.readBuffer(mdA.bufId, *idxA, active, ec.st.ub, nullptr);
-    auto elemsB = ec.st.mem.readBuffer(mdB.bufId, *idxB, active, ec.st.ub, nullptr);
+    if (o.getTwoCtas())
+      ec.st.addApprox("tc_gen5_mma_two_ctas");
+    if (o.getMulticast())
+      ec.st.addApprox("tc_gen5_mma_multicast");
+    if (o.getIsAsync() || !o.getBarriers().empty())
+      ec.st.addApprox("tc_gen5_mma_async");
+
+    auto elemsA = ec.st.mem.readBuffer(mdA.bufId, *idxA, active, ec.st.ub, &mdA);
+    auto elemsB = ec.st.mem.readBuffer(mdB.bufId, *idxB, active, ec.st.ub, &mdB);
     auto elemsD = ec.st.mem.readBuffer(mdD.bufId, *idxD, active, ec.st.ub, nullptr);
 
     int64_t M = mdA.shape[0], K = mdA.shape[1], N = mdB.shape[1];
@@ -449,12 +457,18 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
       tyA = mdA.elemType;
     if (!tyB)
       tyB = mdB.elemType;
+    if (tyA.isF32() || tyB.isF32())
+      ec.st.addApprox("tc_gen5_mma_tf32");
     bool isFP = isa<FloatType>(mdD.elemType);
+    if (isFP8E4M3FN(mdD.elemType)) {
+      ec.st.errorMsg = "Unsupported tc_gen5_mma f8E4M3FN accumulator";
+      return false;
+    }
     if (isFP) {
       auto checkAZ = [&](const std::vector<Elem> &es) {
         for (const auto &e : es) {
           if (e.anyZero && !e.anyZero->isFalse()) {
-            ec.st.approxs.push_back("fastmath_nsz_sign_observable");
+            ec.st.addApprox("fastmath_nsz_sign_observable");
             return;
           }
         }
@@ -490,7 +504,7 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
         }
 
     if (!(aUniformRows && bUniformCols) && M * N * K > 2048) {
-      ec.st.approxs.push_back("tc_gen5_mma_large");
+      ec.st.addApprox("tc_gen5_mma_large");
       if (o.getToken())
         ec.setVal(o.getToken(), AsyncTokenVal{});
       return true;

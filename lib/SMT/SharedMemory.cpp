@@ -248,14 +248,19 @@ std::optional<std::vector<SymIdx>> MemoryState::resolveViewIndices(const MemDesc
     }
 
     Z3Expr acc = ctx().bvVal(0, 64);
+    Z3Expr inBounds = ctx().boolVal(true);
     for (size_t d = 0; d < baseRank; ++d) {
       Z3Expr cv = full[d].isStatic ? ctx().bvVal(full[d].staticVal, 64) : full[d].symVal;
       if (cv.bvSize() < 64)
         cv = cv.zext(64 - cv.bvSize());
       else if (cv.bvSize() > 64)
         cv = cv.extract(63, 0);
+      if (!full[d].isStatic)
+        inBounds = inBounds.land(cv.bvult(ctx().bvVal(static_cast<uint64_t>(md.baseShape[d]), 64)));
       acc = acc.bvadd(cv.bvmul(ctx().bvVal(strides[d], 64)));
     }
+    if (!inBounds.isTrue())
+      acc = ctx().ite(inBounds, acc, ctx().bvVal(static_cast<uint64_t>(baseNumel), 64));
     SymIdx si = SymIdx::fromSym(acc);
 
     // Factor single-dimension strided dynamic accesses (e.g., memdesc_index stage views):
@@ -268,7 +273,7 @@ std::optional<std::vector<SymIdx>> MemoryState::resolveViewIndices(const MemDesc
                     staticAcc < baseNumel;
       if ((pow2Stride && staticAcc >= 0 && staticAcc < S && staticAcc < baseNumel) ||
           (noWrap && staticAcc < S)) {
-        int64_t count = (baseNumel - 1 - staticAcc) / S + 1;
+        int64_t count = std::min((baseNumel - 1 - staticAcc) / S + 1, md.baseShape[dynDim]);
         si.isStrided = true;
         si.stridedBase = staticAcc;
         si.stridedStride = S;
@@ -383,6 +388,7 @@ void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
 
 void MemoryState::enqueueAsyncCopy(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,
                                    std::vector<Elem> vals, const Z3Expr &pathCond, Z3Expr &ubOut) {
+  recordUB(ctx(), ubOut, hasPendingWriteTo(dstView, pathCond));
   recordUB(ctx(), ubOut, pathCond.land(smem_.at(dstView.bufId).alive.lnot()));
   curAsyncGroup_.push_back(
       PendingAsyncCopy{dstView.bufId, dstView, std::move(flatIdxs), std::move(vals), pathCond});
@@ -413,11 +419,11 @@ void MemoryState::applyAsyncCopy(const PendingAsyncCopy &copy) {
 static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a, const MemDescVal &b) {
   if (a.bufId != b.bufId)
     return ctx.boolVal(false);
-  if (a.baseShape != b.baseShape)
-    return ctx.boolVal(true);
   std::vector<Z3Expr> conds;
   size_t commonPrefix = std::min(a.prefixIndices.size(), b.prefixIndices.size());
   for (size_t k = 0; k < commonPrefix; ++k) {
+    if (k >= a.baseShape.size() || k >= b.baseShape.size() || a.baseShape[k] != b.baseShape[k])
+      break;
     const SymIdx &ia = a.prefixIndices[k];
     const SymIdx &ib = b.prefixIndices[k];
     if (ia.isStatic && ib.isStatic) {
@@ -433,7 +439,8 @@ static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a, const MemD
       conds.push_back(va.eq(vb));
     }
   }
-  if (a.prefixIndices.size() == b.prefixIndices.size() && a.shape.size() == b.shape.size()) {
+  if (a.baseShape == b.baseShape && a.prefixIndices.size() == b.prefixIndices.size() &&
+      a.shape.size() == b.shape.size()) {
     size_t rank = a.shape.size();
     llvm::SmallVector<int64_t, 4> aLen(rank, 0), bLen(rank, 0);
     for (size_t od = 0; od < rank; ++od) {
@@ -450,6 +457,16 @@ static Z3Expr memDescViewsMayOverlap(Z3Ctx &ctx, const MemDescVal &a, const MemD
       if (oa.isStatic && ob.isStatic) {
         if (oa.staticVal + aLen[d] <= ob.staticVal || ob.staticVal + bLen[d] <= oa.staticVal)
           return ctx.boolVal(false);
+      } else {
+        Z3Expr va = oa.isStatic ? ctx.bvVal(oa.staticVal, 64) : oa.symVal;
+        Z3Expr vb = ob.isStatic ? ctx.bvVal(ob.staticVal, 64) : ob.symVal;
+        if (va.bvSize() < 64)
+          va = va.zext(64 - va.bvSize());
+        if (vb.bvSize() < 64)
+          vb = vb.zext(64 - vb.bvSize());
+        Z3Expr aEnd = va.bvadd(ctx.bvVal(static_cast<uint64_t>(aLen[d]), 64));
+        Z3Expr bEnd = vb.bvadd(ctx.bvVal(static_cast<uint64_t>(bLen[d]), 64));
+        conds.push_back(va.bvslt(bEnd).land(vb.bvslt(aEnd)));
       }
     }
   }
@@ -508,12 +525,11 @@ SharedBuffer MemoryState::mergeSharedBuffer(const Z3Expr &cond, const SharedBuff
   sb.alive = ctx().ite(cond, ta.alive, fa.alive);
   sb.valArr = ctx().ite(cond, ta.valArr, fa.valArr);
   sb.npArr = ctx().ite(cond, ta.npArr, fa.npArr);
-  if (ta.rawBitsArr || fa.rawBitsArr) {
-    unsigned bw = mlirScalarBitWidth(sb.elemType);
-    Z3Expr defArr = ctx().constArray(ctx().bvSort(sb.idxBits), ctx().bvVal(0, bw));
-    Z3Expr tr = ta.rawBitsArr ? *ta.rawBitsArr : defArr;
-    Z3Expr fr = fa.rawBitsArr ? *fa.rawBitsArr : defArr;
-    sb.rawBitsArr = ctx().ite(cond, tr, fr);
+  if (ta.rawBitsArr && fa.rawBitsArr) {
+    sb.rawBitsArr = ctx().ite(cond, *ta.rawBitsArr, *fa.rawBitsArr);
+  } else {
+    // Only both-tracked buffers keep rawBitsArr (trackFPRawBits always sets both).
+    sb.rawBitsArr.reset();
   }
   if (ta.anyZeroArr || fa.anyZeroArr) {
     Z3Expr defArr = ctx().constArray(ctx().bvSort(sb.idxBits), ctx().boolVal(false));

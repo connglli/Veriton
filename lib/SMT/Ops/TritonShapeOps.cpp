@@ -56,7 +56,7 @@ template <> struct OpSMT<triton::ReshapeOp> {
   static bool toSMT(triton::ReshapeOp o, ExecContext &ec) {
     const auto &a = std::get<TensorVal>(ec.env[o.getSrc()]);
     if (auto ar = o->getAttrOfType<BoolAttr>("allow_reorder"); ar && ar.getValue())
-      ec.st.approxs.push_back("reshape_allow_reorder");
+      ec.st.addApprox("reshape_allow_reorder");
     ec.setRes(*o, 0, TensorVal{getShapeVec(o.getType()), a.elemType, a.elems});
     return true;
   }
