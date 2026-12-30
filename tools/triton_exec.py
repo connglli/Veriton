@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 
 # Built-in target profiles: name -> (backend, arch, warp_size)
 PROFILES = {
@@ -57,52 +58,90 @@ def _np():
   return _NP_MOD
 
 
+class ArgSpec(NamedTuple):
+  value: object
+  kind: str
+  eval_arg: str
+  base: int | None
+  dtype: str
+
+
+# dtype_name -> (numpy_dtype_name, kind_tag, nan_exp_mask, nan_man_mask)
+# nan_exp_mask is None for non-float dtypes; nan_man_mask == 0 means all-ones payload is NaN.
+DTYPE_SPECS = {
+  "i1": ("bool_", "bool", None, None),
+  "i8": ("int8", "int", None, None),
+  "i16": ("int16", "int", None, None),
+  "i32": ("int32", "int", None, None),
+  "i64": ("int64", "int", None, None),
+  "u8": ("uint8", "int", None, None),
+  "u16": ("uint16", "int", None, None),
+  "u32": ("uint32", "int", None, None),
+  "u64": ("uint64", "int", None, None),
+  "f16": ("float16", "float", 0x7C00, 0x03FF),
+  "f32": ("float32", "float", 0x7F800000, 0x007FFFFF),
+  "f64": ("float64", "float", 0x7FF0000000000000, 0x000FFFFFFFFFFFFF),
+  "bf16": ("uint16", "raw", 0x7F80, 0x007F),
+  "f8E4M3FN": ("uint8", "raw", 0x7F, 0),
+  "fp8e4nv": ("uint8", "raw", 0x7F, 0),
+  "f8E5M2": ("uint8", "raw", 0x7C, 0x03),
+  "fp8e5": ("uint8", "raw", 0x7C, 0x03),
+}
+
+_CUDA_SIGNATURES = {
+  "cuInit": ([ctypes.c_uint], ctypes.c_int),
+  "cuDeviceGet": ([ctypes.POINTER(ctypes.c_int), ctypes.c_int], ctypes.c_int),
+  "cuDeviceGetAttribute": (
+    [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int],
+    ctypes.c_int,
+  ),
+  "cuDeviceGetName": ([ctypes.c_char_p, ctypes.c_int, ctypes.c_int], ctypes.c_int),
+  "cuDevicePrimaryCtxRetain": ([ctypes.POINTER(ctypes.c_void_p), ctypes.c_int], ctypes.c_int),
+  "cuCtxSetCurrent": ([ctypes.c_void_p], ctypes.c_int),
+  "cuCtxSynchronize": ([], ctypes.c_int),
+  "cuGetErrorName": ([ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)], ctypes.c_int),
+  "cuMemAlloc_v2": ([ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t], ctypes.c_int),
+  "cuMemFree_v2": ([ctypes.c_uint64], ctypes.c_int),
+  "cuMemcpyHtoD_v2": ([ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t], ctypes.c_int),
+  "cuMemcpyDtoH_v2": ([ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t], ctypes.c_int),
+}
+
+
+def _load_libcuda():
+  cu = ctypes.CDLL("libcuda.so.1")
+  for fn_name, (argtypes, restype) in _CUDA_SIGNATURES.items():
+    fn = getattr(cu, fn_name)
+    fn.argtypes = argtypes
+    fn.restype = restype
+  return cu
+
+
 def _dtype_info(name: str):
   """Return (numpy_dtype, kind_tag) where kind_tag is 'bool'|'int'|'float'|'raw'."""
+  if name not in DTYPE_SPECS:
+    raise ValueError(f"Unsupported dtype {name!r}; supported: {', '.join(DTYPE_SPECS)}")
   np = _np()
-  table = {
-    "i1": (np.bool_, "bool"),
-    "i8": (np.int8, "int"),
-    "i16": (np.int16, "int"),
-    "i32": (np.int32, "int"),
-    "i64": (np.int64, "int"),
-    "u8": (np.uint8, "int"),
-    "u16": (np.uint16, "int"),
-    "u32": (np.uint32, "int"),
-    "u64": (np.uint64, "int"),
-    "f16": (np.float16, "float"),
-    "f32": (np.float32, "float"),
-    "f64": (np.float64, "float"),
-    "bf16": (np.uint16, "raw"),
-    "f8E4M3FN": (np.uint8, "raw"),
-    "fp8e4nv": (np.uint8, "raw"),
-    "f8E5M2": (np.uint8, "raw"),
-    "fp8e5": (np.uint8, "raw"),
-  }
-  if name not in table:
-    raise ValueError(f"Unsupported dtype {name!r}; supported: {', '.join(table)}")
-  dt, tag = table[name]
-  return np.dtype(dt), tag
+  np_name, tag, _, _ = DTYPE_SPECS[name]
+  return np.dtype(getattr(np, np_name)), tag
 
 
 def _is_float_dtype(name: str) -> bool:
-  return name in ("f16", "bf16", "f32", "f64", "f8E4M3FN", "fp8e4nv", "f8E5M2", "fp8e5")
+  spec = DTYPE_SPECS.get(name)
+  return spec is not None and spec[2] is not None
 
 
 def _is_nan_bits(raw: int, name: str) -> bool:
-  if name == "f16":
-    return (raw & 0x7C00) == 0x7C00 and (raw & 0x03FF) != 0
-  if name == "bf16":
-    return (raw & 0x7F80) == 0x7F80 and (raw & 0x007F) != 0
-  if name == "f32":
-    return (raw & 0x7F800000) == 0x7F800000 and (raw & 0x007FFFFF) != 0
-  if name == "f64":
-    return (raw & 0x7FF0000000000000) == 0x7FF0000000000000 and (raw & 0x000FFFFFFFFFFFFF) != 0
-  if name in ("f8E5M2", "fp8e5"):
-    return (raw & 0x7C) == 0x7C and (raw & 0x03) != 0
-  if name in ("f8E4M3FN", "fp8e4nv"):
-    return (raw & 0x7F) == 0x7F
-  return False
+  spec = DTYPE_SPECS.get(name)
+  if spec is None or spec[2] is None:
+    return False
+  exp_mask, man_mask = spec[2], spec[3]
+  return (raw & exp_mask) == exp_mask and (man_mask == 0 or (raw & man_mask) != 0)
+
+
+def _raw_elems_equal(r0: int, r1: int, dt_name: str, allow_nan_equiv: bool) -> bool:
+  if r0 == r1:
+    return True
+  return allow_nan_equiv and _is_nan_bits(r0, dt_name) and _is_nan_bits(r1, dt_name)
 
 
 def _buffers_equal(a0, a1, dt_name: str) -> bool:
@@ -115,7 +154,7 @@ def _buffers_equal(a0, a1, dt_name: str) -> bool:
   for off in range(0, len(b0), esz):
     r0 = int.from_bytes(b0[off : off + esz], "little")
     r1 = int.from_bytes(b1[off : off + esz], "little")
-    if r0 != r1 and not (_is_nan_bits(r0, dt_name) and _is_nan_bits(r1, dt_name)):
+    if not _raw_elems_equal(r0, r1, dt_name, allow_nan_equiv=True):
       return False
   return True
 
@@ -146,15 +185,7 @@ def eval_init_byte(addr: int) -> int:
 def detect_cuda_arch():
   """Return (major*10 + minor, device_name) for CUDA device 0, or None if unavailable."""
   try:
-    cu = ctypes.CDLL("libcuda.so.1")
-    cu.cuInit.argtypes = [ctypes.c_uint]
-    cu.cuInit.restype = ctypes.c_int
-    cu.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-    cu.cuDeviceGet.restype = ctypes.c_int
-    cu.cuDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
-    cu.cuDeviceGetAttribute.restype = ctypes.c_int
-    cu.cuDeviceGetName.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
-    cu.cuDeviceGetName.restype = ctypes.c_int
+    cu = _load_libcuda()
     if cu.cuInit(0) != 0:
       return None
     dev = ctypes.c_int()
@@ -172,16 +203,25 @@ def detect_cuda_arch():
     return None
 
 
-def resolve_target(profile: str, GPUTarget):
+def _validate_profile(profile: str, require_cuda: bool = False):
   if profile == "auto":
-    det = detect_cuda_arch()
-    if det is not None:
-      return GPUTarget("cuda", det[0], 32)
-    return GPUTarget("cuda", 80, 32)
+    return None
   if profile not in PROFILES:
     raise ValueError(f"Unknown profile {profile!r}; choose from: auto, {', '.join(PROFILES)}")
-  backend, arch, warp = PROFILES[profile]
-  return GPUTarget(backend, arch, warp)
+  spec = PROFILES[profile]
+  if require_cuda and spec[0] != "cuda":
+    raise ValueError(
+      f"Cannot execute non-CUDA profile {profile!r} on CUDA GPU; pass --compile-only"
+    )
+  return spec
+
+
+def resolve_target(profile: str, GPUTarget):
+  spec = _validate_profile(profile)
+  if spec is None:
+    det = detect_cuda_arch()
+    return GPUTarget("cuda", det[0] if det is not None else 80, 32)
+  return GPUTarget(*spec)
 
 
 class CudaBuf:
@@ -193,27 +233,7 @@ class CudaBuf:
   @classmethod
   def init_cuda(cls):
     if cls._cu is None:
-      cu = ctypes.CDLL("libcuda.so.1")
-      cu.cuInit.argtypes = [ctypes.c_uint]
-      cu.cuInit.restype = ctypes.c_int
-      cu.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
-      cu.cuDeviceGet.restype = ctypes.c_int
-      cu.cuDevicePrimaryCtxRetain.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
-      cu.cuDevicePrimaryCtxRetain.restype = ctypes.c_int
-      cu.cuCtxSetCurrent.argtypes = [ctypes.c_void_p]
-      cu.cuCtxSetCurrent.restype = ctypes.c_int
-      cu.cuCtxSynchronize.argtypes = []
-      cu.cuCtxSynchronize.restype = ctypes.c_int
-      cu.cuGetErrorName.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char_p)]
-      cu.cuGetErrorName.restype = ctypes.c_int
-      cu.cuMemAlloc_v2.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
-      cu.cuMemAlloc_v2.restype = ctypes.c_int
-      cu.cuMemFree_v2.argtypes = [ctypes.c_uint64]
-      cu.cuMemFree_v2.restype = ctypes.c_int
-      cu.cuMemcpyHtoD_v2.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t]
-      cu.cuMemcpyHtoD_v2.restype = ctypes.c_int
-      cu.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
-      cu.cuMemcpyDtoH_v2.restype = ctypes.c_int
+      cu = _load_libcuda()
       if cu.cuInit(0) != 0:
         raise RuntimeError("cuInit failed")
       dev = ctypes.c_int()
@@ -310,23 +330,31 @@ def _f32_to_bf16_rne(val: float) -> int:
   return ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16) & 0xFFFF
 
 
+def _parse_float_hex_bits(raw: str):
+  """Return parsed raw hex integer for 0x/#x float bit literals, or None for decimal literals."""
+  s = raw.strip()
+  lo = s.lower()
+  if lo.startswith(("-0x", "+0x", "-#x", "+#x")):
+    raise ValueError(
+      f"Signed hex float literal {raw!r} is unsupported; use unsigned 0x... raw IEEE bits"
+    )
+  if lo.startswith(("0x", "#x")):
+    return int(s[2:], 16)
+  return None
+
+
 def _parse_scalar_val(raw: str, dt, tag: str, dt_name: str = ""):
   s = raw.strip()
+  lo = s.lower()
   if tag == "bool":
-    lo = s.lower()
     if lo in ("true", "1"):
       return 1
     if lo in ("false", "0"):
       return 0
     return int(s, 0) & 1
   if tag == "float" or dt_name == "bf16":
-    lo = s.lower()
-    if lo.startswith(("-0x", "+0x", "-#x", "+#x")):
-      raise ValueError(
-        f"Signed hex float literal {raw!r} is unsupported; use unsigned 0x... raw IEEE bits"
-      )
-    if lo.startswith(("0x", "#x")):
-      bits = int(s[2:], 16)
+    bits = _parse_float_hex_bits(raw)
+    if bits is not None:
       if dt_name == "bf16":
         return struct.unpack("<f", struct.pack("<I", (bits & 0xFFFF) << 16))[0]
       if dt.itemsize == 2:
@@ -340,10 +368,7 @@ def _parse_scalar_val(raw: str, dt, tag: str, dt_name: str = ""):
       bits = _f32_to_bf16_rne(fval)
       return struct.unpack("<f", struct.pack("<I", bits << 16))[0]
     return fval
-  if s.startswith("#x"):
-    v = int(s[2:], 16)
-  else:
-    v = int(s, 0)
+  v = int(s[2:], 16) if lo.startswith("#x") else int(s, 0)
   if tag == "int":
     bits = dt.itemsize * 8
     if dt.kind == "i" and (1 << (bits - 1)) <= v < (1 << bits):
@@ -354,21 +379,15 @@ def _parse_scalar_val(raw: str, dt, tag: str, dt_name: str = ""):
 def _parse_float_bits_array(tokens: list, dt):
   """Parse float buffer tokens preserving exact raw bit patterns (including sNaN) for hex literals."""
   np = _np()
-  uint_map = {2: np.uint16, 4: np.uint32, 8: np.uint64}
-  uint_dt = uint_map[dt.itemsize]
+  uint_dt = {2: np.uint16, 4: np.uint32, 8: np.uint64}[dt.itemsize]
   mask = (1 << (dt.itemsize * 8)) - 1
   raw_u = np.empty(len(tokens), dtype=uint_dt)
   for i, raw in enumerate(tokens):
-    s = raw.strip()
-    lo = s.lower()
-    if lo.startswith(("-0x", "+0x", "-#x", "+#x")):
-      raise ValueError(
-        f"Signed hex float literal {raw!r} is unsupported; use unsigned 0x... raw IEEE bits"
-      )
-    if lo.startswith(("0x", "#x")):
-      raw_u[i] = int(s[2:], 16) & mask
+    bits = _parse_float_hex_bits(raw)
+    if bits is not None:
+      raw_u[i] = bits & mask
     else:
-      raw_u[i] = np.array([float(s)], dtype=dt).view(uint_dt)[0]
+      raw_u[i] = np.array([float(raw.strip())], dtype=dt).view(uint_dt)[0]
   return raw_u.view(dt)
 
 
@@ -450,7 +469,7 @@ def parse_all_args(raw_args: list):
           arr = np.zeros(n, dtype=dt)
       span = max(0x10000, ((int(arr.nbytes) + 0xFFFF) // 0x10000) * 0x10000)
       next_base = base_addr + span
-      arg_specs[idx] = (arr, kind, f"0x{base_addr:x}", base_addr, dt_name)
+      arg_specs[idx] = ArgSpec(arr, kind, f"0x{base_addr:x}", base_addr, dt_name)
     else:
       if len(parts) != 2:
         raise ValueError(f"Malformed scalar --arg {spec!r}; expected <dtype>:<val>")
@@ -464,7 +483,7 @@ def parse_all_args(raw_args: list):
         eval_arg = f"0x{bits16:04x}"
       else:
         eval_arg = raw_val
-      arg_specs[idx] = (val, "scalar", eval_arg, None, dt_name)
+      arg_specs[idx] = ArgSpec(val, "scalar", eval_arg, None, dt_name)
   return arg_specs
 
 
@@ -506,13 +525,7 @@ def compile_ir(path: str, profile: str, stage: str, num_warps: int, num_stages: 
 def execute_ir(
   path: str, arg_specs: dict, grid: tuple, profile: str, stage: str, num_warps: int, num_stages: int
 ):
-  if profile != "auto":
-    if profile not in PROFILES:
-      raise ValueError(f"Unknown profile {profile!r}; choose from: auto, {', '.join(PROFILES)}")
-    if PROFILES[profile][0] != "cuda":
-      raise ValueError(
-        f"Cannot execute non-CUDA profile {profile!r} on CUDA GPU; pass --compile-only"
-      )
+  _validate_profile(profile, require_cuda=True)
   compiled = compile_ir(path, profile, stage, num_warps, num_stages)
   CudaBuf.init_cuda()
   ordered_idxs = sorted(arg_specs.keys())
@@ -561,6 +574,13 @@ def compare_with_eval(
 
   covered_ranges = []
   mismatches = 0
+
+  def report_mismatch(msg: str) -> bool:
+    nonlocal mismatches
+    print(msg)
+    mismatches += 1
+    return mismatches >= 8
+
   for idx, (arr, base) in gpu_bufs.items():
     init_arr, _, _, _, dt_name = arg_specs[idx]
     gpu_bytes = arr.tobytes()
@@ -584,19 +604,18 @@ def compare_with_eval(
             eval_elem[k] = init_bytes[off + k]
         gpu_raw = int.from_bytes(gpu_bytes[off : off + esz], "little")
         if any_poison:
-          print(f"MISMATCH buf[{idx}]+{off} (0x{base + off:x}): gpu=0x{gpu_raw:x} eval=poison")
-          mismatches += 1
+          if report_mismatch(
+            f"MISMATCH buf[{idx}]+{off} (0x{base + off:x}): gpu=0x{gpu_raw:x} eval=poison"
+          ):
+            return 1
         else:
           eval_raw = int.from_bytes(eval_elem, "little")
-          nan_equiv = written and _is_nan_bits(gpu_raw, dt_name) and _is_nan_bits(eval_raw, dt_name)
-          if gpu_raw != eval_raw and not nan_equiv:
+          if not _raw_elems_equal(gpu_raw, eval_raw, dt_name, allow_nan_equiv=written):
             tag = "MISMATCH " if written else "MISMATCH unwritten "
-            print(
+            if report_mismatch(
               f"{tag}buf[{idx}]+{off} (0x{base + off:x}): gpu=0x{gpu_raw:x} eval=0x{eval_raw:x}"
-            )
-            mismatches += 1
-        if mismatches >= 8:
-          return 1
+            ):
+              return 1
     else:
       for off, gb in enumerate(gpu_bytes):
         addr = base + off
@@ -604,25 +623,21 @@ def compare_with_eval(
           eb = eval_mem[addr]
           if eb is None or eb != gb:
             eb_s = "poison" if eb is None else f"0x{eb:02x}"
-            print(f"MISMATCH buf[{idx}]+{off} (0x{addr:x}): gpu=0x{gb:02x} eval={eb_s}")
-            mismatches += 1
-        else:
-          init_b = init_bytes[off]
-          if gb != init_b:
-            print(
-              f"MISMATCH unwritten buf[{idx}]+{off} (0x{addr:x}): "
-              f"gpu=0x{gb:02x} expected_init=0x{init_b:02x}"
-            )
-            mismatches += 1
-        if mismatches >= 8:
-          return 1
+            if report_mismatch(
+              f"MISMATCH buf[{idx}]+{off} (0x{addr:x}): gpu=0x{gb:02x} eval={eb_s}"
+            ):
+              return 1
+        elif gb != init_bytes[off]:
+          if report_mismatch(
+            f"MISMATCH unwritten buf[{idx}]+{off} (0x{addr:x}): "
+            f"gpu=0x{gb:02x} expected_init=0x{init_bytes[off]:02x}"
+          ):
+            return 1
 
   for addr, eb in sorted(eval_mem.items()):
     if not any(lo <= addr < hi for lo, hi in covered_ranges):
       eb_s = "poison" if eb is None else f"0x{eb:02x}"
-      print(f"MISMATCH eval wrote OOB addr 0x{addr:x}: eval={eb_s}")
-      mismatches += 1
-      if mismatches >= 8:
+      if report_mismatch(f"MISMATCH eval wrote OOB addr 0x{addr:x}: eval={eb_s}"):
         return 1
   return 0 if mismatches == 0 else 1
 
