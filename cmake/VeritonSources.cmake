@@ -35,6 +35,7 @@ set(VERITON_SMT_SOURCES
 set(VERITON_EVAL_SOURCES
   "${VERITON_SOURCES_ROOT}/lib/Eval/EvalState.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/EvalControlFlow.cpp"
+  "${VERITON_SOURCES_ROOT}/lib/Eval/EvalCompare.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/Ops/ArithIntOps.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/Ops/ArithFpCastOps.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/Ops/MathOps.cpp"

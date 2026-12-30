@@ -46,50 +46,6 @@ static bool evalIntWidthCast(Operation &op, EvalContext &ec, bool isU, bool nneg
   return true;
 }
 
-static bool evalFPWidthCast(Operation &op, EvalContext &ec, arith::FastMathFlags fmf,
-                            std::optional<arith::RoundingMode> rmode = std::nullopt) {
-  if (hasApproxFMF(fmf))
-    ec.st.approxHit = true;
-  auto rm = llvm::APFloat::rmNearestTiesToEven;
-  if (rmode) {
-    switch (*rmode) {
-    case arith::RoundingMode::toward_zero:
-      rm = llvm::APFloat::rmTowardZero;
-      break;
-    case arith::RoundingMode::downward:
-      rm = llvm::APFloat::rmTowardNegative;
-      break;
-    case arith::RoundingMode::upward:
-      rm = llvm::APFloat::rmTowardPositive;
-      break;
-    case arith::RoundingMode::to_nearest_away:
-      rm = llvm::APFloat::rmNearestTiesToAway;
-      break;
-    default:
-      rm = llvm::APFloat::rmNearestTiesToEven;
-      break;
-    }
-  }
-  const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
-  Type dstEt = getElemType(op.getResult(0).getType());
-  bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-  CTensor out{a.shape, dstEt, {}};
-  for (const auto &e : a.elems) {
-    if (e.poison) {
-      out.elems.push_back({true, 0});
-      continue;
-    }
-    llvm::APFloat orig = toAPF(e.bits, a.elemTy), f = orig;
-    bool loses = false;
-    f.convert(fpSem(dstEt), rm, &loses);
-    out.elems.push_back((fmfViol(fmf, orig) || fmfViol(fmf, f))
-                            ? CElem{true, 0}
-                            : CElem{false, fromAPFCanon(f), (hasNsz || e.anyZero) && f.isZero()});
-  }
-  ec.setR(op, 0, std::move(out));
-  return true;
-}
-
 static bool evalIntToFP(Operation &op, EvalContext &ec, bool isS, bool nneg = false) {
   const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
   Type dstEt = getElemType(op.getResult(0).getType());
@@ -354,30 +310,19 @@ template <> struct OpEval<arith::IndexCastUIOp> {
 };
 
 template <> struct OpEval<arith::BitcastOp> {
-  static bool eval(arith::BitcastOp o, EvalContext &ec) {
-    const auto &a = std::get<CTensor>(ec.env[o.getIn()]);
-    Type rty = o.getType(), dstEt = getElemType(rty);
-    unsigned dbw = mlirScalarBitWidth(dstEt);
-    CTensor out{getShapeVec(rty), dstEt, {}};
-    for (const auto &e : a.elems) {
-      if (e.anyZero)
-        ec.st.approxHit = true;
-      out.elems.push_back(e.poison ? CElem{true, 0} : CElem{false, maskU(e.bits, dbw)});
-    }
-    ec.setR(*o, 0, std::move(out));
-    return true;
-  }
+  static bool eval(arith::BitcastOp o, EvalContext &ec) { return evalBitcastLike(*o, ec); }
 };
 
 template <> struct OpEval<arith::ExtFOp> {
   static bool eval(arith::ExtFOp o, EvalContext &ec) {
-    return evalFPWidthCast(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none));
+    return evalFPConvert(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none),
+                         llvm::APFloat::rmNearestTiesToEven);
   }
 };
 template <> struct OpEval<arith::TruncFOp> {
   static bool eval(arith::TruncFOp o, EvalContext &ec) {
-    return evalFPWidthCast(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none),
-                           o.getRoundingmode());
+    return evalFPConvert(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none),
+                         toAPFloatRoundingMode(o.getRoundingmode()));
   }
 };
 template <> struct OpEval<arith::SIToFPOp> {

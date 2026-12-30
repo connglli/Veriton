@@ -7,6 +7,7 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 
+#include <cmath>
 #include <optional>
 #include <vector>
 
@@ -15,6 +16,24 @@ namespace veriton {
 inline uint64_t maskU(uint64_t v, unsigned bw) { return maskBits(v, bw); }
 
 inline int64_t toS(uint64_t v, unsigned bw) { return sextBits(v, bw); }
+
+inline llvm::APFloat::roundingMode
+toAPFloatRoundingMode(std::optional<mlir::arith::RoundingMode> rmode) {
+  if (!rmode)
+    return llvm::APFloat::rmNearestTiesToEven;
+  switch (*rmode) {
+  case mlir::arith::RoundingMode::toward_zero:
+    return llvm::APFloat::rmTowardZero;
+  case mlir::arith::RoundingMode::downward:
+    return llvm::APFloat::rmTowardNegative;
+  case mlir::arith::RoundingMode::upward:
+    return llvm::APFloat::rmTowardPositive;
+  case mlir::arith::RoundingMode::to_nearest_away:
+    return llvm::APFloat::rmNearestTiesToAway;
+  default:
+    return llvm::APFloat::rmNearestTiesToEven;
+  }
+}
 
 inline const llvm::fltSemantics &fpSem(mlir::Type ty) {
   const llvm::fltSemantics *sem = getMLIRFloatSemantics(ty);
@@ -77,6 +96,17 @@ struct EvalContext {
 
   enum class DivUBKind { None, Unsigned, Signed };
 
+  template <typename Fn> bool runIntUnary(mlir::Operation &op, Fn &&fn) const {
+    const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
+    unsigned bw = mlirScalarBitWidth(a.elemTy);
+    CTensor out{a.shape, a.elemTy, {}};
+    out.elems.reserve(a.elems.size());
+    for (const auto &e : a.elems)
+      out.elems.push_back(e.poison ? CElem{true, 0} : fn(maskU(e.bits, bw), bw));
+    setR(op, 0, std::move(out));
+    return true;
+  }
+
   template <typename Fn>
   bool runIntBin(mlir::Operation &op, Fn &&fn, DivUBKind divUB = DivUBKind::None) const {
     const auto &a = std::get<CTensor>(env[op.getOperand(0)]);
@@ -104,7 +134,14 @@ struct EvalContext {
         out.elems.push_back({true, 0});
         continue;
       }
-      CElem r = fn(maskU(a.elems[i].bits, bw), maskU(b.elems[i].bits, bw), bw);
+      uint64_t av = maskU(a.elems[i].bits, bw);
+      uint64_t bv = maskU(b.elems[i].bits, bw);
+      if (divUB == DivUBKind::Signed && llvm::APInt(bw, av).isMinSignedValue() &&
+          bv == maskU(~0ULL, bw)) {
+        st.setUB("signed division UB");
+        return true;
+      }
+      CElem r = fn(av, bv, bw);
       if (st.ub)
         return true;
       out.elems.push_back(r);
@@ -202,5 +239,77 @@ struct EvalContext {
     return true;
   }
 };
+
+inline bool evalBitcastLike(mlir::Operation &op, EvalContext &ec) {
+  const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
+  mlir::Type rty = op.getResult(0).getType(), dstEt = getElemType(rty);
+  unsigned dbw = mlirScalarBitWidth(dstEt);
+  CTensor out{getShapeVec(rty), dstEt, {}};
+  out.elems.reserve(a.elems.size());
+  for (const auto &e : a.elems) {
+    if (e.anyZero)
+      ec.st.approxHit = true;
+    out.elems.push_back(e.poison ? CElem{true, 0} : CElem{false, maskU(e.bits, dbw)});
+  }
+  ec.setR(op, 0, std::move(out));
+  return true;
+}
+
+inline bool evalFPConvert(mlir::Operation &op, EvalContext &ec, mlir::arith::FastMathFlags fmf,
+                          llvm::APFloat::roundingMode rm) {
+  if (hasApproxFMF(fmf))
+    ec.st.approxHit = true;
+  const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
+  mlir::Type dstEt = getElemType(op.getResult(0).getType());
+  bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+  CTensor out{a.shape, dstEt, {}};
+  out.elems.reserve(a.elems.size());
+  for (const auto &e : a.elems) {
+    if (e.poison) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
+    llvm::APFloat orig = toAPF(e.bits, a.elemTy), f = orig;
+    bool loses = false;
+    f.convert(fpSem(dstEt), rm, &loses);
+    out.elems.push_back((fmfViol(fmf, orig) || fmfViol(fmf, f))
+                            ? CElem{true, 0}
+                            : CElem{false, fromAPFCanon(f), (hasNsz || e.anyZero) && f.isZero()});
+  }
+  ec.setR(op, 0, std::move(out));
+  return true;
+}
+
+inline bool evalFPSqrt(mlir::Operation &op, EvalContext &ec, mlir::arith::FastMathFlags fmf) {
+  if (hasApproxFMF(fmf))
+    ec.st.approxHit = true;
+  const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
+  mlir::Type dstEt = getElemType(op.getResult(0).getType());
+  bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
+  CTensor out{a.shape, dstEt, {}};
+  out.elems.reserve(a.elems.size());
+  for (const auto &e : a.elems) {
+    if (e.poison) {
+      out.elems.push_back({true, 0});
+      continue;
+    }
+    llvm::APFloat orig = toAPF(e.bits, a.elemTy), fr(0.0);
+    if (mlir::isa<mlir::Float32Type>(dstEt) && mlir::isa<mlir::Float32Type>(a.elemTy)) {
+      fr = llvm::APFloat(std::sqrt(orig.convertToFloat()));
+    } else {
+      llvm::APFloat fa = orig;
+      bool loses = false;
+      fa.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven, &loses);
+      fr = llvm::APFloat(std::sqrt(fa.convertToDouble()));
+      fr.convert(fpSem(dstEt), llvm::APFloat::rmNearestTiesToEven, &loses);
+    }
+    if (fmfViol(fmf, orig) || fmfViol(fmf, fr))
+      out.elems.push_back({true, 0});
+    else
+      out.elems.push_back({false, fromAPFCanon(fr), (hasNsz || e.anyZero) && fr.isZero()});
+  }
+  ec.setR(op, 0, std::move(out));
+  return true;
+}
 
 } // namespace veriton

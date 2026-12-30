@@ -2,7 +2,7 @@
 
 // Zero-Z3 Concrete MLIR Evaluator for Triton.
 // Executes MLIR ops using native CPU integers, llvm::APFloat (exact IEEE-754
-// f16/bf16/f32/f64/f8e5m2), and concrete byte maps.
+// f16/bf16/f32/f64/f8e5m2/f8e4m3fn), and concrete byte maps.
 
 #include "veriton/Common.h"
 
@@ -49,7 +49,6 @@ struct CMemDesc {
 struct CBufferDesc {
   CElem base;
   CElem numRecords;
-  mlir::Type elemTy;
 };
 
 struct CTensorDesc {
@@ -59,7 +58,6 @@ struct CTensorDesc {
   llvm::SmallVector<int64_t, 4> blockShape;
   mlir::Type elemTy;
   bool padNaN = false;
-  bool padPoison = false;
 };
 
 struct CToken {};
@@ -67,8 +65,6 @@ struct CToken {};
 using CVal = std::variant<CTensor, CMemDesc, CBufferDesc, CToken, CTensorDesc>;
 
 struct CSharedBuf {
-  llvm::SmallVector<int64_t, 4> shape;
-  mlir::Type elemTy;
   std::vector<CElem> elems;
   bool alive = true;
 };
@@ -82,8 +78,7 @@ struct CPendingAsync {
 struct CVolEvent {
   uint64_t addr = 0;
   unsigned nbytes = 0;
-  bool operator==(const CVolEvent &o) const { return addr == o.addr && nbytes == o.nbytes; }
-  bool operator!=(const CVolEvent &o) const { return !(*this == o); }
+  bool operator==(const CVolEvent &o) const = default;
 };
 
 struct EvalState {
@@ -115,15 +110,74 @@ struct EvalState {
   bool hasPendingWrite(int bid, llvm::ArrayRef<int64_t> idxs) const;
 };
 
+enum class EvalFormat { Human, SmtHex };
+
 bool isSupportedEvalType(mlir::Type ty);
-bool elemEqual(const CElem &a, const CElem &b, mlir::Type ty);
 bool elemRefines(const CElem &src, const CElem &tgt, mlir::Type ty);
-std::string fmtEvalElem(const CElem &e, mlir::Type ty);
+std::string fmtEvalElem(const CElem &e, mlir::Type ty, EvalFormat fmt = EvalFormat::Human);
+std::string fmtCVal(const CVal &v, mlir::MLIRContext *ctx, bool full = false,
+                    EvalFormat fmt = EvalFormat::Human);
+bool hasAnyPoison(const CVal &v);
+
 std::optional<CTensor> parseArgTensor(const std::string &raw, mlir::Type ty,
                                       std::string *errOut = nullptr);
 void checkConcreteArgHintsUB(const CTensor &tv, mlir::DictionaryAttr attrs, EvalState &st,
                              llvm::StringRef role = "callee");
 std::vector<std::string> getSupportedEvalOps();
+
+//===----------------------------------------------------------------------===//
+// Shared zero-Z3 concrete comparison, argument seeding, and AxisInfo runner
+//===----------------------------------------------------------------------===//
+
+using MemInitList = std::vector<std::pair<uint64_t, std::vector<uint8_t>>>;
+
+struct ConcreteRunConfig {
+  std::map<unsigned, std::string> argMap;
+  MemInitList memInits;
+  uint32_t progId[3] = {0, 0, 0};
+  uint32_t numProgs[3] = {1, 1, 1};
+  unsigned maxUnroll = 8;
+  unsigned srcUnroll = 0;
+  unsigned tgtUnroll = 0;
+};
+
+CTensorDesc makeDefaultTensorDesc(mlir::Type tdType, uint64_t baseAddr, uint64_t dimScale,
+                                  uint64_t dimBias, bool padNaN = false);
+void applyConcreteConfig(EvalState &st, const ConcreteRunConfig &cfg, unsigned unroll);
+bool buildConcreteArgs(mlir::Operation *fn, const std::map<unsigned, std::string> &argMap,
+                       std::vector<CVal> &args, std::string &errOut, bool &isUnsupported);
+
+enum class ConcreteDiffKind {
+  Equal,
+  Unsupported,
+  Error,
+  TargetUB,
+  OOBReadUB,
+  OOBWriteUB,
+  ReturnPoison,
+  ReturnVal,
+  GlobalMem,
+  Volatile,
+};
+
+struct ConcreteDiff {
+  ConcreteDiffKind kind = ConcreteDiffKind::Equal;
+  std::string detail;
+  uint64_t addr = 0;
+};
+
+ConcreteDiff compareConcreteRuns(mlir::MLIRContext *ctx, const EvalState &sSt, const EvalState &tSt,
+                                 const std::vector<CVal> &sRets, const std::vector<CVal> &tRets,
+                                 bool checkMemory, bool checkOOBBeforeReturns);
+
+struct ConcreteAxisInfoOutcome {
+  int exitCode = 0;
+  std::string message;
+  bool toStderr = false;
+};
+
+ConcreteAxisInfoOutcome runConcreteAxisInfoCheck(mlir::ModuleOp mod, llvm::StringRef funcFilter,
+                                                 const ConcreteRunConfig &cfg);
 
 // Fast concrete pre-check for translation validation: probes a few deterministic
 // inputs without Z3 to refute obvious miscompiles in <1ms. Always bails out

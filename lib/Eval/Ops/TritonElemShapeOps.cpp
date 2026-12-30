@@ -3,8 +3,6 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
-#include <cmath>
-
 using namespace mlir;
 
 namespace veriton {
@@ -51,44 +49,9 @@ template <> struct OpEval<triton::PreciseDivFOp> {
 
 template <> struct OpEval<triton::PreciseSqrtOp> {
   static bool eval(triton::PreciseSqrtOp o, EvalContext &ec) {
-    const auto &a = std::get<CTensor>(ec.env[o.getX()]);
-    Type dstEt = getElemType(o.getType());
-    CTensor out{a.shape, dstEt, {}};
-    for (const auto &e : a.elems) {
-      if (e.poison) {
-        out.elems.push_back({true, 0});
-        continue;
-      }
-      llvm::APFloat orig = toAPF(e.bits, a.elemTy), fr(0.0);
-      if (isa<Float32Type>(dstEt) && isa<Float32Type>(a.elemTy)) {
-        fr = llvm::APFloat(std::sqrt(orig.convertToFloat()));
-      } else {
-        llvm::APFloat fa = orig;
-        bool loses = false;
-        fa.convert(llvm::APFloat::IEEEdouble(), llvm::APFloat::rmNearestTiesToEven, &loses);
-        fr = llvm::APFloat(std::sqrt(fa.convertToDouble()));
-        fr.convert(fpSem(dstEt), llvm::APFloat::rmNearestTiesToEven, &loses);
-      }
-      out.elems.push_back({false, fromAPFCanon(fr), e.anyZero && fr.isZero()});
-    }
-    ec.setR(*o, 0, std::move(out));
-    return true;
+    return evalFPSqrt(*o, ec, arith::FastMathFlags::none);
   }
 };
-
-static bool evalBitcastLike(Operation &op, EvalContext &ec) {
-  const auto &a = std::get<CTensor>(ec.env[op.getOperand(0)]);
-  Type rty = op.getResult(0).getType(), dstEt = getElemType(rty);
-  unsigned dbw = mlirScalarBitWidth(dstEt);
-  CTensor out{getShapeVec(rty), dstEt, {}};
-  for (const auto &e : a.elems) {
-    if (e.anyZero)
-      ec.st.approxHit = true;
-    out.elems.push_back(e.poison ? CElem{true, 0} : CElem{false, maskU(e.bits, dbw)});
-  }
-  ec.setR(op, 0, std::move(out));
-  return true;
-}
 
 template <> struct OpEval<triton::BitcastOp> {
   static bool eval(triton::BitcastOp o, EvalContext &ec) { return evalBitcastLike(*o, ec); }
@@ -102,24 +65,10 @@ template <> struct OpEval<triton::PtrToIntOp> {
 
 template <> struct OpEval<triton::FpToFpOp> {
   static bool eval(triton::FpToFpOp o, EvalContext &ec) {
-    const auto &a = std::get<CTensor>(ec.env[o.getSrc()]);
-    Type dstEt = getElemType(o.getType());
     auto rm = (o.getRounding() && *o.getRounding() == triton::RoundingMode::RTZ)
                   ? llvm::APFloat::rmTowardZero
                   : llvm::APFloat::rmNearestTiesToEven;
-    CTensor out{a.shape, dstEt, {}};
-    for (const auto &e : a.elems) {
-      if (e.poison) {
-        out.elems.push_back({true, 0});
-        continue;
-      }
-      llvm::APFloat f = toAPF(e.bits, a.elemTy);
-      bool loses = false;
-      f.convert(fpSem(dstEt), rm, &loses);
-      out.elems.push_back({false, fromAPFCanon(f), e.anyZero && f.isZero()});
-    }
-    ec.setR(*o, 0, std::move(out));
-    return true;
+    return evalFPConvert(*o, ec, arith::FastMathFlags::none, rm);
   }
 };
 

@@ -63,41 +63,53 @@ template <> struct OpEval<triton::DotOp> {
   }
 };
 
-template <> struct OpEval<triton::ReduceOp> {
-  static bool eval(triton::ReduceOp o, EvalContext &ec) {
-    int32_t ax = o.getAxis();
-    size_t nIn = o.getSrcs().size();
-    std::vector<const CTensor *> srcs;
-    for (Value v : o.getSrcs())
-      srcs.push_back(&std::get<CTensor>(ec.env[v]));
-    auto ssh = srcs[0]->shape;
-    if (ax < 0 || static_cast<size_t>(ax) >= ssh.size() || ssh[ax] <= 0) {
-      ec.st.err = "Unsupported reduction axis";
-      return false;
-    }
-    int64_t axLen = ssh[ax];
-    llvm::SmallVector<int64_t, 4> osh;
-    for (size_t d = 0; d < ssh.size(); ++d)
-      if (static_cast<int32_t>(d) != ax)
-        osh.push_back(ssh[d]);
-    Block &comb = o.getCombineOp().front();
-    std::vector<std::vector<CElem>> outL(nIn);
-    llvm::SmallVector<int64_t, 4> oc, sc;
-    for (size_t of = 0; of < numelFromShape(osh); ++of) {
-      coordsFromFlat(of, osh, oc);
-      sc = oc;
-      sc.insert(sc.begin() + ax, 0);
-      size_t f0 = flatFromCoords(sc, ssh);
-      std::vector<CVal> accs;
+namespace {
+
+static bool evalAxisCombine(Operation &op, int32_t ax, ValueRange srcVals, Block &comb, bool isScan,
+                            bool rev, EvalContext &ec) {
+  size_t nIn = srcVals.size();
+  std::vector<const CTensor *> srcs;
+  srcs.reserve(nIn);
+  for (Value v : srcVals)
+    srcs.push_back(&std::get<CTensor>(ec.env[v]));
+  auto ssh = srcs[0]->shape;
+  if (ax < 0 || static_cast<size_t>(ax) >= ssh.size() || ssh[ax] <= 0) {
+    ec.st.err = isScan ? "Unsupported scan axis" : "Unsupported reduction axis";
+    return false;
+  }
+  int64_t axLen = ssh[ax];
+  llvm::SmallVector<int64_t, 4> osh;
+  for (size_t d = 0; d < ssh.size(); ++d)
+    if (static_cast<int32_t>(d) != ax)
+      osh.push_back(ssh[d]);
+  size_t outCount = numelFromShape(osh);
+  std::vector<std::vector<CElem>> outL(nIn);
+  for (auto &v : outL) {
+    if (isScan)
+      v.resize(srcs[0]->elems.size());
+    else
+      v.reserve(outCount);
+  }
+  llvm::SmallVector<int64_t, 4> oc, sc;
+  for (size_t of = 0; of < outCount; ++of) {
+    coordsFromFlat(of, osh, oc);
+    sc = oc;
+    sc.insert(sc.begin() + ax, 0);
+    std::vector<CVal> accs;
+    for (int64_t step = 0; step < axLen; ++step) {
+      sc[ax] = rev ? (axLen - 1 - step) : step;
+      size_t fk = flatFromCoords(sc, ssh);
+      std::vector<CVal> cur;
+      cur.reserve(nIn);
       for (size_t r = 0; r < nIn; ++r)
-        accs.push_back(CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[f0]}});
-      for (int64_t k = 1; k < axLen; ++k) {
-        sc[ax] = k;
-        size_t fk = flatFromCoords(sc, ssh);
+        cur.push_back(CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[fk]}});
+      if (step == 0) {
+        accs = std::move(cur);
+      } else {
         auto sub = ec.env;
         for (size_t r = 0; r < nIn; ++r) {
           sub[comb.getArgument(r)] = accs[r];
-          sub[comb.getArgument(nIn + r)] = CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[fk]}};
+          sub[comb.getArgument(nIn + r)] = cur[r];
         }
         std::vector<CVal> nxt;
         if (!ec.execBlock(comb, sub, nxt, ec.rec))
@@ -106,73 +118,36 @@ template <> struct OpEval<triton::ReduceOp> {
           return true;
         accs = std::move(nxt);
       }
+      if (isScan) {
+        for (size_t r = 0; r < nIn; ++r)
+          outL[r][fk] = std::get<CTensor>(accs[r]).elems[0];
+      }
+    }
+    if (!isScan) {
       for (size_t r = 0; r < nIn; ++r)
         outL[r].push_back(std::get<CTensor>(accs[r]).elems[0]);
     }
-    for (size_t r = 0; r < nIn; ++r) {
-      Type rty = o->getResult(r).getType();
-      ec.setR(*o, r, CTensor{getShapeVec(rty), getElemType(rty), std::move(outL[r])});
-    }
-    return true;
+  }
+  for (size_t r = 0; r < nIn; ++r) {
+    Type rty = op.getResult(r).getType();
+    ec.setR(op, r, CTensor{getShapeVec(rty), getElemType(rty), std::move(outL[r])});
+  }
+  return true;
+}
+
+} // namespace
+
+template <> struct OpEval<triton::ReduceOp> {
+  static bool eval(triton::ReduceOp o, EvalContext &ec) {
+    return evalAxisCombine(*o, o.getAxis(), o.getSrcs(), o.getCombineOp().front(), /*isScan=*/false,
+                           /*rev=*/false, ec);
   }
 };
 
 template <> struct OpEval<triton::ScanOp> {
   static bool eval(triton::ScanOp o, EvalContext &ec) {
-    int32_t ax = o.getAxis();
-    bool rev = o.getReverse();
-    size_t nIn = o.getSrcs().size();
-    std::vector<const CTensor *> srcs;
-    for (Value v : o.getSrcs())
-      srcs.push_back(&std::get<CTensor>(ec.env[v]));
-    auto ssh = srcs[0]->shape;
-    if (ax < 0 || static_cast<size_t>(ax) >= ssh.size() || ssh[ax] <= 0) {
-      ec.st.err = "Unsupported scan axis";
-      return false;
-    }
-    int64_t axLen = ssh[ax];
-    llvm::SmallVector<int64_t, 4> osh;
-    for (size_t d = 0; d < ssh.size(); ++d)
-      if (static_cast<int32_t>(d) != ax)
-        osh.push_back(ssh[d]);
-    Block &comb = o.getCombineOp().front();
-    std::vector<std::vector<CElem>> outL(nIn, std::vector<CElem>(srcs[0]->elems.size()));
-    llvm::SmallVector<int64_t, 4> oc, sc;
-    for (size_t of = 0; of < numelFromShape(osh); ++of) {
-      coordsFromFlat(of, osh, oc);
-      sc = oc;
-      sc.insert(sc.begin() + ax, 0);
-      std::vector<CVal> accs;
-      for (int64_t step = 0; step < axLen; ++step) {
-        sc[ax] = rev ? (axLen - 1 - step) : step;
-        size_t fk = flatFromCoords(sc, ssh);
-        std::vector<CVal> cur;
-        for (size_t r = 0; r < nIn; ++r)
-          cur.push_back(CTensor{{}, srcs[r]->elemTy, {srcs[r]->elems[fk]}});
-        if (step == 0) {
-          accs = std::move(cur);
-        } else {
-          auto sub = ec.env;
-          for (size_t r = 0; r < nIn; ++r) {
-            sub[comb.getArgument(r)] = accs[r];
-            sub[comb.getArgument(nIn + r)] = cur[r];
-          }
-          std::vector<CVal> nxt;
-          if (!ec.execBlock(comb, sub, nxt, ec.rec))
-            return false;
-          if (ec.st.ub || ec.st.boundHit)
-            return true;
-          accs = std::move(nxt);
-        }
-        for (size_t r = 0; r < nIn; ++r)
-          outL[r][fk] = std::get<CTensor>(accs[r]).elems[0];
-      }
-    }
-    for (size_t r = 0; r < nIn; ++r) {
-      Type rty = o->getResult(r).getType();
-      ec.setR(*o, r, CTensor{getShapeVec(rty), getElemType(rty), std::move(outL[r])});
-    }
-    return true;
+    return evalAxisCombine(*o, o.getAxis(), o.getSrcs(), o.getCombineOp().front(), /*isScan=*/true,
+                           o.getReverse(), ec);
   }
 };
 

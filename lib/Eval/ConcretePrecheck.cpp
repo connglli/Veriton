@@ -4,7 +4,6 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include <chrono>
-#include <iomanip>
 #include <sstream>
 
 using namespace mlir;
@@ -12,37 +11,6 @@ using namespace mlir;
 namespace veriton {
 
 namespace {
-
-static std::string fmtHexAtom(const CElem &e, Type ty) {
-  if (e.poison)
-    return "poison";
-  unsigned bw = mlirScalarBitWidth(ty);
-  uint64_t v = maskU(e.bits, bw);
-  std::ostringstream oss;
-  if (bw % 4 == 0) {
-    oss << "#x" << std::hex << std::setw(static_cast<int>(bw / 4)) << std::setfill('0') << v;
-  } else {
-    oss << "#b";
-    for (int b = static_cast<int>(bw) - 1; b >= 0; --b)
-      oss << (((v >> b) & 1ULL) ? '1' : '0');
-  }
-  return oss.str();
-}
-
-static std::string fmtTensorHex(const CTensor &tv, bool cexFull) {
-  if (tv.elems.size() == 1)
-    return fmtHexAtom(tv.elems[0], tv.elemTy);
-  std::string s = "[";
-  size_t lim = cexFull ? tv.elems.size() : std::min<size_t>(tv.elems.size(), 8);
-  for (size_t k = 0; k < lim; ++k) {
-    if (k)
-      s += ", ";
-    s += fmtHexAtom(tv.elems[k], tv.elemTy);
-  }
-  if (tv.elems.size() > lim)
-    s += ", ...";
-  return s + "]";
-}
 
 static uint64_t seedBitsForType(Type ety, unsigned probeIdx, unsigned argIdx, size_t lane) {
   if (isa<triton::PointerType>(ety))
@@ -75,70 +43,38 @@ static uint64_t seedBitsForType(Type ety, unsigned probeIdx, unsigned argIdx, si
   return maskU(mix, bw);
 }
 
-static std::string fmtDescHex(const CTensorDesc &td, MLIRContext *ctx) {
-  Type i32Ty = IntegerType::get(ctx, 32);
-  Type i64Ty = IntegerType::get(ctx, 64);
-  std::string s = "{base=" + fmtHexAtom(td.base, i64Ty) + ", shape=[";
-  for (size_t d = 0; d < td.shape.size(); ++d) {
-    if (d)
-      s += ", ";
-    s += fmtHexAtom(td.shape[d], i32Ty);
-  }
-  s += "], strides=[";
-  for (size_t d = 0; d < td.strides.size(); ++d) {
-    if (d)
-      s += ", ";
-    s += fmtHexAtom(td.strides[d], i64Ty);
-  }
-  s += "], pad=";
-  s += td.padNaN ? "nan}" : "zero}";
-  return s;
-}
-
-static std::string fmtBufDescHex(const CBufferDesc &bd, MLIRContext *ctx) {
-  Type i32Ty = IntegerType::get(ctx, 32);
-  Type i64Ty = IntegerType::get(ctx, 64);
-  return "{base=" + fmtHexAtom(bd.base, i64Ty) +
-         ", num_records=" + fmtHexAtom(bd.numRecords, i32Ty) + "}";
-}
-
 static std::map<std::string, std::string>
 buildCexMap(MLIRContext *ctx, const std::vector<CVal> &args, const std::vector<CVal> &sRets,
             const std::vector<CVal> &tRets, bool cexFull, bool includeMismatchLane) {
   std::map<std::string, std::string> cex;
   for (size_t i = 0; i < args.size(); ++i) {
-    if (std::holds_alternative<CTensor>(args[i]))
-      cex["%arg" + std::to_string(i)] = fmtTensorHex(std::get<CTensor>(args[i]), cexFull);
-    else if (std::holds_alternative<CTensorDesc>(args[i]))
-      cex["%arg" + std::to_string(i)] = fmtDescHex(std::get<CTensorDesc>(args[i]), ctx);
-    else if (std::holds_alternative<CBufferDesc>(args[i]))
-      cex["%arg" + std::to_string(i)] = fmtBufDescHex(std::get<CBufferDesc>(args[i]), ctx);
+    std::string s = fmtCVal(args[i], ctx, cexFull, EvalFormat::SmtHex);
+    if (!s.empty())
+      cex["%arg" + std::to_string(i)] = std::move(s);
   }
   for (size_t i = 0; i < sRets.size() && i < tRets.size(); ++i) {
-    if (std::holds_alternative<CTensor>(sRets[i]) && std::holds_alternative<CTensor>(tRets[i])) {
+    if (sRets[i].index() != tRets[i].index())
+      continue;
+    std::string ss = fmtCVal(sRets[i], ctx, cexFull, EvalFormat::SmtHex);
+    std::string ts = fmtCVal(tRets[i], ctx, cexFull, EvalFormat::SmtHex);
+    if (!ss.empty()) {
+      cex["src_ret_" + std::to_string(i)] = std::move(ss);
+      cex["tgt_ret_" + std::to_string(i)] = std::move(ts);
+    }
+    if (includeMismatchLane && std::holds_alternative<CTensor>(sRets[i]) &&
+        !cex.count("mismatch_lane")) {
       const auto &sr = std::get<CTensor>(sRets[i]);
       const auto &tr = std::get<CTensor>(tRets[i]);
-      cex["src_ret_" + std::to_string(i)] = fmtTensorHex(sr, cexFull);
-      cex["tgt_ret_" + std::to_string(i)] = fmtTensorHex(tr, cexFull);
-      if (includeMismatchLane && sr.elems.size() > 1 && sr.elems.size() == tr.elems.size() &&
-          !cex.count("mismatch_lane")) {
+      if (sr.elems.size() > 1 && sr.elems.size() == tr.elems.size()) {
         for (size_t k = 0; k < sr.elems.size(); ++k) {
           if (!elemRefines(sr.elems[k], tr.elems[k], sr.elemTy)) {
-            cex["mismatch_lane"] =
-                formatMismatchLane(i, k, sr.shape, fmtHexAtom(sr.elems[k], sr.elemTy),
-                                   fmtHexAtom(tr.elems[k], tr.elemTy));
+            cex["mismatch_lane"] = formatMismatchLane(
+                i, k, sr.shape, fmtEvalElem(sr.elems[k], sr.elemTy, EvalFormat::SmtHex),
+                fmtEvalElem(tr.elems[k], tr.elemTy, EvalFormat::SmtHex));
             break;
           }
         }
       }
-    } else if (std::holds_alternative<CTensorDesc>(sRets[i]) &&
-               std::holds_alternative<CTensorDesc>(tRets[i])) {
-      cex["src_ret_" + std::to_string(i)] = fmtDescHex(std::get<CTensorDesc>(sRets[i]), ctx);
-      cex["tgt_ret_" + std::to_string(i)] = fmtDescHex(std::get<CTensorDesc>(tRets[i]), ctx);
-    } else if (std::holds_alternative<CBufferDesc>(sRets[i]) &&
-               std::holds_alternative<CBufferDesc>(tRets[i])) {
-      cex["src_ret_" + std::to_string(i)] = fmtBufDescHex(std::get<CBufferDesc>(sRets[i]), ctx);
-      cex["tgt_ret_" + std::to_string(i)] = fmtBufDescHex(std::get<CBufferDesc>(tRets[i]), ctx);
     }
   }
   return cex;
@@ -174,24 +110,10 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
     std::vector<CVal> args;
     args.reserve(argTys.size());
     for (unsigned i = 0; i < argTys.size(); ++i) {
-      if (auto tdTy = dyn_cast<triton::TensorDescType>(argTys[i])) {
-        CTensorDesc td;
-        auto bsh = tdTy.getShape();
-        td.blockShape.assign(bsh.begin(), bsh.end());
-        td.elemTy = tdTy.getSignlessBlockType().getElementType();
-        td.base = CElem{false, 0x10000ULL + static_cast<uint64_t>(i) * 0x10000ULL +
-                                   static_cast<uint64_t>(probe) * 0x1000ULL};
-        uint64_t stride = 1;
-        td.shape.resize(bsh.size());
-        td.strides.resize(bsh.size());
-        for (int d = static_cast<int>(bsh.size()) - 1; d >= 0; --d) {
-          uint64_t dimSz = static_cast<uint64_t>(bsh[d]) + probe;
-          td.shape[d] = CElem{false, dimSz};
-          td.strides[d] = CElem{false, stride};
-          stride *= std::max<uint64_t>(dimSz, 1);
-        }
-        td.padNaN = (probe == 2);
-        args.push_back(std::move(td));
+      if (isa<triton::TensorDescType>(argTys[i])) {
+        uint64_t base = 0x10000ULL + static_cast<uint64_t>(i) * 0x10000ULL +
+                        static_cast<uint64_t>(probe) * 4096;
+        args.push_back(makeDefaultTensorDesc(argTys[i], base, 1, probe, probe == 2));
         continue;
       }
       auto sh = getShapeVec(argTys[i]);
@@ -217,95 +139,36 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
       continue;
 
     MLIRContext *mctx = srcFunc->getContext();
-    if (tSt.ub)
+    auto diff = compareConcreteRuns(mctx, sSt, tSt, sRets, tRets, checkMemory,
+                                    /*checkOOBBeforeReturns=*/true);
+    switch (diff.kind) {
+    case ConcreteDiffKind::Equal:
+      break;
+    case ConcreteDiffKind::Unsupported:
+    case ConcreteDiffKind::Error:
+      return {};
+    case ConcreteDiffKind::TargetUB:
+    case ConcreteDiffKind::OOBReadUB:
+    case ConcreteDiffKind::OOBWriteUB:
       return {true, "Source is more defined than target (target triggered UB)",
               buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
-    for (uint64_t a : tSt.readAddrs)
-      if (!sSt.readAddrs.count(a))
-        return {true, "Source is more defined than target (target triggered UB)",
-                buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
-    for (uint64_t a : tSt.writeAddrs)
-      if (!sSt.writeAddrs.count(a))
-        return {true, "Source is more defined than target (target triggered UB)",
-                buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
-
-    bool anyPoisonViol = false;
-    bool anyValViol = false;
-    Type i32Ty = IntegerType::get(mctx, 32);
-    Type i64Ty = IntegerType::get(mctx, 64);
-    auto cmpElem = [&](const CElem &se, const CElem &te, Type ty) {
-      if (!se.poison && te.poison)
-        anyPoisonViol = true;
-      else if (!elemRefines(se, te, ty))
-        anyValViol = true;
-    };
-    for (size_t i = 0; i < sRets.size() && i < tRets.size(); ++i) {
-      if (sRets[i].index() != tRets[i].index())
-        return {};
-      if (std::holds_alternative<CTensor>(sRets[i])) {
-        const auto &sr = std::get<CTensor>(sRets[i]);
-        const auto &tr = std::get<CTensor>(tRets[i]);
-        if (sr.elems.size() != tr.elems.size())
-          return {true, "Return element count mismatch",
-                  buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
-        for (size_t k = 0; k < sr.elems.size(); ++k)
-          cmpElem(sr.elems[k], tr.elems[k], sr.elemTy);
-      } else if (std::holds_alternative<CTensorDesc>(sRets[i])) {
-        const auto &sd = std::get<CTensorDesc>(sRets[i]);
-        const auto &td = std::get<CTensorDesc>(tRets[i]);
-        if (sd.blockShape != td.blockShape || sd.shape.size() != td.shape.size() ||
-            sd.strides.size() != td.strides.size() || sd.elemTy != td.elemTy)
-          return {true, "Tensor descriptor return metadata mismatch",
-                  buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
-        cmpElem(sd.base, td.base, i64Ty);
-        for (size_t d = 0; d < sd.shape.size(); ++d)
-          cmpElem(sd.shape[d], td.shape[d], i32Ty);
-        for (size_t d = 0; d < sd.strides.size(); ++d)
-          cmpElem(sd.strides[d], td.strides[d], i64Ty);
-        if (!sd.padPoison) {
-          if (td.padPoison)
-            anyPoisonViol = true;
-          else if (sd.padNaN != td.padNaN)
-            anyValViol = true;
-        }
-      } else if (std::holds_alternative<CBufferDesc>(sRets[i])) {
-        const auto &sb = std::get<CBufferDesc>(sRets[i]);
-        const auto &tb = std::get<CBufferDesc>(tRets[i]);
-        cmpElem(sb.base, tb.base, i64Ty);
-        cmpElem(sb.numRecords, tb.numRecords, i32Ty);
-      } else if (!std::holds_alternative<CToken>(sRets[i])) {
-        return {};
-      }
-    }
-    if (anyPoisonViol)
+    case ConcreteDiffKind::ReturnPoison:
       return {true, "Target is more poisonous than source",
               buildCexMap(mctx, args, sRets, tRets, cexFull, true), elapsed()};
-    if (anyValViol)
+    case ConcreteDiffKind::ReturnVal:
       return {true, "Value mismatch", buildCexMap(mctx, args, sRets, tRets, cexFull, true),
               elapsed()};
-
-    if (checkMemory) {
-      std::set<uint64_t> allW = sSt.writeAddrs;
-      allW.insert(tSt.writeAddrs.begin(), tSt.writeAddrs.end());
-      for (uint64_t a : allW) {
-        auto si = sSt.mem.find(a);
-        auto ti = tSt.mem.find(a);
-        bool sp = (si != sSt.mem.end()) ? si->second.first : false;
-        uint8_t sb = (si != sSt.mem.end()) ? si->second.second : EvalState::initByte(a);
-        bool tp = (ti != tSt.mem.end()) ? ti->second.first : false;
-        uint8_t tb = (ti != tSt.mem.end()) ? ti->second.second : EvalState::initByte(a);
-        if (!sp && (tp || sb != tb)) {
-          auto cex = buildCexMap(mctx, args, sRets, tRets, cexFull, false);
-          std::ostringstream oss;
-          oss << "#x" << std::hex << a;
-          cex["mem_probe_addr"] = oss.str();
-          return {true, "Mismatch in global memory", std::move(cex), elapsed()};
-        }
-      }
+    case ConcreteDiffKind::GlobalMem: {
+      auto cex = buildCexMap(mctx, args, sRets, tRets, cexFull, false);
+      std::ostringstream oss;
+      oss << "#x" << std::hex << diff.addr;
+      cex["mem_probe_addr"] = oss.str();
+      return {true, "Mismatch in global memory", std::move(cex), elapsed()};
     }
-    if (sSt.volEvents != tSt.volEvents)
+    case ConcreteDiffKind::Volatile:
       return {true, "Volatile memory access mismatch",
               buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
+    }
   }
   return {};
 }

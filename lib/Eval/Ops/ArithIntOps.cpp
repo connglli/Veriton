@@ -1,15 +1,42 @@
 #include "../EvalRegistry.h"
 
-#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 using namespace mlir;
 
 namespace veriton {
+
+namespace {
+
+template <typename SignedFn, typename UnsignedFn>
+static bool evalOverflowIntBin(Operation &op, EvalContext &ec, arith::IntegerOverflowFlags fl,
+                               SignedFn &&sfn, UnsignedFn &&ufn) {
+  bool nsw = arith::bitEnumContainsAny(fl, arith::IntegerOverflowFlags::nsw);
+  bool nuw = arith::bitEnumContainsAny(fl, arith::IntegerOverflowFlags::nuw);
+  return ec.runIntBin(op, [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
+    llvm::APInt ax(bw, x), ay(bw, y);
+    bool ovS = false, ovU = false;
+    llvm::APInt r = sfn(ax, ay, ovS);
+    (void)ufn(ax, ay, ovU);
+    if ((nsw && ovS) || (nuw && ovU))
+      return {true, 0};
+    return {false, r.getZExtValue()};
+  });
+}
+
+static bool evalRightShift(Operation &op, EvalContext &ec, bool isSigned, bool exact) {
+  return ec.runIntBin(op, [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
+    if (y >= bw)
+      return {true, 0};
+    llvm::APInt ax(bw, x), r = isSigned ? ax.ashr(y) : ax.lshr(y);
+    return {exact && r.shl(y) != ax, r.getZExtValue()};
+  });
+}
+
+} // namespace
 
 template <> struct OpEval<arith::ConstantOp> {
   static bool eval(arith::ConstantOp o, EvalContext &ec) {
@@ -61,49 +88,28 @@ template <> struct OpEval<ub::PoisonOp> {
 
 template <> struct OpEval<arith::AddIOp> {
   static bool eval(arith::AddIOp o, EvalContext &ec) {
-    bool nsw = arith::bitEnumContainsAny(o.getOverflowFlags(), arith::IntegerOverflowFlags::nsw);
-    bool nuw = arith::bitEnumContainsAny(o.getOverflowFlags(), arith::IntegerOverflowFlags::nuw);
-    return ec.runIntBin(*o, [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-      llvm::APInt ax(bw, x), ay(bw, y);
-      bool ovS = false, ovU = false;
-      llvm::APInt r = ax.sadd_ov(ay, ovS);
-      (void)ax.uadd_ov(ay, ovU);
-      if ((nsw && ovS) || (nuw && ovU))
-        return {true, 0};
-      return {false, r.getZExtValue()};
-    });
+    return evalOverflowIntBin(
+        *o, ec, o.getOverflowFlags(),
+        [](const llvm::APInt &a, const llvm::APInt &b, bool &ov) { return a.sadd_ov(b, ov); },
+        [](const llvm::APInt &a, const llvm::APInt &b, bool &ov) { return a.uadd_ov(b, ov); });
   }
 };
 
 template <> struct OpEval<arith::SubIOp> {
   static bool eval(arith::SubIOp o, EvalContext &ec) {
-    bool nsw = arith::bitEnumContainsAny(o.getOverflowFlags(), arith::IntegerOverflowFlags::nsw);
-    bool nuw = arith::bitEnumContainsAny(o.getOverflowFlags(), arith::IntegerOverflowFlags::nuw);
-    return ec.runIntBin(*o, [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-      llvm::APInt ax(bw, x), ay(bw, y);
-      bool ovS = false, ovU = false;
-      llvm::APInt r = ax.ssub_ov(ay, ovS);
-      (void)ax.usub_ov(ay, ovU);
-      if ((nsw && ovS) || (nuw && ovU))
-        return {true, 0};
-      return {false, r.getZExtValue()};
-    });
+    return evalOverflowIntBin(
+        *o, ec, o.getOverflowFlags(),
+        [](const llvm::APInt &a, const llvm::APInt &b, bool &ov) { return a.ssub_ov(b, ov); },
+        [](const llvm::APInt &a, const llvm::APInt &b, bool &ov) { return a.usub_ov(b, ov); });
   }
 };
 
 template <> struct OpEval<arith::MulIOp> {
   static bool eval(arith::MulIOp o, EvalContext &ec) {
-    bool nsw = arith::bitEnumContainsAny(o.getOverflowFlags(), arith::IntegerOverflowFlags::nsw);
-    bool nuw = arith::bitEnumContainsAny(o.getOverflowFlags(), arith::IntegerOverflowFlags::nuw);
-    return ec.runIntBin(*o, [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-      llvm::APInt ax(bw, x), ay(bw, y);
-      bool ovS = false, ovU = false;
-      llvm::APInt r = ax.smul_ov(ay, ovS);
-      (void)ax.umul_ov(ay, ovU);
-      if ((nsw && ovS) || (nuw && ovU))
-        return {true, 0};
-      return {false, r.getZExtValue()};
-    });
+    return evalOverflowIntBin(
+        *o, ec, o.getOverflowFlags(),
+        [](const llvm::APInt &a, const llvm::APInt &b, bool &ov) { return a.smul_ov(b, ov); },
+        [](const llvm::APInt &a, const llvm::APInt &b, bool &ov) { return a.umul_ov(b, ov); });
   }
 };
 
@@ -114,10 +120,6 @@ template <> struct OpEval<arith::DivSIOp> {
         *o,
         [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
           llvm::APInt ax(bw, x), ay(bw, y);
-          if (ay.isZero() || (ax.isMinSignedValue() && ay.isAllOnes())) {
-            ec.st.setUB("signed division UB");
-            return {true, 0};
-          }
           llvm::APInt q = ax.sdiv(ay), r = ax.srem(ay);
           return {exact && !r.isZero(), q.getZExtValue()};
         },
@@ -129,13 +131,8 @@ template <> struct OpEval<arith::RemSIOp> {
   static bool eval(arith::RemSIOp o, EvalContext &ec) {
     return ec.runIntBin(
         *o,
-        [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-          llvm::APInt ax(bw, x), ay(bw, y);
-          if (ay.isZero() || (ax.isMinSignedValue() && ay.isAllOnes())) {
-            ec.st.setUB("signed division UB");
-            return {true, 0};
-          }
-          return {false, ax.srem(ay).getZExtValue()};
+        [](uint64_t x, uint64_t y, unsigned bw) -> CElem {
+          return {false, llvm::APInt(bw, x).srem(llvm::APInt(bw, y)).getZExtValue()};
         },
         EvalContext::DivUBKind::Signed);
   }
@@ -145,12 +142,8 @@ template <> struct OpEval<arith::CeilDivSIOp> {
   static bool eval(arith::CeilDivSIOp o, EvalContext &ec) {
     return ec.runIntBin(
         *o,
-        [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
+        [](uint64_t x, uint64_t y, unsigned bw) -> CElem {
           llvm::APInt ax(bw, x), ay(bw, y);
-          if (ay.isZero() || (ax.isMinSignedValue() && ay.isAllOnes())) {
-            ec.st.setUB("signed division UB");
-            return {true, 0};
-          }
           llvm::APInt q = ax.sdiv(ay), r = ax.srem(ay);
           if (!r.isZero() && (ax.isNonNegative() == ay.isNonNegative()))
             q += 1;
@@ -164,12 +157,8 @@ template <> struct OpEval<arith::FloorDivSIOp> {
   static bool eval(arith::FloorDivSIOp o, EvalContext &ec) {
     return ec.runIntBin(
         *o,
-        [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
+        [](uint64_t x, uint64_t y, unsigned bw) -> CElem {
           llvm::APInt ax(bw, x), ay(bw, y);
-          if (ay.isZero() || (ax.isMinSignedValue() && ay.isAllOnes())) {
-            ec.st.setUB("signed division UB");
-            return {true, 0};
-          }
           llvm::APInt q = ax.sdiv(ay), r = ax.srem(ay);
           if (!r.isZero() && (ax.isNonNegative() != ay.isNonNegative()))
             q -= 1;
@@ -185,10 +174,6 @@ template <> struct OpEval<arith::DivUIOp> {
     return ec.runIntBin(
         *o,
         [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-          if (y == 0) {
-            ec.st.setUB("unsigned division by zero");
-            return {true, 0};
-          }
           llvm::APInt ax(bw, x), ay(bw, y);
           return {exact && !ax.urem(ay).isZero(), ax.udiv(ay).getZExtValue()};
         },
@@ -200,11 +185,7 @@ template <> struct OpEval<arith::RemUIOp> {
   static bool eval(arith::RemUIOp o, EvalContext &ec) {
     return ec.runIntBin(
         *o,
-        [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-          if (y == 0) {
-            ec.st.setUB("unsigned division by zero");
-            return {true, 0};
-          }
+        [](uint64_t x, uint64_t y, unsigned bw) -> CElem {
           return {false, llvm::APInt(bw, x).urem(llvm::APInt(bw, y)).getZExtValue()};
         },
         EvalContext::DivUBKind::Unsigned);
@@ -215,11 +196,7 @@ template <> struct OpEval<arith::CeilDivUIOp> {
   static bool eval(arith::CeilDivUIOp o, EvalContext &ec) {
     return ec.runIntBin(
         *o,
-        [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-          if (y == 0) {
-            ec.st.setUB("unsigned division by zero");
-            return {true, 0};
-          }
+        [](uint64_t x, uint64_t y, unsigned bw) -> CElem {
           llvm::APInt ax(bw, x), ay(bw, y);
           llvm::APInt q = ax.udiv(ay), r = ax.urem(ay);
           if (!r.isZero())
@@ -265,25 +242,13 @@ template <> struct OpEval<arith::ShLIOp> {
 
 template <> struct OpEval<arith::ShRSIOp> {
   static bool eval(arith::ShRSIOp o, EvalContext &ec) {
-    bool exact = o.getIsExact();
-    return ec.runIntBin(*o, [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-      if (y >= bw)
-        return {true, 0};
-      llvm::APInt ax(bw, x), r = ax.ashr(y);
-      return {exact && r.shl(y) != ax, r.getZExtValue()};
-    });
+    return evalRightShift(*o, ec, /*isSigned=*/true, o.getIsExact());
   }
 };
 
 template <> struct OpEval<arith::ShRUIOp> {
   static bool eval(arith::ShRUIOp o, EvalContext &ec) {
-    bool exact = o.getIsExact();
-    return ec.runIntBin(*o, [&](uint64_t x, uint64_t y, unsigned bw) -> CElem {
-      if (y >= bw)
-        return {true, 0};
-      llvm::APInt ax(bw, x), r = ax.lshr(y);
-      return {exact && r.shl(y) != ax, r.getZExtValue()};
-    });
+    return evalRightShift(*o, ec, /*isSigned=*/false, o.getIsExact());
   }
 };
 

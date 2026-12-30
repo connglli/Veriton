@@ -36,19 +36,6 @@ bool isSupportedEvalType(Type ty) {
   return isa<IndexType>(ety);
 }
 
-bool elemEqual(const CElem &a, const CElem &b, Type ty) {
-  if (a.poison || b.poison)
-    return a.poison && b.poison;
-  if (isa<FloatType>(ty)) {
-    llvm::APFloat fa = toAPF(a.bits, ty);
-    llvm::APFloat fb = toAPF(b.bits, ty);
-    if (fa.isNaN() && fb.isNaN())
-      return true;
-    return a.bits == b.bits;
-  }
-  return maskU(a.bits, mlirScalarBitWidth(ty)) == maskU(b.bits, mlirScalarBitWidth(ty));
-}
-
 bool elemRefines(const CElem &src, const CElem &tgt, Type ty) {
   if (src.poison)
     return true;
@@ -67,22 +54,8 @@ bool elemRefines(const CElem &src, const CElem &tgt, Type ty) {
     }
     return src.bits == tgt.bits;
   }
-  return elemEqual(src, tgt, ty);
-}
-
-std::string fmtEvalElem(const CElem &e, Type ty) {
-  if (e.poison)
-    return "poison";
-  std::ostringstream oss;
-  if (isa<FloatType>(ty)) {
-    llvm::APFloat f = toAPF(e.bits, ty);
-    llvm::SmallVector<char, 32> s;
-    f.toString(s);
-    oss << std::string(s.data(), s.size()) << " (0x" << std::hex << e.bits << ")";
-  } else {
-    oss << "0x" << std::hex << maskU(e.bits, mlirScalarBitWidth(ty));
-  }
-  return oss.str();
+  unsigned bw = mlirScalarBitWidth(ty);
+  return maskU(src.bits, bw) == maskU(tgt.bits, bw);
 }
 
 static std::optional<CElem> parseAtom(llvm::StringRef raw, Type ty) {
