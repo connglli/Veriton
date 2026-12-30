@@ -462,7 +462,8 @@ ConcreteAxisInfoOutcome runConcreteAxisInfoCheck(ModuleOp mod, llvm::StringRef f
                   hasDef = true;
                 }
               }
-              if (div > 1 && (impliedBase % static_cast<uint64_t>(div)) != 0) {
+              if (div > 1 && !isConcreteDivisibleBy(impliedBase, bw, static_cast<uint64_t>(div),
+                                                    isa<triton::PointerType>(tv.elemTy))) {
                 std::string msg;
                 llvm::raw_string_ostream os(msg);
                 os << "CONFIRMED_AXISINFO: divisibility=" << div << " violated at [" << f
@@ -473,6 +474,16 @@ ConcreteAxisInfoOutcome runConcreteAxisInfoCheck(ModuleOp mod, llvm::StringRef f
           }
         }
         if (cons > 1) {
+          bool broadcastDimUniform = false;
+          if (Operation *defOp = val.getDefiningOp()) {
+            if (isa<triton::SplatOp>(defOp)) {
+              broadcastDimUniform = true;
+            } else if (auto bc = dyn_cast<triton::BroadcastOp>(defOp)) {
+              auto srcShape = getShapeVec(bc.getSrc().getType());
+              if (d < srcShape.size() && srcShape[d] == 1)
+                broadcastDimUniform = true;
+            }
+          }
           for (size_t baseF = 0; baseF < tv.elems.size(); ++baseF) {
             int64_t baseCd =
                 static_cast<int64_t>((baseF / strides[d]) % static_cast<size_t>(dimSz));
@@ -481,7 +492,7 @@ ConcreteAxisInfoOutcome runConcreteAxisInfoCheck(ModuleOp mod, llvm::StringRef f
             int64_t groupLen = std::min<int64_t>(cons, dimSz - baseCd);
             if (groupLen <= 1)
               continue;
-            if (isFloat) {
+            if (isFloat && !broadcastDimUniform) {
               for (int64_t k = 0; k < groupLen; ++k) {
                 size_t f = baseF + static_cast<size_t>(k) * strides[d];
                 if (!tv.elems[f].poison && tv.elems[f].anyZero)

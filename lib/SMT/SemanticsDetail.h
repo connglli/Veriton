@@ -252,7 +252,7 @@ inline void eraseRegionVals(llvm::DenseMap<mlir::Value, SymVal> &env, mlir::Regi
     eraseBlockVals(env, blk);
 }
 
-inline Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK) {
+inline Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK, bool isUnsigned = false) {
   if (divK <= 1)
     return ctx.boolVal(true);
   unsigned bw = val.bvSize();
@@ -262,9 +262,14 @@ inline Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK) {
       return val.eq(ctx.bvVal(0, bw));
     return val.extract(tz - 1, 0).eq(ctx.bvVal(0, tz));
   }
-  if (bw < 64 && divK >= (1ULL << bw))
+  if (isUnsigned) {
+    if (bw < 64 && divK >= (1ULL << bw))
+      return val.eq(ctx.bvVal(0, bw));
+    return val.bvurem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw));
+  }
+  if (bw <= 64 && divK >= (1ULL << (bw - 1)))
     return val.eq(ctx.bvVal(0, bw));
-  return val.bvurem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw));
+  return val.bvsrem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw));
 }
 
 inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::DictionaryAttr attrs,
@@ -314,7 +319,8 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::Dic
         }
       }
       if (isIntOrPtr && div > 1 && (cd % cont) == 0 && !(skipScalarDiv && tv.numel() == 1)) {
-        Z3Expr ok = isDivisibleBy(ctx, tv.elems[f].val, static_cast<uint64_t>(div));
+        Z3Expr ok = isDivisibleBy(ctx, tv.elems[f].val, static_cast<uint64_t>(div),
+                                  mlir::isa<mlir::triton::PointerType>(tv.elemType));
         if (!isTargetUB)
           outConds.push_back(tv.elems[f].np.implies(ok));
         else
@@ -324,7 +330,10 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::Dic
         int64_t baseCd = cd - (cd % cons);
         size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
         if (isTargetUB && nszSignObsOut && mlir::isa<mlir::FloatType>(tv.elemType)) {
-          if (hasAnyZero(tv.elems[f]) || hasAnyZero(tv.elems[baseF]))
+          auto mayBeZeroNsz = [](const Elem &e) {
+            return hasAnyZero(e) && !e.anyZero->simplify().isFalse();
+          };
+          if (mayBeZeroNsz(tv.elems[f]) || mayBeZeroNsz(tv.elems[baseF]))
             *nszSignObsOut = true;
         }
         Z3Expr npSame = tv.elems[f].np.eq(tv.elems[baseF].np);
@@ -379,10 +388,15 @@ struct ExecContext {
     return exec.iteSymVal(c, a, b);
   }
 
+  void addApprox(llvm::StringRef tag) const {
+    if (!pathCond.isFalse())
+      st.addApprox(tag);
+  }
+
   bool execRegionCFG(mlir::Region &region, mlir::Block *entry,
                      llvm::DenseMap<mlir::Value, SymVal> initEnv, const Z3Expr &pc,
                      std::vector<SymVal> &outRets) const {
-    if (region.hasOneBlock())
+    if (!regionUsesCFG(region))
       return exec.execBlockOps(*entry, initEnv, pc, outRets, recorded);
     return exec.execCFG(entry, std::move(initEnv), pc, outRets, recorded);
   }
@@ -399,7 +413,7 @@ struct ExecContext {
   void checkFMF(mlir::Operation &op, mlir::arith::FastMathFlags fmf, Z3Expr &np,
                 const Exprs &...vals) const {
     if (hasApproxFastMathFlags(fmf))
-      st.addApprox("fastmath(" + op.getName().getStringRef().str() + ")");
+      addApprox("fastmath(" + op.getName().getStringRef().str() + ")");
     checkFMFValues(fmf, np, vals...);
   }
 
@@ -437,15 +451,15 @@ struct ExecContext {
     const auto &b = std::get<TensorVal>(env[op.getOperand(1)]);
     bool hasNsz = mlir::arith::bitEnumContainsAny(fmf, mlir::arith::FastMathFlags::nsz);
     if (kind == FPBinKind::Div && hasNsz)
-      st.addApprox("fastmath_nsz_sign_observable");
+      addApprox("fastmath_nsz_sign_observable");
     auto computeAZ = [&](const Elem &ea, const Elem &eb,
                          const Z3Expr &resIsZero) -> std::optional<Z3Expr> {
       bool aHasAZ = ea.anyZero && !ea.anyZero->isFalse();
       bool bHasAZ = eb.anyZero && !eb.anyZero->isFalse();
       if (kind == FPBinKind::Div && bHasAZ)
-        st.addApprox("fastmath_nsz_sign_observable");
+        addApprox("fastmath_nsz_sign_observable");
       if ((kind == FPBinKind::AddSub || kind == FPBinKind::Rem) && !hasNsz && (aHasAZ || bHasAZ))
-        st.addApprox("fastmath_nsz_sign_observable");
+        addApprox("fastmath_nsz_sign_observable");
       if (hasNsz)
         return resIsZero;
       if (kind == FPBinKind::Mul && (aHasAZ || bHasAZ))
@@ -540,7 +554,7 @@ struct ExecContext {
 inline void noteAnyZeroApprox(ExecContext &ec, llvm::ArrayRef<Elem> elems) {
   for (const auto &e : elems) {
     if (hasAnyZero(e)) {
-      ec.st.addApprox("fastmath_nsz_sign_observable");
+      ec.addApprox("fastmath_nsz_sign_observable");
       return;
     }
   }
@@ -574,7 +588,7 @@ inline bool bitcastOpToSMT(mlir::Operation &op, ExecContext &ec) {
   }
   auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
     if (hasAnyZero(e))
-      ec.st.addApprox("fastmath_nsz_sign_observable");
+      ec.addApprox("fastmath_nsz_sign_observable");
     Z3Expr bv = elemToBV(ctx, e);
     if (dstSortOpt->isFP())
       return Elem{ctx.fpFromBV(bv, *dstSortOpt), e.np, bv, std::nullopt};

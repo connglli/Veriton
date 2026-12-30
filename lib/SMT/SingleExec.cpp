@@ -83,6 +83,15 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   }
 
   auto argTys = fi.getArgumentTypes();
+  for (const auto &[idx, _] : opts.pinnedArgs) {
+    if (idx >= argTys.size()) {
+      res.outcome = ExecOutcome::Error;
+      res.reason = "--arg index " + std::to_string(idx) + " out of range (function has " +
+                   std::to_string(argTys.size()) + " arguments)";
+      res.elapsedSec = elapsed();
+      return res;
+    }
+  }
   bool hasPinnedPtrArg = false;
   for (unsigned i = 0; i < argTys.size(); ++i)
     if (opts.pinnedArgs.count(i) && isa<triton::PointerType>(getElemType(argTys[i])))
@@ -163,6 +172,7 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     res.elapsedSec = elapsed();
     return res;
   }
+  res.hitUnrollBound = !st.hitUnrollBound.isFalse();
 
   ReusableSolver reusable(ctx, opts.timeoutMs);
   Z3Solver &solver = reusable.solver();
@@ -192,8 +202,8 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     Z3_lbool rUB = solver.check();
     if (rUB == Z3_L_TRUE) {
       res.ubReachable = true;
-      res.ubCounterexample =
-          extractSingleExecModel(solver.model(), shared, usedGrid, symArgs, rets, opts.cexFull);
+      res.ubCounterexample = extractSingleExecModel(solver.model(), shared, usedGrid, symArgs, rets,
+                                                    opts.cexFull, /*includeRets=*/false);
     }
     if (rUB == Z3_L_UNDEF) {
       res.outcome = ExecOutcome::Unknown;
@@ -220,6 +230,10 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
         const auto &bd = std::get<BufferDescVal>(rv);
         poisonConds.push_back(bd.base.np.lnot());
         poisonConds.push_back(bd.numRecords.np.lnot());
+      } else if (std::holds_alternative<MemDescVal>(rv)) {
+        const auto &md = std::get<MemDescVal>(rv);
+        if (md.np)
+          poisonConds.push_back(md.np->lnot());
       }
     }
     Z3Expr anyPoison = ctx.mkOr(poisonConds);
@@ -259,13 +273,18 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     }
   } else if (!res.definedReachable && !res.ubReachable) {
     res.outcome = ExecOutcome::Unknown;
-    res.reason = "No terminating path within --unroll=" + std::to_string(opts.maxUnroll);
+    if (st.hitUnrollBound.isFalse())
+      res.reason =
+          "Preconditions are unsatisfiable (no valid inputs satisfy --arg and parameter hints)";
+    else
+      res.reason = "No terminating path within --unroll=" + std::to_string(opts.maxUnroll);
   } else if (res.ubReachable) {
     res.outcome = ExecOutcome::UBReachable;
     res.reason = "Defined executions exist, but UB is reachable on some inputs";
   } else {
     res.outcome = ExecOutcome::DefinedAndUBFree;
-    res.reason = "Function is UB-free (within unroll bound)";
+    res.reason =
+        res.hitUnrollBound ? "Function is UB-free (within unroll bound)" : "Function is UB-free";
   }
   res.elapsedSec = elapsed();
   return res;

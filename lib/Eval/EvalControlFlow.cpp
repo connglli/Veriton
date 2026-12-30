@@ -319,7 +319,8 @@ void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState 
     ptrStride = mlirScalarByteWidth(pt.getPointeeType());
   if (tv.shape.empty()) {
     if (isIntOrPtr && !divVec.empty() && divVec[0] > 1 && !tv.elems[0].poison) {
-      if ((maskU(tv.elems[0].bits, bw) % static_cast<uint64_t>(divVec[0])) != 0)
+      if (!isConcreteDivisibleBy(tv.elems[0].bits, bw, static_cast<uint64_t>(divVec[0]),
+                                 isa<triton::PointerType>(tv.elemTy)))
         st.setUB(prefix + "tt.divisibility violated");
     }
     return;
@@ -344,7 +345,8 @@ void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState 
         }
       }
       if (isIntOrPtr && div > 1 && (cd % cont) == 0 && !tv.elems[f].poison) {
-        if ((maskU(tv.elems[f].bits, bw) % static_cast<uint64_t>(div)) != 0)
+        if (!isConcreteDivisibleBy(tv.elems[f].bits, bw, static_cast<uint64_t>(div),
+                                   isa<triton::PointerType>(tv.elemTy)))
           st.setUB(prefix + "tt.divisibility violated");
       }
       if (cons > 1 && (cd % cons) != 0) {

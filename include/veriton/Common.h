@@ -162,8 +162,15 @@ llvm::StringRef getDirectCalleeName(mlir::Operation *op);
 // Collects all private functions called via tt.call / func.call in `mod`.
 llvm::SmallPtrSet<mlir::Operation *, 16> collectCalledPrivateFuncs(mlir::ModuleOp mod);
 
+// Returns true if `r` has multiple blocks or its single block ends with a
+// branching terminator (e.g., a single-block cf.br / cf.cond_br self-loop).
+inline bool regionUsesCFG(mlir::Region &r) {
+  return !r.empty() &&
+         (!r.hasOneBlock() || (!r.front().empty() && r.front().back().getNumSuccessors() > 0));
+}
+
 // RAII guard that snapshots and restores original argument attributes for all
-// defined FunctionOpInterface ops in `mod` (around ModuleAxisInfoAnalysis).
+// FunctionOpInterface ops (including external callees) in `mod`.
 class ScopedArgAttrGuard {
 public:
   explicit ScopedArgAttrGuard(mlir::ModuleOp mod);
@@ -177,8 +184,8 @@ private:
   llvm::DenseMap<mlir::Operation *, std::vector<mlir::DictionaryAttr>> saved_;
 };
 
-// Safely extracts 64-bit signed hint values from IntegerAttr, DenseIntElementsAttr,
-// or DenseI32ArrayAttr without asserting on non-signless, wide, or non-int attrs.
+// Safely extracts 64-bit signed hint values from IntegerAttr or DenseIntElementsAttr
+// (matching Triton's AxisInfo::initDimVectorFromHint).
 llvm::SmallVector<int64_t, 4> parseHintIntVec(mlir::Attribute attr);
 
 // Validates that all tt.divisibility/tt.contiguity/tt.constancy attributes and calls

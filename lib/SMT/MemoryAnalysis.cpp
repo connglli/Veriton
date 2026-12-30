@@ -206,7 +206,7 @@ static void analyzeFuncHints(FunctionOpInterface fi, MemAnalysisState &st, __uin
 
 static void analyzeFuncOps(Operation *fn, unsigned maxUnroll, MemAnalysisState &st,
                            __uint128_t &fnDisp) {
-  bool multiBlockFn = (fn->getNumRegions() > 0 && !fn->getRegion(0).hasOneBlock());
+  bool multiBlockFn = (fn->getNumRegions() > 0 && regionUsesCFG(fn->getRegion(0)));
 
   fn->walk([&](Operation *op) {
     if (auto o = dyn_cast<triton::LoadOp>(op)) {
@@ -274,7 +274,7 @@ static void analyzeFuncOps(Operation *fn, unsigned maxUnroll, MemAnalysisState &
             } else if (isa<scf::IfOp>(p)) {
               continue;
             } else if (auto er = dyn_cast<scf::ExecuteRegionOp>(p)) {
-              if (!er.getRegion().hasOneBlock()) {
+              if (regionUsesCFG(er.getRegion())) {
                 st.ptrEscapes = true;
                 break;
               }

@@ -693,22 +693,55 @@ llvm::StringRef getDirectCalleeName(Operation *op) {
 }
 
 llvm::SmallPtrSet<Operation *, 16> collectCalledPrivateFuncs(ModuleOp mod) {
-  llvm::SmallPtrSet<Operation *, 16> calledPrivate;
-  mod.walk([&](Operation *op) {
-    llvm::StringRef calleeName = getDirectCalleeName(op);
-    if (!calleeName.empty()) {
-      if (auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName))
-        if (callee.isPrivate())
-          calledPrivate.insert(callee.getOperation());
+  llvm::DenseMap<Operation *, llvm::SmallVector<Operation *, 4>> calleesOf;
+  llvm::SmallPtrSet<Operation *, 16> hasCaller;
+  llvm::SmallVector<Operation *, 16> definedFuncs;
+  for (Operation &topOp : mod.getBody()->getOperations()) {
+    auto fi = dyn_cast<FunctionOpInterface>(topOp);
+    if (!fi || fi.isExternal())
+      continue;
+    definedFuncs.push_back(&topOp);
+    topOp.walk([&](Operation *op) {
+      llvm::StringRef calleeName = getDirectCalleeName(op);
+      if (calleeName.empty())
+        return;
+      if (auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName)) {
+        if (!callee.isExternal()) {
+          calleesOf[&topOp].push_back(callee.getOperation());
+          hasCaller.insert(callee.getOperation());
+        }
+      }
+    });
+  }
+  // Seed reachability from public defined functions and uncalled private roots so
+  // mutually-recursive private cycles with no external entry are never all skipped.
+  llvm::SmallVector<Operation *, 16> worklist;
+  llvm::SmallPtrSet<Operation *, 16> reachable;
+  for (Operation *fn : definedFuncs) {
+    auto fi = cast<FunctionOpInterface>(fn);
+    if (!fi.isPrivate() || !hasCaller.contains(fn)) {
+      if (reachable.insert(fn).second)
+        worklist.push_back(fn);
     }
-  });
+  }
+  llvm::SmallPtrSet<Operation *, 16> calledPrivate;
+  while (!worklist.empty()) {
+    Operation *cur = worklist.pop_back_val();
+    for (Operation *dst : calleesOf.lookup(cur)) {
+      auto dstFI = cast<FunctionOpInterface>(dst);
+      if (dstFI.isPrivate())
+        calledPrivate.insert(dst);
+      if (reachable.insert(dst).second)
+        worklist.push_back(dst);
+    }
+  }
   return calledPrivate;
 }
 
 ScopedArgAttrGuard::ScopedArgAttrGuard(ModuleOp mod) {
   for (Operation &topOp : mod.getBody()->getOperations()) {
     auto fi = dyn_cast<FunctionOpInterface>(topOp);
-    if (!fi || fi.isExternal())
+    if (!fi)
       continue;
     std::vector<DictionaryAttr> attrs;
     attrs.reserve(fi.getNumArguments());
@@ -759,9 +792,6 @@ llvm::SmallVector<int64_t, 4> parseHintIntVec(Attribute attr) {
     bool isUnsigned = isUnsignedInt(da.getElementType());
     for (const llvm::APInt &ap : da.getValues<llvm::APInt>())
       out.push_back(apIntToSafeI64(ap, isUnsigned).value_or(0));
-  } else if (auto arr = dyn_cast<DenseI32ArrayAttr>(attr)) {
-    for (int32_t v : arr.asArrayRef())
-      out.push_back(v);
   }
   return out;
 }

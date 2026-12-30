@@ -48,6 +48,28 @@ static bool containsBoolOpTerm(Z3_context ctx, Z3_ast root, Z3_ast needle, Z3_de
   return false;
 }
 
+static bool isNotOf(Z3_context ctx, Z3_ast maybeNot, Z3_ast target) {
+  if (Z3_get_ast_kind(ctx, maybeNot) != Z3_APP_AST)
+    return false;
+  Z3_app app = Z3_to_app(ctx, maybeNot);
+  return Z3_get_decl_kind(ctx, Z3_get_app_decl(ctx, app)) == Z3_OP_NOT &&
+         Z3_get_app_arg(ctx, app, 0) == target;
+}
+
+static bool isContradictoryAnd(Z3_context ctx, Z3_ast lhs, Z3_ast rhs) {
+  if (Z3_get_ast_kind(ctx, rhs) != Z3_APP_AST)
+    return false;
+  Z3_app app = Z3_to_app(ctx, rhs);
+  if (Z3_get_decl_kind(ctx, Z3_get_app_decl(ctx, app)) != Z3_OP_NOT)
+    return false;
+  Z3_ast inner = Z3_get_app_arg(ctx, app, 0);
+  if (inner == lhs)
+    return true;
+  if (containsBoolOpTerm(ctx, lhs, inner, Z3_OP_AND))
+    return true;
+  return containsBoolOpTerm(ctx, inner, lhs, Z3_OP_OR);
+}
+
 Z3Expr Z3Expr::land(const Z3Expr &o) const {
   if (ast_ == o.ast_)
     return *this;
@@ -57,6 +79,8 @@ Z3Expr Z3Expr::land(const Z3Expr &o) const {
     return o;
   if (o.isTrue())
     return *this;
+  if (isContradictoryAnd(ctx_, ast_, o.ast_) || isContradictoryAnd(ctx_, o.ast_, ast_))
+    return Z3Expr(ctx_, Z3_mk_false(ctx_));
   if (containsBoolOpTerm(ctx_, ast_, o.ast_, Z3_OP_AND))
     return *this;
   if (containsBoolOpTerm(ctx_, o.ast_, ast_, Z3_OP_AND))
@@ -74,6 +98,8 @@ Z3Expr Z3Expr::lor(const Z3Expr &o) const {
     return o;
   if (o.isFalse())
     return *this;
+  if (isNotOf(ctx_, ast_, o.ast_) || isNotOf(ctx_, o.ast_, ast_))
+    return Z3Expr(ctx_, Z3_mk_true(ctx_));
   if (containsBoolOpTerm(ctx_, ast_, o.ast_, Z3_OP_OR))
     return *this;
   if (containsBoolOpTerm(ctx_, o.ast_, ast_, Z3_OP_OR))

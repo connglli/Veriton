@@ -7,6 +7,7 @@
 
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
@@ -121,12 +122,19 @@ int main(int argc, char **argv) {
   bool anyFail = false;
   bool anyErr = false;
   for (const auto &[name, fn] : funcs) {
-    auto r = veriton::executeFunction(fn, opts);
+    veriton::ExecOptions fnOpts = opts;
+    if (funcs.size() > 1) {
+      unsigned arity = cast<FunctionOpInterface>(fn).getNumArguments();
+      std::erase_if(fnOpts.pinnedArgs, [arity](const auto &kv) { return kv.first >= arity; });
+    }
+    auto r = veriton::executeFunction(fn, fnOpts);
     llvm::outs() << "----------------------------------------\n";
     llvm::outs() << "Function: @" << name << " (" << llvm::format("%.2f", r.elapsedSec) << "s)\n";
     switch (r.outcome) {
     case veriton::ExecOutcome::DefinedAndUBFree:
-      llvm::outs() << "Status: UB-free (defined executions exist)\n";
+      llvm::outs() << (r.hitUnrollBound
+                           ? "Status: UB-free (defined executions exist, within unroll bound)\n"
+                           : "Status: UB-free (defined executions exist)\n");
       printModel("Sample defined execution", r.definedExample);
       break;
     case veriton::ExecOutcome::UBReachable:

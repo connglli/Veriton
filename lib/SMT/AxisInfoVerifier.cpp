@@ -178,8 +178,10 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
               if (cont > 1 && k > 0 && !hasDef.isFalse() && !tv.elems[f].np.isFalse())
                 viols.push_back(hasDef.land(tv.elems[f].np).land(impliedBase.ne(firstBase)));
               if (div > 1 && !tv.elems[f].np.isFalse())
-                viols.push_back(tv.elems[f].np.land(
-                    isDivisibleBy(ctx, impliedBase, static_cast<uint64_t>(div)).lnot()));
+                viols.push_back(
+                    tv.elems[f].np.land(isDivisibleBy(ctx, impliedBase, static_cast<uint64_t>(div),
+                                                      isa<triton::PointerType>(tv.elemType))
+                                            .lnot()));
               if (cont > 1)
                 updateFirstDefined(ctx, k, impliedBase, tv.elems[f].np, firstBase, hasDef);
             }
@@ -187,6 +189,16 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         }
 
         if (cons > 1) {
+          bool broadcastDimUniform = false;
+          if (Operation *defOp = val.getDefiningOp()) {
+            if (isa<triton::SplatOp>(defOp)) {
+              broadcastDimUniform = true;
+            } else if (auto bc = dyn_cast<triton::BroadcastOp>(defOp)) {
+              auto srcShape = getShapeVec(bc.getSrc().getType());
+              if (d < srcShape.size() && srcShape[d] == 1)
+                broadcastDimUniform = true;
+            }
+          }
           forEachAxisGroup(tv.numel(), strides[d], dimSz, cons, [&](size_t baseF, int64_t gLen) {
             if (gLen <= 1)
               return;
@@ -194,7 +206,8 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
             Z3Expr firstVal = laneConstancyBits(baseF);
             for (int64_t k = 0; k < gLen; ++k) {
               size_t f = baseF + static_cast<size_t>(k) * strides[d];
-              if (isFloat && !tv.elems[f].np.isFalse() && hasAnyZero(tv.elems[f]))
+              if (isFloat && !broadcastDimUniform && !tv.elems[f].np.isFalse() &&
+                  hasAnyZero(tv.elems[f]) && !tv.elems[f].anyZero->simplify().isFalse())
                 nszSignObs = true;
               Z3Expr curVal = laneConstancyBits(f);
               if (k > 0 && !hasDef.isFalse() && !tv.elems[f].np.isFalse())

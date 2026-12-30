@@ -122,7 +122,7 @@ template <> struct OpSMT<triton::ClampFOp> {
         xt.elems, lot.elems, hit.elems, false,
         [&](const Elem &ex, const Elem &elo, const Elem &ehi) {
           if (hasAnyZero(ex) || hasAnyZero(elo) || hasAnyZero(ehi))
-            ec.st.addApprox("fastmath_nsz_sign_observable");
+            ec.addApprox("fastmath_nsz_sign_observable");
           Z3Expr vx = isE4 ? fp8E4M3FNToF16(ctx, ex.val) : ex.val;
           Z3Expr vlo = isE4 ? fp8E4M3FNToF16(ctx, elo.val) : elo.val;
           Z3Expr vhi = isE4 ? fp8E4M3FNToF16(ctx, ehi.val) : ehi.val;
@@ -226,7 +226,7 @@ template <> struct OpSMT<triton::ExternElementwiseOp> {
       for (const auto *tv : srcs) {
         const Elem &e = (tv->numel() == 1) ? tv->elems[0] : tv->elems[i];
         if (isa<FloatType>(tv->elemType) && hasAnyZero(e))
-          ec.st.addApprox("fastmath_nsz_sign_observable");
+          ec.addApprox("fastmath_nsz_sign_observable");
         Z3Expr argVal = e.val;
         if (isFP8E4M3FN(tv->elemType))
           argVal = ctx.ite(fp8E4M3FNIsNaN(ctx, argVal), ctx.bvVal(0x7F, 8), argVal);

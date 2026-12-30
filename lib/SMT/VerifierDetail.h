@@ -309,13 +309,16 @@ inline void appendArgsToModel(const Z3Model &m, const std::vector<SymVal> &symAr
 inline std::map<std::string, std::string>
 extractSingleExecModel(const Z3Model &m, const SharedEnv &shared,
                        const std::array<bool, 3> &usedGrid, const std::vector<SymVal> &symArgs,
-                       const std::vector<SymVal> &rets, bool fullTensors = false) {
+                       const std::vector<SymVal> &rets, bool fullTensors = false,
+                       bool includeRets = true) {
   std::map<std::string, std::string> out;
   appendUsedGridToModel(m, shared, usedGrid, out);
   appendArgsToModel(m, symArgs, out, fullTensors);
-  for (size_t i = 0; i < rets.size(); ++i)
-    if (auto s = fmtSymVal(m, rets[i], /*preserveNaNBits=*/false, fullTensors))
-      out["ret_" + std::to_string(i)] = std::move(*s);
+  if (includeRets) {
+    for (size_t i = 0; i < rets.size(); ++i)
+      if (auto s = fmtSymVal(m, rets[i], /*preserveNaNBits=*/false, fullTensors))
+        out["ret_" + std::to_string(i)] = std::move(*s);
+  }
   return out;
 }
 

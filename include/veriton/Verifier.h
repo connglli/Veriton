@@ -80,6 +80,7 @@ struct ExecResult {
   bool definedReachable = false;
   bool ubReachable = false;
   bool poisonReturnReachable = false;
+  bool hitUnrollBound = false;
   std::string reason;
   std::map<std::string, std::string> definedExample;
   std::map<std::string, std::string> ubCounterexample;

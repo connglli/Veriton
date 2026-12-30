@@ -49,7 +49,7 @@ static bool passThroughLayoutToSMT(Operation &op, ExecContext &ec) {
   const auto &in = ec.env[op.getOperand(0)];
   if (std::holds_alternative<TensorVal>(in)) {
     const auto &a = std::get<TensorVal>(in);
-    ec.setRes(op, 0, TensorVal{getShapeVec(outTy), a.elemType, a.elems});
+    ec.setRes(op, 0, TensorVal{getShapeVec(outTy), getElemType(outTy), a.elems});
   } else {
     ec.setRes(op, 0, in);
   }
@@ -403,12 +403,14 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     if (!idxA || !idxB || !idxD)
       return false;
 
-    if (o.getTwoCtas())
-      ec.st.addApprox("tc_gen5_mma_two_ctas");
-    if (o.getMulticast())
-      ec.st.addApprox("tc_gen5_mma_multicast");
-    if (o.getIsAsync() || !o.getBarriers().empty())
-      ec.st.addApprox("tc_gen5_mma_async");
+    if (!active.isFalse()) {
+      if (o.getTwoCtas())
+        ec.st.addApprox("tc_gen5_mma_two_ctas");
+      if (o.getMulticast())
+        ec.st.addApprox("tc_gen5_mma_multicast");
+      if (o.getIsAsync() || !o.getBarriers().empty())
+        ec.st.addApprox("tc_gen5_mma_async");
+    }
 
     auto elemsA = ec.st.mem.readBuffer(mdA.bufId, *idxA, active, ec.st.ub, &mdA);
     auto elemsB = ec.st.mem.readBuffer(mdB.bufId, *idxB, active, ec.st.ub, &mdB);
@@ -421,7 +423,7 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
       tyA = mdA.elemType;
     if (!tyB)
       tyB = mdB.elemType;
-    if (tyA.isF32() || tyB.isF32())
+    if (!active.isFalse() && (tyA.isF32() || tyB.isF32()))
       ec.st.addApprox("tc_gen5_mma_tf32");
     bool isFP = isa<FloatType>(mdD.elemType);
     if (isFP8E4M3FN(mdD.elemType)) {
@@ -458,7 +460,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
         }
 
     if (!(aUniformRows && bUniformCols) && M * N * K > 2048) {
-      ec.st.addApprox("tc_gen5_mma_large");
+      if (!active.isFalse())
+        ec.st.addApprox("tc_gen5_mma_large");
       if (o.getToken())
         ec.setVal(o.getToken(), AsyncTokenVal{});
       return true;

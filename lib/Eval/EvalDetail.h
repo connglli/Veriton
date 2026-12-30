@@ -7,6 +7,7 @@
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/APInt.h"
 
+#include <bit>
 #include <cmath>
 #include <optional>
 #include <vector>
@@ -16,6 +17,26 @@ namespace veriton {
 inline uint64_t maskU(uint64_t v, unsigned bw) { return maskBits(v, bw); }
 
 inline int64_t toS(uint64_t v, unsigned bw) { return sextBits(v, bw); }
+
+inline bool isConcreteDivisibleBy(uint64_t bits, unsigned bw, uint64_t divK, bool isUnsigned) {
+  if (divK <= 1)
+    return true;
+  uint64_t u = maskU(bits, bw);
+  if ((divK & (divK - 1)) == 0) {
+    unsigned tz = static_cast<unsigned>(std::countr_zero(divK));
+    if (tz >= bw)
+      return u == 0;
+    return (u & ((1ULL << tz) - 1)) == 0;
+  }
+  if (isUnsigned) {
+    if (bw < 64 && divK >= (1ULL << bw))
+      return u == 0;
+    return (u % divK) == 0;
+  }
+  if (bw <= 64 && divK >= (1ULL << (bw - 1)))
+    return u == 0;
+  return (toS(u, bw) % static_cast<int64_t>(divK)) == 0;
+}
 
 inline llvm::APFloat::roundingMode
 toAPFloatRoundingMode(std::optional<mlir::arith::RoundingMode> rmode) {

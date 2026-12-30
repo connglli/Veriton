@@ -41,13 +41,13 @@ static bool unaryMathUFToSMT(Operation &op, ExecContext &ec, arith::FastMathFlag
   }
   bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
   if (hasNsz && isa<math::RsqrtOp>(op))
-    ec.st.addApprox("fastmath_nsz_sign_observable");
+    ec.addApprox("fastmath_nsz_sign_observable");
   bool inE4 = isFP8E4M3FN(a.elemType);
   bool outE4 = isFP8E4M3FN(dstEt);
   auto uf = ec.st.shared().getUF(op.getName().getStringRef().str(), {*sIn}, *sOut);
   auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
     if (hasAnyZero(e))
-      ec.st.addApprox("fastmath_nsz_sign_observable");
+      ec.addApprox("fastmath_nsz_sign_observable");
     Z3Expr arg = inE4 ? ctx.ite(fp8E4M3FNIsNaN(ctx, e.val), ctx.bvVal(0x7F, 8), e.val) : e.val;
     Z3Expr r = ctx.mkApp(uf, {arg});
     if (outE4)
@@ -138,7 +138,7 @@ template <> struct OpSMT<math::FmaOp> {
           Z3Expr np = ea.np.land(eb.np).land(ecv.np);
           ec.checkFMF(*o, fmf, np, fa, fb, fc, resFP);
           if (!hasNsz && (hasAnyZero(ea) || hasAnyZero(eb) || hasAnyZero(ecv)))
-            ec.st.addApprox("fastmath_nsz_sign_observable");
+            ec.addApprox("fastmath_nsz_sign_observable");
           std::optional<Z3Expr> az =
               hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero()) : std::nullopt;
           return Elem{r, np, std::nullopt, az};
@@ -190,7 +190,7 @@ template <> struct OpSMT<math::CopySignOp> {
     if (isFP8E4M3FN(a.elemType)) {
       auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
         if (hasNsz || hasAnyZero(eb))
-          ec.st.addApprox("fastmath_nsz_sign_observable");
+          ec.addApprox("fastmath_nsz_sign_observable");
         Z3Expr r = eb.val.extract(7, 7).concat(ea.val.extract(6, 0));
         Z3Expr np = ea.np.land(eb.np);
         ec.checkFMF(*o, fmf, np, fp8E4M3FNToF16(ctx, ea.val), fp8E4M3FNToF16(ctx, eb.val),
@@ -204,7 +204,7 @@ template <> struct OpSMT<math::CopySignOp> {
     }
     auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
       if (hasNsz || hasAnyZero(eb))
-        ec.st.addApprox("fastmath_nsz_sign_observable");
+        ec.addApprox("fastmath_nsz_sign_observable");
       Z3Expr bNeg = eb.rawBits
                         ? eb.rawBits->extract(eb.rawBits->bvSize() - 1, eb.rawBits->bvSize() - 1)
                               .eq(ctx.bvVal(1, 1))

@@ -76,7 +76,7 @@ public:
       hitUnrollBound = live.isTrue() ? shared_.ctx.boolVal(true) : hitUnrollBound.lor(live);
   }
   Z3Expr guardActive(const Z3Expr &active) const {
-    if (active.isFalse() || hitUnrollBound.isTrue())
+    if (active.isFalse() || hitUnrollBound.isTrue() || active.raw() == hitUnrollBound.raw())
       return shared_.ctx.boolVal(false);
     return hitUnrollBound.isFalse() ? active : active.land(hitUnrollBound.lnot());
   }

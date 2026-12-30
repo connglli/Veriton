@@ -149,7 +149,8 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
         break;
       }
       Z3Expr newNp = (rmwOp == triton::RMWOp::XCHG) ? ev.np : old.np.land(ev.np);
-      if (isFP && rmwOp != triton::RMWOp::XCHG && (hasAnyZero(old) || hasAnyZero(ev)))
+      if (isFP && rmwOp != triton::RMWOp::XCHG && !active.isFalse() &&
+          (hasAnyZero(old) || hasAnyZero(ev)))
         ec.st.addApprox("fastmath_nsz_sign_observable");
       std::optional<Z3Expr> newRB = (rmwOp == triton::RMWOp::XCHG) ? ev.rawBits : std::nullopt;
       std::optional<Z3Expr> newAZ = (rmwOp == triton::RMWOp::XCHG) ? ev.anyZero : std::nullopt;
@@ -193,7 +194,7 @@ template <> struct OpSMT<triton::AtomicCASOp> {
       Elem old = ec.st.loadBytes(ep.val, nbytes, ety, ec.pathCond);
       ec.st.addUB(ec.pathCond.land(old.np.lnot()));
       if (isa<FloatType>(ety) && (hasAnyZero(old) || hasAnyZero(ecmp)))
-        ec.st.addApprox("fastmath_nsz_sign_observable");
+        ec.addApprox("fastmath_nsz_sign_observable");
       Z3Expr doSwap = elemToBV(ctx, old).eq(elemToBV(ctx, ecmp));
       // Per Triton's AtomicCASOp spec, non-matching lanes write back `old`, so
       // write permission is checked unconditionally on active lanes.

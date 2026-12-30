@@ -63,11 +63,11 @@ template <> struct OpSMT<triton::DotOp> {
     // Per Triton's DotOp spec, inputPrecision only applies to f32 inputs.
     if (o.getInputPrecision() != triton::InputPrecision::IEEE &&
         (a.elemType.isF32() || b.elemType.isF32()))
-      ec.st.addApprox("dot_non_ieee");
+      ec.addApprox("dot_non_ieee");
     if (o.getMaxNumImpreciseAcc() > 0 &&
         (isFP8E4M3FN(a.elemType) || isa<Float8E5M2Type>(a.elemType) || isFP8E4M3FN(b.elemType) ||
          isa<Float8E5M2Type>(b.elemType)))
-      ec.st.addApprox("dot_imprecise_acc");
+      ec.addApprox("dot_imprecise_acc");
     DotDims dims;
     if (!validateDotOp(*o, dims, ec.st.errorMsg))
       return false;

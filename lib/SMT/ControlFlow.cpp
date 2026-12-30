@@ -42,7 +42,7 @@ bool SymbolicExecutor::execFunction(Operation *funcOp, const std::vector<SymVal>
     if (recorded)
       recorded->push_back(RecordedVal{entry.getArgument(i), argVals[i], entryTrue});
   }
-  if (body.hasOneBlock())
+  if (!regionUsesCFG(body))
     return execBlockOps(entry, env, entryTrue, outRets, recorded);
   return execCFG(&entry, std::move(env), entryTrue, outRets, recorded);
 }
@@ -435,6 +435,10 @@ template <> struct OpSMT<scf::WhileOp> {
       }
       auto snap1 = ec.st.snapshot();
       Z3Expr afterPath = ec.st.guardActive(ec.pathCond.land(stepCond));
+      if (afterPath.isFalse()) {
+        alive = stepCond;
+        break;
+      }
       bindBlockArgs(ec.env, ec.recorded, afterBlk, 0, yielded, afterPath);
       std::vector<SymVal> nextArgs;
       if (!ec.execBlock(afterBlk, ec.env, afterPath, nextArgs, ec.recorded)) {
@@ -504,7 +508,7 @@ static bool callOpToSMT(Operation &op, StringRef calleeName, ValueRange operands
                                   /*isTargetUB=*/true, /*skipScalarDiv=*/false, hintUBs,
                                   &nszSignObs);
         if (nszSignObs)
-          ec.st.addApprox("fastmath_nsz_sign_observable");
+          ec.addApprox("fastmath_nsz_sign_observable");
         for (const auto &u : hintUBs)
           ec.st.addUB(ec.pathCond.land(u));
       }
