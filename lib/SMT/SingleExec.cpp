@@ -65,32 +65,6 @@ static std::optional<std::vector<PinnedAtom>> parsePinnedTensor(Z3Ctx &ctx, llvm
   return out;
 }
 
-static std::map<std::string, std::string>
-extractSingleExecModel(const Z3Model &m, const SharedEnv &shared,
-                       const std::array<bool, 3> &usedGrid, const std::vector<SymVal> &symArgs,
-                       const std::vector<SymVal> &rets, bool fullTensors = false) {
-  std::map<std::string, std::string> out;
-  appendUsedGridToModel(m, shared, usedGrid, out);
-  for (size_t i = 0; i < symArgs.size(); ++i) {
-    if (std::holds_alternative<TensorVal>(symArgs[i]))
-      out["%arg" + std::to_string(i)] =
-          fmtTV(m, std::get<TensorVal>(symArgs[i]), true, fullTensors);
-    else if (std::holds_alternative<TensorDescVal>(symArgs[i]))
-      out["%arg" + std::to_string(i)] = fmtTD(m, std::get<TensorDescVal>(symArgs[i]));
-    else if (std::holds_alternative<BufferDescVal>(symArgs[i]))
-      out["%arg" + std::to_string(i)] = fmtBD(m, std::get<BufferDescVal>(symArgs[i]));
-  }
-  for (size_t i = 0; i < rets.size(); ++i) {
-    if (std::holds_alternative<TensorVal>(rets[i]))
-      out["ret_" + std::to_string(i)] = fmtTV(m, std::get<TensorVal>(rets[i]), false, fullTensors);
-    else if (std::holds_alternative<TensorDescVal>(rets[i]))
-      out["ret_" + std::to_string(i)] = fmtTD(m, std::get<TensorDescVal>(rets[i]));
-    else if (std::holds_alternative<BufferDescVal>(rets[i]))
-      out["ret_" + std::to_string(i)] = fmtBD(m, std::get<BufferDescVal>(rets[i]));
-  }
-  return out;
-}
-
 } // namespace
 
 ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
@@ -174,7 +148,7 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
     symArgs.push_back(std::move(*v));
   }
 
-  SymState st(shared, opts.maxUnroll, "exec");
+  SymState st(shared, opts.maxUnroll);
   std::vector<SymVal> rets;
   if (!SymbolicExecutor(st).execFunction(funcOp, symArgs, rets)) {
     res.outcome = ExecOutcome::Error;
@@ -185,26 +159,14 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
 
   if (!st.approxs.empty()) {
     res.outcome = ExecOutcome::Unknown;
-    res.reason = "Approximations used:";
-    for (const auto &a : st.approxs)
-      res.reason += " " + a;
+    res.reason = formatApproxReason({&st.approxs});
     res.elapsedSec = elapsed();
     return res;
   }
 
-  Z3Solver solver(ctx, opts.timeoutMs);
-  bool solverDirty = false;
-  auto prepareSolver = [&]() {
-    if (solverDirty)
-      solver.reset();
-    solver.setTimeout(opts.timeoutMs);
-    for (const auto &p : preconds)
-      if (!p.isTrue())
-        solver.add(p);
-    if (!st.hitUnrollBound.isFalse())
-      solver.add(st.hitUnrollBound.lnot());
-    solverDirty = true;
-  };
+  ReusableSolver reusable(ctx, opts.timeoutMs);
+  Z3Solver &solver = reusable.solver();
+  auto prepareSolver = [&]() { reusable.prepare(preconds, {&st.hitUnrollBound}); };
 
   if (!st.ub.isTrue()) {
     prepareSolver();
@@ -282,19 +244,9 @@ ExecResult executeFunction(Operation *funcOp, const ExecOptions &opts) {
   }
 
   bool nonUBHitBound = false;
-  if (!res.definedReachable && !st.hitUnrollBound.isFalse() && !st.ub.isTrue()) {
-    Z3Sort slotSort = ctx.bvSort(shared.mem.ptrBits - shared.mem.granShift);
-    Z3Expr allValid = ctx.constArray(slotSort, ctx.boolVal(true));
-    Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
-    for (const auto &p : preconds)
-      if (!p.isTrue())
-        defSolver.add(p);
-    defSolver.add(shared.mem.validRead.eq(allValid));
-    defSolver.add(shared.mem.validWrite.eq(allValid));
-    if (!st.ub.isFalse())
-      defSolver.add(st.ub.lnot());
-    nonUBHitBound = (defSolver.check() != Z3_L_FALSE);
-  }
+  if (!res.definedReachable && !st.hitUnrollBound.isFalse() && !st.ub.isTrue())
+    nonUBHitBound = hasDefinedExecAllMemValid(ctx, shared, preconds, st.ub, {}, opts.timeoutMs,
+                                              /*treatUnknownAsTrue=*/true);
 
   if (!res.definedReachable && res.ubReachable) {
     if (nonUBHitBound) {

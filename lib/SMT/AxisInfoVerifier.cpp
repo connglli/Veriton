@@ -12,6 +12,32 @@ namespace veriton {
 
 using namespace verifier_detail;
 
+namespace {
+
+static void updateFirstDefined(Z3Ctx &ctx, int64_t k, const Z3Expr &curVal, const Z3Expr &curNp,
+                               Z3Expr &firstVal, Z3Expr &hasDef) {
+  if (k == 0) {
+    firstVal = curVal;
+    hasDef = curNp;
+  } else if (!hasDef.isTrue()) {
+    firstVal = hasDef.isFalse() ? curVal : ctx.ite(hasDef, firstVal, curVal);
+    hasDef = hasDef.isFalse() ? curNp : (curNp.isTrue() ? ctx.boolVal(true) : hasDef.lor(curNp));
+  }
+}
+
+template <typename Fn>
+static void forEachAxisGroup(size_t numel, size_t stride, int64_t dimSz, int64_t groupSize,
+                             Fn &&fn) {
+  for (size_t baseF = 0; baseF < numel; ++baseF) {
+    int64_t baseCd = static_cast<int64_t>((baseF / stride) % static_cast<size_t>(dimSz));
+    if ((baseCd % groupSize) != 0)
+      continue;
+    fn(baseF, std::min<int64_t>(groupSize, dimSz - baseCd));
+  }
+}
+
+} // namespace
+
 AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &opts) {
   auto t0 = std::chrono::steady_clock::now();
   auto elapsed = [&]() {
@@ -76,33 +102,16 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       symArgs.push_back(std::move(*v));
     }
 
-    SymState st(shared, opts.maxUnroll, "ai");
+    SymState st(shared, opts.maxUnroll);
     std::vector<SymVal> rets;
     std::vector<RecordedVal> recorded;
     if (!SymbolicExecutor(st).execFunction(&topOp, symArgs, rets, &recorded))
       return finish(VerifyStatus::Error, st.errorMsg, "", {}, false);
-    if (!st.approxs.empty()) {
-      std::string msg = "Approximations used:";
-      for (const auto &a : st.approxs)
-        msg += " " + a;
-      return finish(VerifyStatus::Unknown, msg, "", {}, false);
-    }
+    if (!st.approxs.empty())
+      return finish(VerifyStatus::Unknown, formatApproxReason({&st.approxs}), "", {}, false);
 
-    Z3Solver solver(ctx, opts.timeoutMs);
-    bool solverDirty = false;
-    auto prepareSolver = [&]() {
-      if (solverDirty)
-        solver.reset();
-      solver.setTimeout(opts.timeoutMs);
-      for (const auto &p : preconds)
-        if (!p.isTrue())
-          solver.add(p);
-      if (!st.hitUnrollBound.isFalse())
-        solver.add(st.hitUnrollBound.lnot());
-      if (!st.ub.isFalse())
-        solver.add(st.ub.lnot());
-      solverDirty = true;
-    };
+    ReusableSolver reusable(ctx, opts.timeoutMs);
+    Z3Solver &solver = reusable.solver();
 
     for (const RecordedVal &rv : recorded) {
       Value val = rv.val;
@@ -142,9 +151,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       }
 
       size_t rank = shape.size();
-      llvm::SmallVector<size_t, 4> strides(rank, 1);
-      for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
-        strides[d] = strides[d + 1] * static_cast<size_t>(shape[d + 1]);
+      auto strides = computeRowMajorStrides(shape);
 
       auto laneConstancyBits = [&](size_t idx) -> Z3Expr {
         if (isFloat && !isFP8E4M3FN(tv.elemType))
@@ -159,15 +166,10 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
         int64_t dimSz = shape[d];
 
         if (isIntOrPtr && (cont > 1 || div > 1)) {
-          for (size_t baseF = 0; baseF < tv.numel(); ++baseF) {
-            int64_t baseCd =
-                static_cast<int64_t>((baseF / strides[d]) % static_cast<size_t>(dimSz));
-            if ((baseCd % cont) != 0)
-              continue;
-            int64_t groupLen = std::min<int64_t>(cont, dimSz - baseCd);
+          forEachAxisGroup(tv.numel(), strides[d], dimSz, cont, [&](size_t baseF, int64_t gLen) {
             Z3Expr hasDef = ctx.boolVal(false);
             Z3Expr firstBase = tv.elems[baseF].val;
-            for (int64_t k = 0; k < groupLen; ++k) {
+            for (int64_t k = 0; k < gLen; ++k) {
               size_t f = baseF + static_cast<size_t>(k) * strides[d];
               Z3Expr impliedBase =
                   (k == 0)
@@ -178,68 +180,34 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
               if (div > 1 && !tv.elems[f].np.isFalse())
                 viols.push_back(tv.elems[f].np.land(
                     isDivisibleBy(ctx, impliedBase, static_cast<uint64_t>(div)).lnot()));
-              if (cont > 1) {
-                if (k == 0) {
-                  firstBase = impliedBase;
-                  hasDef = tv.elems[f].np;
-                } else if (!hasDef.isTrue()) {
-                  firstBase =
-                      hasDef.isFalse() ? impliedBase : ctx.ite(hasDef, firstBase, impliedBase);
-                  hasDef = hasDef.isFalse()
-                               ? tv.elems[f].np
-                               : (tv.elems[f].np.isTrue() ? ctx.boolVal(true)
-                                                          : hasDef.lor(tv.elems[f].np));
-                }
-              }
+              if (cont > 1)
+                updateFirstDefined(ctx, k, impliedBase, tv.elems[f].np, firstBase, hasDef);
             }
-          }
+          });
         }
 
         if (cons > 1) {
-          for (size_t baseF = 0; baseF < tv.numel(); ++baseF) {
-            int64_t baseCd =
-                static_cast<int64_t>((baseF / strides[d]) % static_cast<size_t>(dimSz));
-            if ((baseCd % cons) != 0)
-              continue;
-            int64_t groupLen = std::min<int64_t>(cons, dimSz - baseCd);
-            if (groupLen <= 1)
-              continue;
+          forEachAxisGroup(tv.numel(), strides[d], dimSz, cons, [&](size_t baseF, int64_t gLen) {
+            if (gLen <= 1)
+              return;
             Z3Expr hasDef = ctx.boolVal(false);
             Z3Expr firstVal = laneConstancyBits(baseF);
-            for (int64_t k = 0; k < groupLen; ++k) {
+            for (int64_t k = 0; k < gLen; ++k) {
               size_t f = baseF + static_cast<size_t>(k) * strides[d];
-              if (isFloat && !tv.elems[f].np.isFalse() && tv.elems[f].anyZero &&
-                  !tv.elems[f].anyZero->isFalse())
+              if (isFloat && !tv.elems[f].np.isFalse() && hasAnyZero(tv.elems[f]))
                 nszSignObs = true;
               Z3Expr curVal = laneConstancyBits(f);
               if (k > 0 && !hasDef.isFalse() && !tv.elems[f].np.isFalse())
                 viols.push_back(hasDef.land(tv.elems[f].np).land(curVal.ne(firstVal)));
-              if (k == 0) {
-                firstVal = curVal;
-                hasDef = tv.elems[f].np;
-              } else if (!hasDef.isTrue()) {
-                firstVal = hasDef.isFalse() ? curVal : ctx.ite(hasDef, firstVal, curVal);
-                hasDef = hasDef.isFalse() ? tv.elems[f].np
-                                          : (tv.elems[f].np.isTrue() ? ctx.boolVal(true)
-                                                                     : hasDef.lor(tv.elems[f].np));
-              }
+              updateFirstDefined(ctx, k, curVal, tv.elems[f].np, firstVal, hasDef);
             }
-          }
+          });
         }
       }
 
-      if (nszSignObs) {
-        std::string opStr;
-        {
-          llvm::raw_string_ostream os(opStr);
-          if (Operation *def = val.getDefiningOp())
-            def->print(os);
-          else
-            val.print(os);
-        }
+      if (nszSignObs)
         return finish(VerifyStatus::Unknown, "Approximations used: fastmath_nsz_sign_observable",
-                      opStr);
-      }
+                      formatValueOrDefOp(val));
 
       if (viols.empty())
         continue;
@@ -248,7 +216,7 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       Z3Expr query = rv.reachCond.land(ctx.mkOr(viols));
       if (query.isFalse())
         continue;
-      prepareSolver();
+      reusable.prepare(preconds, {&st.hitUnrollBound, &st.ub});
       solver.add(query);
       if (opts.dumpSMT)
         smtQueries.emplace_back("axis_info_" + std::to_string(checked), solver.toSMTLIB2());
@@ -259,63 +227,25 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
       if (res == Z3_L_TRUE) {
         Z3Model m = solver.model();
         auto cex = extractCex(ctx, m, symArgs, {}, {}, opts.cexFull, false, &shared, &usedGrid);
-        std::string opStr, aiStr;
-        {
-          llvm::raw_string_ostream os(opStr);
-          if (Operation *def = val.getDefiningOp())
-            def->print(os);
-          else
-            val.print(os);
-        }
+        std::string aiStr;
         {
           llvm::raw_string_ostream os(aiStr);
           ai->print(os);
         }
         cex["claimed_axis_info"] = aiStr;
         cex["concrete_value"] = fmtTV(m, tv, false, opts.cexFull, 16);
-        return finish(VerifyStatus::Incorrect, "Unsound AxisInfo claimed: " + aiStr, opStr,
-                      std::move(cex));
+        return finish(VerifyStatus::Incorrect, "Unsound AxisInfo claimed: " + aiStr,
+                      formatValueOrDefOp(val), std::move(cex));
       }
-      if (res == Z3_L_UNDEF) {
-        std::string opStr;
-        llvm::raw_string_ostream os(opStr);
-        if (Operation *def = val.getDefiningOp())
-          def->print(os);
-        else
-          val.print(os);
+      if (res == Z3_L_UNDEF)
         return finish(VerifyStatus::Unknown,
-                      "Solver unknown on AxisInfo: " + solver.reasonUnknown(), opStr);
-      }
+                      "Solver unknown on AxisInfo: " + solver.reasonUnknown(),
+                      formatValueOrDefOp(val));
     }
-    if (!st.hitUnrollBound.isFalse() && !st.ub.isTrue()) {
-      Z3Sort slotSort = ctx.bvSort(shared.mem.ptrBits - shared.mem.granShift);
-      Z3Expr allValid = ctx.constArray(slotSort, ctx.boolVal(true));
-      auto addBase = [&](Z3Solver &s) {
-        for (const auto &p : preconds)
-          if (!p.isTrue())
-            s.add(p);
-        s.add(shared.mem.validRead.eq(allValid));
-        s.add(shared.mem.validWrite.eq(allValid));
-        if (!st.ub.isFalse())
-          s.add(st.ub.lnot());
-      };
-      bool hasNonBound = false;
-      if (!st.hitUnrollBound.isTrue()) {
-        Z3Solver boundSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
-        addBase(boundSolver);
-        boundSolver.add(st.hitUnrollBound.lnot());
-        ++stats.solverChecks;
-        hasNonBound = (boundSolver.check() == Z3_L_TRUE);
-      }
-      if (!hasNonBound) {
-        Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
-        addBase(defSolver);
-        ++stats.solverChecks;
-        if (defSolver.check() != Z3_L_FALSE)
-          return finish(VerifyStatus::Unknown,
-                        "All defined executions exceed unroll bound; increase --unroll");
-      }
-    }
+    if (isVacuousUnrollBound(ctx, shared, preconds, st.ub, {&st.hitUnrollBound}, opts.timeoutMs,
+                             &stats.solverChecks))
+      return finish(VerifyStatus::Unknown,
+                    "All defined executions exceed unroll bound; increase --unroll");
   }
 
   if (!opts.funcFilter.empty() && !matchedAny)

@@ -4,14 +4,6 @@
 
 namespace veriton {
 
-inline bool sameElem(const Elem &a, const Elem &b) {
-  return a.val.raw() == b.val.raw() && a.np.raw() == b.np.raw() &&
-         ((!a.rawBits && !b.rawBits) ||
-          (a.rawBits && b.rawBits && a.rawBits->raw() == b.rawBits->raw())) &&
-         ((!a.anyZero && !b.anyZero) ||
-          (a.anyZero && b.anyZero && a.anyZero->raw() == b.anyZero->raw()));
-}
-
 inline bool sameSymIdx(const SymIdx &a, const SymIdx &b) {
   if (a.isStatic != b.isStatic)
     return false;

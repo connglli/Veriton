@@ -33,17 +33,21 @@ inline Z3Expr fp8E4M3FNEqual(Z3Ctx &ctx, const Z3Expr &a, const Z3Expr &b) {
   return a.eq(b).lor(fp8E4M3FNIsNaN(ctx, a).land(fp8E4M3FNIsNaN(ctx, b)));
 }
 
-inline Z3Expr fp8E4M3FNRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt) {
-  Z3Expr exactEq = fp8E4M3FNEqual(ctx, src.val, tgt.val);
+inline Z3Expr fpRefinesWithAnyZero(Z3Ctx &ctx, const Elem &src, const Elem &tgt,
+                                   const Z3Expr &exactEq, const Z3Expr &srcIsZero,
+                                   const Z3Expr &tgtIsZero) {
   if (!src.anyZero && !tgt.anyZero)
     return exactEq;
   Z3Expr srcAZ = elemAnyZero(ctx, src);
   Z3Expr tgtAZ = elemAnyZero(ctx, tgt);
-  Z3Expr srcZ = fp8E4M3FNIsZero(ctx, src.val);
-  Z3Expr tgtZ = fp8E4M3FNIsZero(ctx, tgt.val);
-  Z3Expr zeroAnyOk = srcAZ.land(srcZ).land(tgtZ);
-  Z3Expr tgtExactOk = exactEq.land(tgtAZ.land(tgtZ).lnot());
+  Z3Expr zeroAnyOk = srcAZ.land(srcIsZero).land(tgtIsZero);
+  Z3Expr tgtExactOk = exactEq.land(tgtAZ.land(tgtIsZero).lnot());
   return zeroAnyOk.lor(tgtExactOk);
+}
+
+inline Z3Expr fp8E4M3FNRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt) {
+  return fpRefinesWithAnyZero(ctx, src, tgt, fp8E4M3FNEqual(ctx, src.val, tgt.val),
+                              fp8E4M3FNIsZero(ctx, src.val), fp8E4M3FNIsZero(ctx, tgt.val));
 }
 
 // Exact lossless upcast from OCP f8E4M3FN (bv8) to IEEE f16 (fpSort(5, 11)).

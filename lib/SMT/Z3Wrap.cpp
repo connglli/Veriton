@@ -400,6 +400,36 @@ Z3Expr Z3Expr::bvurem(const Z3Expr &o) const {
   return Z3Expr(ctx_, Z3_mk_bvurem(ctx_, ast_, o.ast_));
 }
 
+static std::optional<bool> compareIntervalBounds(uint64_t minA, uint64_t maxA, uint64_t minB,
+                                                 uint64_t maxB, bool isLt, bool isEq) {
+  if (isLt) {
+    if (isEq) {
+      if (maxA <= minB)
+        return true;
+      if (minA > maxB)
+        return false;
+    } else {
+      if (maxA < minB)
+        return true;
+      if (minA >= maxB)
+        return false;
+    }
+  } else {
+    if (isEq) {
+      if (minA >= maxB)
+        return true;
+      if (maxA < minB)
+        return false;
+    } else {
+      if (minA > maxB)
+        return true;
+      if (maxA <= minB)
+        return false;
+    }
+  }
+  return std::nullopt;
+}
+
 static std::optional<bool> tryFoldSignedCmp(Z3_context c, Z3_ast a, Z3_ast b, unsigned bw,
                                             bool isLt, bool isEq) {
   if (bw == 0 || bw > 64)
@@ -408,46 +438,31 @@ static std::optional<bool> tryFoldSignedCmp(Z3_context c, Z3_ast a, Z3_ast b, un
   computeKnownBits(c, a, bw, zA, oA);
   computeKnownBits(c, b, bw, zB, oB);
   uint64_t sb = 1ULL << (bw - 1);
-  // Flip sign bit to map signed order to unsigned order in [0, 2^bw).
-  uint64_t minA = (oA ^ sb) & maskBW(~0ULL, bw);
-  uint64_t maxA = (maskBW(~zA, bw) ^ sb) & maskBW(~0ULL, bw);
-  // Only valid when sign bit is known; otherwise signed range spans [INT_MIN, INT_MAX].
-  if (!((zA | oA) & sb)) {
-    minA = oA & ~sb;
-    maxA = (maskBW(~zA, bw) | sb) & maskBW(~0ULL, bw);
-  }
-  uint64_t minB = (oB ^ sb) & maskBW(~0ULL, bw);
-  uint64_t maxB = (maskBW(~zB, bw) ^ sb) & maskBW(~0ULL, bw);
-  if (!((zB | oB) & sb)) {
-    minB = oB & ~sb;
-    maxB = (maskBW(~zB, bw) | sb) & maskBW(~0ULL, bw);
-  }
-  if (isLt) {
-    if (isEq) { // a <=s b
-      if (maxA <= minB)
-        return true;
-      if (minA > maxB)
-        return false;
-    } else { // a <s b
-      if (maxA < minB)
-        return true;
-      if (minA >= maxB)
-        return false;
+  uint64_t full = maskBW(~0ULL, bw);
+  auto signedBounds = [&](uint64_t z, uint64_t o, uint64_t &lo, uint64_t &hi) {
+    if ((z | o) & sb) {
+      // Flip sign bit to map signed order to unsigned order in [0, 2^bw).
+      lo = (o ^ sb) & full;
+      hi = (maskBW(~z, bw) ^ sb) & full;
+    } else {
+      lo = o & ~sb;
+      hi = (maskBW(~z, bw) | sb) & full;
     }
-  } else {
-    if (isEq) { // a >=s b
-      if (minA >= maxB)
-        return true;
-      if (maxA < minB)
-        return false;
-    } else { // a >s b
-      if (minA > maxB)
-        return true;
-      if (maxA <= minB)
-        return false;
-    }
-  }
-  return std::nullopt;
+  };
+  uint64_t minA = 0, maxA = 0, minB = 0, maxB = 0;
+  signedBounds(zA, oA, minA, maxA);
+  signedBounds(zB, oB, minB, maxB);
+  return compareIntervalBounds(minA, maxA, minB, maxB, isLt, isEq);
+}
+
+static std::optional<bool> tryFoldUnsignedCmp(Z3_context c, Z3_ast a, Z3_ast b, unsigned bw,
+                                              bool isLt, bool isEq) {
+  if (bw == 0 || bw > 64)
+    return std::nullopt;
+  uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
+  computeKnownBits(c, a, bw, zA, oA);
+  computeKnownBits(c, b, bw, zB, oB);
+  return compareIntervalBounds(oA, maskBW(~zA, bw), oB, maskBW(~zB, bw), isLt, isEq);
 }
 
 Z3Expr Z3Expr::bvslt(const Z3Expr &o) const {
@@ -505,17 +520,8 @@ Z3Expr Z3Expr::bvult(const Z3Expr &o) const {
   uint64_t a = 0, b = 0;
   if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
     return Z3Expr(ctx_, a < b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
-  if (bw <= 64) {
-    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
-    computeKnownBits(ctx_, ast_, bw, zA, oA);
-    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
-    uint64_t minA = oA, maxA = maskBW(~zA, bw);
-    uint64_t minB = oB, maxB = maskBW(~zB, bw);
-    if (maxA < minB)
-      return Z3Expr(ctx_, Z3_mk_true(ctx_));
-    if (minA >= maxB)
-      return Z3Expr(ctx_, Z3_mk_false(ctx_));
-  }
+  if (auto r = tryFoldUnsignedCmp(ctx_, ast_, o.ast_, bw, /*isLt=*/true, /*isEq=*/false))
+    return Z3Expr(ctx_, *r ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
   return Z3Expr(ctx_, Z3_mk_bvult(ctx_, ast_, o.ast_));
 }
 
@@ -526,17 +532,8 @@ Z3Expr Z3Expr::bvule(const Z3Expr &o) const {
   uint64_t a = 0, b = 0;
   if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
     return Z3Expr(ctx_, a <= b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
-  if (bw <= 64) {
-    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
-    computeKnownBits(ctx_, ast_, bw, zA, oA);
-    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
-    uint64_t minA = oA, maxA = maskBW(~zA, bw);
-    uint64_t minB = oB, maxB = maskBW(~zB, bw);
-    if (maxA <= minB)
-      return Z3Expr(ctx_, Z3_mk_true(ctx_));
-    if (minA > maxB)
-      return Z3Expr(ctx_, Z3_mk_false(ctx_));
-  }
+  if (auto r = tryFoldUnsignedCmp(ctx_, ast_, o.ast_, bw, /*isLt=*/true, /*isEq=*/true))
+    return Z3Expr(ctx_, *r ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
   return Z3Expr(ctx_, Z3_mk_bvule(ctx_, ast_, o.ast_));
 }
 
@@ -547,17 +544,8 @@ Z3Expr Z3Expr::bvugt(const Z3Expr &o) const {
   uint64_t a = 0, b = 0;
   if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
     return Z3Expr(ctx_, a > b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
-  if (bw <= 64) {
-    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
-    computeKnownBits(ctx_, ast_, bw, zA, oA);
-    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
-    uint64_t minA = oA, maxA = maskBW(~zA, bw);
-    uint64_t minB = oB, maxB = maskBW(~zB, bw);
-    if (minA > maxB)
-      return Z3Expr(ctx_, Z3_mk_true(ctx_));
-    if (maxA <= minB)
-      return Z3Expr(ctx_, Z3_mk_false(ctx_));
-  }
+  if (auto r = tryFoldUnsignedCmp(ctx_, ast_, o.ast_, bw, /*isLt=*/false, /*isEq=*/false))
+    return Z3Expr(ctx_, *r ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
   return Z3Expr(ctx_, Z3_mk_bvugt(ctx_, ast_, o.ast_));
 }
 
@@ -568,17 +556,8 @@ Z3Expr Z3Expr::bvuge(const Z3Expr &o) const {
   uint64_t a = 0, b = 0;
   if (isBVNumeral(a) && o.isBVNumeral(b) && bw <= 64)
     return Z3Expr(ctx_, a >= b ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
-  if (bw <= 64) {
-    uint64_t zA = 0, oA = 0, zB = 0, oB = 0;
-    computeKnownBits(ctx_, ast_, bw, zA, oA);
-    computeKnownBits(ctx_, o.ast_, bw, zB, oB);
-    uint64_t minA = oA, maxA = maskBW(~zA, bw);
-    uint64_t minB = oB, maxB = maskBW(~zB, bw);
-    if (minA >= maxB)
-      return Z3Expr(ctx_, Z3_mk_true(ctx_));
-    if (maxA < minB)
-      return Z3Expr(ctx_, Z3_mk_false(ctx_));
-  }
+  if (auto r = tryFoldUnsignedCmp(ctx_, ast_, o.ast_, bw, /*isLt=*/false, /*isEq=*/true))
+    return Z3Expr(ctx_, *r ? Z3_mk_true(ctx_) : Z3_mk_false(ctx_));
   return Z3Expr(ctx_, Z3_mk_bvuge(ctx_, ast_, o.ast_));
 }
 
@@ -735,9 +714,9 @@ Z3Expr Z3Ctx::ite(const Z3Expr &c, const Z3Expr &t, const Z3Expr &f) const {
   return Z3Expr(ctx_, Z3_mk_ite(ctx_, c.raw(), t.raw(), f.raw()));
 }
 
-Z3Expr Z3Ctx::mkAnd(const std::vector<Z3Expr> &xs) const {
+static Z3Expr mkBoolNary(const Z3Ctx &ctx, const std::vector<Z3Expr> &xs, bool isAnd) {
   if (xs.empty())
-    return boolVal(true);
+    return ctx.boolVal(isAnd);
   std::vector<Z3_ast> raw;
   raw.reserve(xs.size());
   std::unordered_set<Z3_ast> seen;
@@ -745,9 +724,9 @@ Z3Expr Z3Ctx::mkAnd(const std::vector<Z3Expr> &xs) const {
   if (useSet)
     seen.reserve(xs.size());
   for (const auto &x : xs) {
-    if (x.isFalse())
-      return boolVal(false);
-    if (x.isTrue())
+    if (isAnd ? x.isFalse() : x.isTrue())
+      return ctx.boolVal(!isAnd);
+    if (isAnd ? x.isTrue() : x.isFalse())
       continue;
     Z3_ast a = x.raw();
     if (useSet) {
@@ -767,49 +746,17 @@ Z3Expr Z3Ctx::mkAnd(const std::vector<Z3Expr> &xs) const {
     raw.push_back(a);
   }
   if (raw.empty())
-    return boolVal(true);
+    return ctx.boolVal(isAnd);
   if (raw.size() == 1)
-    return Z3Expr(ctx_, raw[0]);
-  return Z3Expr(ctx_, Z3_mk_and(ctx_, static_cast<unsigned>(raw.size()), raw.data()));
+    return Z3Expr(ctx.raw(), raw[0]);
+  Z3_ast out = isAnd ? Z3_mk_and(ctx.raw(), static_cast<unsigned>(raw.size()), raw.data())
+                     : Z3_mk_or(ctx.raw(), static_cast<unsigned>(raw.size()), raw.data());
+  return Z3Expr(ctx.raw(), out);
 }
 
-Z3Expr Z3Ctx::mkOr(const std::vector<Z3Expr> &xs) const {
-  if (xs.empty())
-    return boolVal(false);
-  std::vector<Z3_ast> raw;
-  raw.reserve(xs.size());
-  std::unordered_set<Z3_ast> seen;
-  bool useSet = xs.size() > 16;
-  if (useSet)
-    seen.reserve(xs.size());
-  for (const auto &x : xs) {
-    if (x.isTrue())
-      return boolVal(true);
-    if (x.isFalse())
-      continue;
-    Z3_ast a = x.raw();
-    if (useSet) {
-      if (!seen.insert(a).second)
-        continue;
-    } else {
-      bool dup = false;
-      for (Z3_ast prev : raw) {
-        if (prev == a) {
-          dup = true;
-          break;
-        }
-      }
-      if (dup)
-        continue;
-    }
-    raw.push_back(a);
-  }
-  if (raw.empty())
-    return boolVal(false);
-  if (raw.size() == 1)
-    return Z3Expr(ctx_, raw[0]);
-  return Z3Expr(ctx_, Z3_mk_or(ctx_, static_cast<unsigned>(raw.size()), raw.data()));
-}
+Z3Expr Z3Ctx::mkAnd(const std::vector<Z3Expr> &xs) const { return mkBoolNary(*this, xs, true); }
+
+Z3Expr Z3Ctx::mkOr(const std::vector<Z3Expr> &xs) const { return mkBoolNary(*this, xs, false); }
 
 Z3_func_decl Z3Ctx::mkFuncDecl(const std::string &name, const std::vector<Z3Sort> &dom,
                                const Z3Sort &rng) const {

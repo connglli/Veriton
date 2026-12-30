@@ -19,7 +19,7 @@ static bool fpRoundToSMT(Operation &op, ExecContext &ec, arith::FastMathFlags fm
     Z3Expr rf = ctx.fpRoundToIntegral(rm, fv);
     Z3Expr r = isE4 ? fpToFP8E4M3FN(ctx, ctx.rne(), rf) : rf;
     Z3Expr np = e.np;
-    ec.checkFMF1(op, fmf, fv, rf, np);
+    ec.checkFMF(op, fmf, np, fv, rf);
     std::optional<Z3Expr> az =
         hasNsz ? std::optional<Z3Expr>(rf.fpIsZero())
                : (e.anyZero ? std::optional<Z3Expr>(rf.fpIsZero().land(*e.anyZero)) : std::nullopt);
@@ -46,7 +46,7 @@ static bool unaryMathUFToSMT(Operation &op, ExecContext &ec, arith::FastMathFlag
   bool outE4 = isFP8E4M3FN(dstEt);
   auto uf = ec.st.shared().getUF(op.getName().getStringRef().str(), {*sIn}, *sOut);
   auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
-    if (e.anyZero && !e.anyZero->isFalse())
+    if (hasAnyZero(e))
       ec.st.addApprox("fastmath_nsz_sign_observable");
     Z3Expr arg = inE4 ? ctx.ite(fp8E4M3FNIsNaN(ctx, e.val), ctx.bvVal(0x7F, 8), e.val) : e.val;
     Z3Expr r = ctx.mkApp(uf, {arg});
@@ -55,7 +55,7 @@ static bool unaryMathUFToSMT(Operation &op, ExecContext &ec, arith::FastMathFlag
     Z3Expr np = e.np;
     Z3Expr inFP = inE4 ? fp8E4M3FNToF16(ctx, arg) : arg;
     Z3Expr outFP = outE4 ? fp8E4M3FNToF16(ctx, r) : r;
-    ec.checkFMF1(op, fmf, inFP, outFP, np);
+    ec.checkFMF(op, fmf, np, inFP, outFP);
     std::optional<Z3Expr> az = hasNsz ? std::optional<Z3Expr>(outFP.fpIsZero()) : std::nullopt;
     return Elem{r, np, std::nullopt, az};
   });
@@ -89,7 +89,7 @@ template <> struct OpSMT<math::AbsFOp> {
       auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
         Z3Expr r = e.val.bvand(ctx.bvVal(0x7F, 8));
         Z3Expr np = e.np;
-        ec.checkFMF1(*o, fmf, fp8E4M3FNToF16(ctx, e.val), fp8E4M3FNToF16(ctx, r), np);
+        ec.checkFMF(*o, fmf, np, fp8E4M3FNToF16(ctx, e.val), fp8E4M3FNToF16(ctx, r));
         std::optional<Z3Expr> az =
             hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : std::nullopt;
         return Elem{r, np, std::nullopt, az};
@@ -100,7 +100,7 @@ template <> struct OpSMT<math::AbsFOp> {
     auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
       Z3Expr r = e.val.fpAbs();
       Z3Expr np = e.np;
-      ec.checkFMF1(*o, fmf, e.val, r, np);
+      ec.checkFMF(*o, fmf, np, e.val, r);
       std::optional<Z3Expr> rb;
       if (e.rawBits) {
         unsigned bw = e.rawBits->bvSize();
@@ -122,32 +122,11 @@ template <> struct OpSMT<math::FmaOp> {
     const auto &c = std::get<TensorVal>(ec.env[o.getC()]);
     auto fmf = o.getFastmath();
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    Z3Expr rm = ctx.rne();
     bool isE4 = isFP8E4M3FN(a.elemType);
     Z3Sort f32 = ctx.fpSort(8, 24);
-    FP8OverflowMode ovMode = FP8OverflowMode::NaN;
-    if (auto rmode = o.getRoundingmode()) {
-      switch (*rmode) {
-      case arith::RoundingMode::toward_zero:
-        rm = ctx.rtz();
-        ovMode = FP8OverflowMode::SatBoth;
-        break;
-      case arith::RoundingMode::downward:
-        rm = ctx.rtn();
-        ovMode = FP8OverflowMode::SatPosOnly;
-        break;
-      case arith::RoundingMode::upward:
-        rm = ctx.rtp();
-        ovMode = FP8OverflowMode::SatNegOnly;
-        break;
-      case arith::RoundingMode::to_nearest_away:
-        rm = ctx.rna();
-        break;
-      default:
-        rm = ctx.rne();
-        break;
-      }
-    }
+    Z3Expr rm;
+    FP8OverflowMode ovMode;
+    decodeRoundingMode(ctx, o.getRoundingmode(), rm, ovMode);
     auto elems = mapTernaryElems(
         a.elems, b.elems, c.elems, false, [&](const Elem &ea, const Elem &eb, const Elem &ecv) {
           Z3Expr fa = isE4 ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, f32) : ea.val;
@@ -157,10 +136,8 @@ template <> struct OpSMT<math::FmaOp> {
           Z3Expr r = isE4 ? fpToFP8E4M3FN(ctx, rm, rf, ovMode) : rf;
           Z3Expr resFP = isE4 ? fp8E4M3FNToF16(ctx, r) : rf;
           Z3Expr np = ea.np.land(eb.np).land(ecv.np);
-          ec.checkFMF3(*o, fmf, fa, fb, fc, resFP, np);
-          if (!hasNsz &&
-              ((ea.anyZero && !ea.anyZero->isFalse()) || (eb.anyZero && !eb.anyZero->isFalse()) ||
-               (ecv.anyZero && !ecv.anyZero->isFalse())))
+          ec.checkFMF(*o, fmf, np, fa, fb, fc, resFP);
+          if (!hasNsz && (hasAnyZero(ea) || hasAnyZero(eb) || hasAnyZero(ecv)))
             ec.st.addApprox("fastmath_nsz_sign_observable");
           std::optional<Z3Expr> az =
               hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero()) : std::nullopt;
@@ -173,27 +150,7 @@ template <> struct OpSMT<math::FmaOp> {
 
 template <> struct OpSMT<math::SqrtOp> {
   static bool toSMT(math::SqrtOp o, ExecContext &ec) {
-    Z3Ctx &ctx = ec.ctx();
-    const auto &a = std::get<TensorVal>(ec.env[o.getOperand()]);
-    auto fmf = o.getFastmath();
-    bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-    bool isE4 = isFP8E4M3FN(a.elemType);
-    Z3Sort f32 = ctx.fpSort(8, 24);
-    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
-      Z3Expr fv = isE4 ? fp8E4M3FNToSort(ctx, ctx.rne(), e.val, f32) : e.val;
-      Z3Expr rf = ctx.fpSqrt(ctx.rne(), fv);
-      Z3Expr r = isE4 ? fpToFP8E4M3FN(ctx, ctx.rne(), rf) : rf;
-      Z3Expr resFP = isE4 ? fp8E4M3FNToF16(ctx, r) : rf;
-      Z3Expr np = e.np;
-      ec.checkFMF1(*o, fmf, fv, resFP, np);
-      std::optional<Z3Expr> az =
-          hasNsz ? std::optional<Z3Expr>(resFP.fpIsZero())
-                 : (e.anyZero ? std::optional<Z3Expr>(resFP.fpIsZero().land(*e.anyZero))
-                              : std::nullopt);
-      return Elem{r, np, std::nullopt, az};
-    });
-    ec.setRes(*o, 0, TensorVal{a.shape, a.elemType, std::move(elems)});
-    return true;
+    return fpSqrtToSMT(*o, ec, o.getFastmath());
   }
 };
 
@@ -232,12 +189,12 @@ template <> struct OpSMT<math::CopySignOp> {
     bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
     if (isFP8E4M3FN(a.elemType)) {
       auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
-        if (hasNsz || (eb.anyZero && !eb.anyZero->isFalse()))
+        if (hasNsz || hasAnyZero(eb))
           ec.st.addApprox("fastmath_nsz_sign_observable");
         Z3Expr r = eb.val.extract(7, 7).concat(ea.val.extract(6, 0));
         Z3Expr np = ea.np.land(eb.np);
-        ec.checkFMF2(*o, fmf, fp8E4M3FNToF16(ctx, ea.val), fp8E4M3FNToF16(ctx, eb.val),
-                     fp8E4M3FNToF16(ctx, r), np);
+        ec.checkFMF(*o, fmf, np, fp8E4M3FNToF16(ctx, ea.val), fp8E4M3FNToF16(ctx, eb.val),
+                    fp8E4M3FNToF16(ctx, r));
         std::optional<Z3Expr> az =
             hasNsz ? std::optional<Z3Expr>(fp8E4M3FNIsZero(ctx, r)) : std::nullopt;
         return Elem{r, np, std::nullopt, az};
@@ -246,7 +203,7 @@ template <> struct OpSMT<math::CopySignOp> {
       return true;
     }
     auto elems = mapBinaryElems(a.elems, b.elems, [&](const Elem &ea, const Elem &eb) {
-      if (hasNsz || (eb.anyZero && !eb.anyZero->isFalse()))
+      if (hasNsz || hasAnyZero(eb))
         ec.st.addApprox("fastmath_nsz_sign_observable");
       Z3Expr bNeg = eb.rawBits
                         ? eb.rawBits->extract(eb.rawBits->bvSize() - 1, eb.rawBits->bvSize() - 1)
@@ -254,7 +211,7 @@ template <> struct OpSMT<math::CopySignOp> {
                         : eb.val.fpIsNeg();
       Z3Expr r = ctx.ite(bNeg, ea.val.fpAbs().fpNeg(), ea.val.fpAbs());
       Z3Expr np = ea.np.land(eb.np);
-      ec.checkFMF2(*o, fmf, ea.val, eb.val, r, np);
+      ec.checkFMF(*o, fmf, np, ea.val, eb.val, r);
       std::optional<Z3Expr> rb;
       if (ea.rawBits || eb.rawBits || ec.st.shared().mem.trackFPRawBits) {
         Z3Expr ba = elemToBV(ctx, ea), bb = elemToBV(ctx, eb);

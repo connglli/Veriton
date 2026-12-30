@@ -26,6 +26,14 @@ struct Elem {
   std::optional<Z3Expr> anyZero; // bool: true => FP zero may take either sign (fastmath<nsz>)
 };
 
+inline bool sameElem(const Elem &a, const Elem &b) {
+  return a.val.raw() == b.val.raw() && a.np.raw() == b.np.raw() &&
+         ((!a.rawBits && !b.rawBits) ||
+          (a.rawBits && b.rawBits && a.rawBits->raw() == b.rawBits->raw())) &&
+         ((!a.anyZero && !b.anyZero) ||
+          (a.anyZero && b.anyZero && a.anyZero->raw() == b.anyZero->raw()));
+}
+
 // Index component in a MemDesc view: either static int64_t or symbolic Z3 BitVec(64)
 struct SymIdx {
   bool isStatic = true;
@@ -210,8 +218,6 @@ public:
   void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy, const Z3Expr &active,
                   Z3Expr &ubOut);
 
-  bool hasGlobalWrites() const { return !writtenAddrs_.empty(); }
-  bool hasVolatileEvents() const { return !volatileEvents_.empty(); }
   bool identicalGlobalTo(const MemoryState &other) const {
     return mem_.raw() == other.mem_.raw() && memNpAllTrue_ == other.memNpAllTrue_ &&
            (memNpAllTrue_ || memNp_.raw() == other.memNp_.raw());
@@ -230,8 +236,6 @@ public:
   void writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs, const std::vector<Elem> &vals,
                    const Z3Expr &active, Z3Expr &ubOut,
                    const MemDescVal *asyncHazardView = nullptr);
-
-  Z3Expr bufferAlive(int bufId) const { return smem_.at(bufId).alive; }
 
   // ---- Asynchronous global-to-SMEM copy queue ----
   void enqueueAsyncCopy(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,

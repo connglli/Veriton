@@ -151,16 +151,13 @@ void computeKnownBits(Z3_context c, Z3_ast ast, unsigned bw, uint64_t &knownZero
     uint64_t maxA = maskBW(~zA, bw);
     uint64_t maxB = maskBW(~zB, bw);
     __uint128_t maxSum = static_cast<__uint128_t>(maxA) + static_cast<__uint128_t>(maxB);
-    if (bw < 64 && maxSum < (static_cast<__uint128_t>(1) << bw)) {
+    bool noOverflow =
+        (bw < 64) ? (maxSum < (static_cast<__uint128_t>(1) << bw)) : (maxSum <= ~uint64_t(0));
+    if (noOverflow) {
       unsigned used =
           (maxSum == 0) ? 0u : static_cast<unsigned>(std::bit_width(static_cast<uint64_t>(maxSum)));
       if (used < bw)
         knownZero |= (fullMask & ~maskBW(~0ULL, used));
-    } else if (bw == 64 && maxSum <= ~uint64_t(0)) {
-      unsigned used =
-          (maxSum == 0) ? 0u : static_cast<unsigned>(std::bit_width(static_cast<uint64_t>(maxSum)));
-      if (used < 64)
-        knownZero |= (~maskBW(~0ULL, used));
     }
     knownZero &= fullMask;
     knownOne &= fullMask;

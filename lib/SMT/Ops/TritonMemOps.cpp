@@ -6,69 +6,66 @@ using namespace mlir;
 
 namespace veriton {
 
-template <> struct OpSMT<triton::LoadOp> {
-  static bool toSMT(triton::LoadOp o, ExecContext &ec) {
-    Z3Ctx &ctx = ec.ctx();
-    const auto &ptrT = std::get<TensorVal>(ec.env[o.getPtr()]);
-    const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
-    const TensorVal *otherT = o.getOther() ? &std::get<TensorVal>(ec.env[o.getOther()]) : nullptr;
-    Type rty = o.getType();
-    Type ety = getElemType(rty);
-    unsigned nbytes = mlirScalarByteWidth(ety);
-    TensorVal out{getShapeVec(rty), ety, {}};
-    out.elems.reserve(ptrT.numel());
-    bool useCSE = !o.getIsVolatile() && ptrT.numel() > 1;
-    std::unordered_map<ElemTripleKey, Elem, ElemTripleKeyHash> loadCache;
-    Elem dummyKey{ctx.boolVal(true), ctx.boolVal(true)};
-    Elem defFb{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(false)};
-    for (size_t i = 0; i < ptrT.numel(); ++i) {
-      const Elem &ep = ptrT.elems[i];
-      const Elem &em = maskT ? maskT->elems[i] : dummyKey;
-      const Elem &eo = (maskT && otherT) ? otherT->elems[i] : defFb;
-      if (useCSE) {
-        ElemTripleKey key{makeElemKey(ep), makeElemKey(em), makeElemKey(eo)};
-        if (auto it = loadCache.find(key); it != loadCache.end()) {
-          out.elems.push_back(it->second);
-          continue;
-        }
+namespace {
+
+static bool maskedLoadToSMT(Operation &op, Value ptrV, Value maskV, Value otherV, bool isVolatile,
+                            ExecContext &ec) {
+  Z3Ctx &ctx = ec.ctx();
+  const auto &ptrT = std::get<TensorVal>(ec.env[ptrV]);
+  const TensorVal *maskT = maskV ? &std::get<TensorVal>(ec.env[maskV]) : nullptr;
+  const TensorVal *otherT = otherV ? &std::get<TensorVal>(ec.env[otherV]) : nullptr;
+  Type rty = op.getResult(0).getType();
+  Type ety = getElemType(rty);
+  unsigned nbytes = mlirScalarByteWidth(ety);
+  TensorVal out{getShapeVec(rty), ety, {}};
+  out.elems.reserve(ptrT.numel());
+  bool useCSE = !isVolatile && ptrT.numel() > 1;
+  std::unordered_map<ElemTripleKey, Elem, ElemTripleKeyHash> loadCache;
+  Elem dummyKey{ctx.boolVal(true), ctx.boolVal(true)};
+  Elem defFb{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(false)};
+  for (size_t i = 0; i < ptrT.numel(); ++i) {
+    const Elem &ep = ptrT.elems[i];
+    const Elem &em = maskT ? maskT->elems[i] : dummyKey;
+    const Elem &eo = (maskT && otherT) ? otherT->elems[i] : defFb;
+    if (useCSE) {
+      ElemTripleKey key{makeElemKey(ep), makeElemKey(em), makeElemKey(eo)};
+      if (auto it = loadCache.find(key); it != loadCache.end()) {
+        out.elems.push_back(it->second);
+        continue;
       }
-      Z3Expr m = ctx.boolVal(true);
-      if (maskT) {
-        ec.st.addUB(ec.pathCond.land(em.np.lnot()));
-        m = em.val.eq(ctx.bvVal(1, 1));
-      }
-      Z3Expr active = ec.pathCond.land(m);
-      ec.st.addUB(active.land(ep.np.lnot()));
-      Elem loaded = o.getIsVolatile() ? ec.st.loadVolatileBytes(ep.val, nbytes, ety, active)
-                                      : ec.st.loadBytes(ep.val, nbytes, ety, active);
-      Elem res = maskT ? iteElem(ctx, m, loaded, eo) : loaded;
-      if (useCSE)
-        loadCache.emplace(ElemTripleKey{makeElemKey(ep), makeElemKey(em), makeElemKey(eo)}, res);
-      out.elems.push_back(std::move(res));
     }
-    ec.setRes(*o, 0, std::move(out));
-    return true;
+    Z3Expr m;
+    Z3Expr active = evalMaskedPtrLane(ec, ep, maskT, i, m);
+    Elem loaded = isVolatile ? ec.st.loadVolatileBytes(ep.val, nbytes, ety, active)
+                             : ec.st.loadBytes(ep.val, nbytes, ety, active);
+    Elem res = maskT ? iteElem(ctx, m, loaded, eo) : loaded;
+    if (useCSE)
+      loadCache.emplace(ElemTripleKey{makeElemKey(ep), makeElemKey(em), makeElemKey(eo)}, res);
+    out.elems.push_back(std::move(res));
   }
-};
+  ec.setRes(op, 0, std::move(out));
+  return true;
+}
 
 static bool maskedStoreToSMT(Value ptrV, Value valV, Value maskV, ExecContext &ec) {
-  Z3Ctx &ctx = ec.ctx();
   const auto &ptrT = std::get<TensorVal>(ec.env[ptrV]);
   const auto &valT = std::get<TensorVal>(ec.env[valV]);
   const TensorVal *maskT = maskV ? &std::get<TensorVal>(ec.env[maskV]) : nullptr;
   for (size_t i = 0; i < ptrT.numel(); ++i) {
-    const Elem &ep = ptrT.elems[i];
-    Z3Expr m = ctx.boolVal(true);
-    if (maskT) {
-      ec.st.addUB(ec.pathCond.land(maskT->elems[i].np.lnot()));
-      m = maskT->elems[i].val.eq(ctx.bvVal(1, 1));
-    }
-    Z3Expr active = ec.pathCond.land(m);
-    ec.st.addUB(active.land(ep.np.lnot()));
-    ec.st.storeBytes(ep.val, valT.elems[i], valT.elemType, active);
+    Z3Expr m;
+    Z3Expr active = evalMaskedPtrLane(ec, ptrT.elems[i], maskT, i, m);
+    ec.st.storeBytes(ptrT.elems[i].val, valT.elems[i], valT.elemType, active);
   }
   return true;
 }
+
+} // namespace
+
+template <> struct OpSMT<triton::LoadOp> {
+  static bool toSMT(triton::LoadOp o, ExecContext &ec) {
+    return maskedLoadToSMT(*o, o.getPtr(), o.getMask(), o.getOther(), o.getIsVolatile(), ec);
+  }
+};
 
 template <> struct OpSMT<triton::StoreOp> {
   static bool toSMT(triton::StoreOp o, ExecContext &ec) {
@@ -100,28 +97,15 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
     auto fpMinMax = [&](const Z3Expr &a, const Z3Expr &b, bool isMin) -> Z3Expr {
       Z3Expr fa = isE4 ? fp8E4M3FNToF16(ctx, a) : a;
       Z3Expr fb = isE4 ? fp8E4M3FNToF16(ctx, b) : b;
-      Z3Sort s = fa.sort();
-      Z3Expr bothZ = fa.fpIsZero().land(fb.fpIsZero());
-      Z3Expr zeroRes =
-          isMin
-              ? ctx.ite(fa.fpIsNeg().lor(fb.fpIsNeg()), ctx.fpZero(s, true), ctx.fpZero(s, false))
-              : ctx.ite(fa.fpIsPos().lor(fb.fpIsPos()), ctx.fpZero(s, false), ctx.fpZero(s, true));
-      Z3Expr cmp = isMin ? fa.fpLt(fb) : fa.fpGt(fb);
-      Z3Expr ord = ctx.ite(bothZ, zeroRes, ctx.ite(cmp, fa, fb));
-      Z3Expr res = ctx.ite(fa.fpIsNaN(), fb, ctx.ite(fb.fpIsNaN(), fa, ord));
+      Z3Expr res = fpMinMaxExpr(ctx, fa, fb, isMin, /*propNaN=*/false);
       return isE4 ? fpToFP8E4M3FN(ctx, ctx.rne(), res) : res;
     };
     TensorVal out{valT.shape, ety, {}};
     for (size_t i = 0; i < ptrT.numel(); ++i) {
       const Elem &ep = ptrT.elems[i];
       const Elem &ev = valT.elems[i];
-      Z3Expr m = ctx.boolVal(true);
-      if (maskT) {
-        ec.st.addUB(ec.pathCond.land(maskT->elems[i].np.lnot()));
-        m = maskT->elems[i].val.eq(ctx.bvVal(1, 1));
-      }
-      Z3Expr active = ec.pathCond.land(m);
-      ec.st.addUB(active.land(ep.np.lnot()));
+      Z3Expr m;
+      Z3Expr active = evalMaskedPtrLane(ec, ep, maskT, i, m);
       Elem old = ec.st.loadBytes(ep.val, nbytes, ety, active);
       Z3Expr nv = old.val;
       switch (rmwOp) {
@@ -165,8 +149,7 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
         break;
       }
       Z3Expr newNp = (rmwOp == triton::RMWOp::XCHG) ? ev.np : old.np.land(ev.np);
-      if (isFP && rmwOp != triton::RMWOp::XCHG &&
-          ((old.anyZero && !old.anyZero->isFalse()) || (ev.anyZero && !ev.anyZero->isFalse())))
+      if (isFP && rmwOp != triton::RMWOp::XCHG && (hasAnyZero(old) || hasAnyZero(ev)))
         ec.st.addApprox("fastmath_nsz_sign_observable");
       std::optional<Z3Expr> newRB = (rmwOp == triton::RMWOp::XCHG) ? ev.rawBits : std::nullopt;
       std::optional<Z3Expr> newAZ = (rmwOp == triton::RMWOp::XCHG) ? ev.anyZero : std::nullopt;
@@ -183,33 +166,7 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
 
 template <> struct OpSMT<triton::AtomicLoadOp> {
   static bool toSMT(triton::AtomicLoadOp o, ExecContext &ec) {
-    Z3Ctx &ctx = ec.ctx();
-    const auto &ptrT = std::get<TensorVal>(ec.env[o.getPtr()]);
-    const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
-    Type rty = o.getType();
-    Type ety = getElemType(rty);
-    unsigned nbytes = mlirScalarByteWidth(ety);
-    TensorVal out{getShapeVec(rty), ety, {}};
-    out.elems.reserve(ptrT.numel());
-    for (size_t i = 0; i < ptrT.numel(); ++i) {
-      const Elem &ep = ptrT.elems[i];
-      Z3Expr m = ctx.boolVal(true);
-      if (maskT) {
-        ec.st.addUB(ec.pathCond.land(maskT->elems[i].np.lnot()));
-        m = maskT->elems[i].val.eq(ctx.bvVal(1, 1));
-      }
-      Z3Expr active = ec.pathCond.land(m);
-      ec.st.addUB(active.land(ep.np.lnot()));
-      Elem loaded = ec.st.loadBytes(ep.val, nbytes, ety, active);
-      if (maskT)
-        out.elems.push_back(
-            iteElem(ctx, m, loaded,
-                    Elem{defaultScalarVal(ctx, ety, ec.st.mem.ptrBits()), ctx.boolVal(false)}));
-      else
-        out.elems.push_back(loaded);
-    }
-    ec.setRes(*o, 0, std::move(out));
-    return true;
+    return maskedLoadToSMT(*o, o.getPtr(), o.getMask(), Value{}, /*isVolatile=*/false, ec);
   }
 };
 
@@ -235,8 +192,7 @@ template <> struct OpSMT<triton::AtomicCASOp> {
       ec.st.addUB(ec.pathCond.land(ep.np.lnot().lor(ecmp.np.lnot())));
       Elem old = ec.st.loadBytes(ep.val, nbytes, ety, ec.pathCond);
       ec.st.addUB(ec.pathCond.land(old.np.lnot()));
-      if (isa<FloatType>(ety) &&
-          ((old.anyZero && !old.anyZero->isFalse()) || (ecmp.anyZero && !ecmp.anyZero->isFalse())))
+      if (isa<FloatType>(ety) && (hasAnyZero(old) || hasAnyZero(ecmp)))
         ec.st.addApprox("fastmath_nsz_sign_observable");
       Z3Expr doSwap = elemToBV(ctx, old).eq(elemToBV(ctx, ecmp));
       // Per Triton's AtomicCASOp spec, non-matching lanes write back `old`, so

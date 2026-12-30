@@ -3,13 +3,14 @@
 
 #include "ControlFlowDetail.h"
 #include "OpRegistry.h"
-#include "VerifierDetail.h"
 #include "veriton/Semantics.h"
 
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
@@ -43,7 +44,7 @@ bool SymbolicExecutor::execFunction(Operation *funcOp, const std::vector<SymVal>
   }
   if (body.hasOneBlock())
     return execBlockOps(entry, env, entryTrue, outRets, recorded);
-  return execCFG(body, &entry, std::move(env), entryTrue, outRets, recorded);
+  return execCFG(&entry, std::move(env), entryTrue, outRets, recorded);
 }
 
 bool SymbolicExecutor::execBlockOps(Block &blk, llvm::DenseMap<Value, SymVal> &env,
@@ -51,7 +52,7 @@ bool SymbolicExecutor::execBlockOps(Block &blk, llvm::DenseMap<Value, SymVal> &e
                                     std::vector<RecordedVal> *recorded) {
   for (Operation &op : blk) {
     if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp, scf::ConditionOp,
-            triton::ReduceReturnOp, triton::ScanReturnOp, triton::gpu::WarpYieldOp>(op)) {
+            triton::ReduceReturnOp, triton::ScanReturnOp>(op)) {
       yielded.clear();
       for (Value v : op.getOperands())
         yielded.push_back(env[v]);
@@ -184,335 +185,27 @@ static std::optional<SymVal> makePoisonSymVal(Z3Ctx &ctx, Type rty, unsigned ptr
                                   Elem{defaultScalarVal(ctx, ety, ptrBits), ctx.boolVal(false)})}};
 }
 
-static void eraseRegionVals(llvm::DenseMap<Value, SymVal> &env, Region &reg) {
-  for (Block &blk : reg) {
-    for (BlockArgument arg : blk.getArguments())
-      env.erase(arg);
-    blk.walk([&](Operation *op) {
-      for (Value res : op->getResults())
-        env.erase(res);
-    });
-  }
-}
-
-bool SymbolicExecutor::execStructuredControlFlow(Operation &op, llvm::DenseMap<Value, SymVal> &env,
-                                                 const Z3Expr &pathCond,
-                                                 std::vector<RecordedVal> *recorded) {
-  Z3Ctx &ctx = st_.ctx();
-  auto setRes = [&](unsigned idx, SymVal val) {
-    Value v = op.getResult(idx);
-    env[v] = val;
+static void bindBlockArgs(llvm::DenseMap<Value, SymVal> &env, std::vector<RecordedVal> *recorded,
+                          Block &blk, size_t startArg, llvm::ArrayRef<SymVal> vals,
+                          const Z3Expr &pc) {
+  for (size_t i = 0; i < vals.size(); ++i) {
+    Value arg = blk.getArgument(startArg + i);
+    env[arg] = vals[i];
     if (recorded)
-      recorded->push_back(RecordedVal{v, std::move(val), pathCond});
-  };
-  auto bindFallback = [&]() -> bool {
-    for (unsigned i = 0; i < op.getNumResults(); ++i) {
-      auto v = makePoisonSymVal(ctx, op.getResult(i).getType(), st_.mem.ptrBits(), st_.errorMsg);
-      if (!v)
-        return false;
-      setRes(i, std::move(*v));
-    }
-    return true;
-  };
-
-  if (auto o = dyn_cast<scf::IfOp>(op)) {
-    if (pathCond.isFalse())
-      return bindFallback();
-    const auto &ct = std::get<TensorVal>(env[o.getCondition()]);
-    const Elem &ce = ct.elems[0];
-    st_.addUB(pathCond.land(ce.np.lnot()));
-    Z3Expr condPath = pathCond.land(ce.np);
-    if (condPath.isFalse())
-      return bindFallback();
-    Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
-
-    if (cBool.isTrue()) {
-      std::vector<SymVal> tRets;
-      bool ok = execBlockOps(o.getThenRegion().front(), env, condPath, tRets, recorded);
-      eraseRegionVals(env, o.getThenRegion());
-      if (!ok)
-        return false;
-      for (unsigned i = 0; i < o.getNumResults() && i < tRets.size(); ++i)
-        setRes(i, std::move(tRets[i]));
-      return true;
-    }
-    if (cBool.isFalse()) {
-      std::vector<SymVal> fRets;
-      if (!o.getElseRegion().empty()) {
-        bool ok = execBlockOps(o.getElseRegion().front(), env, condPath, fRets, recorded);
-        eraseRegionVals(env, o.getElseRegion());
-        if (!ok)
-          return false;
-      }
-      for (unsigned i = 0; i < o.getNumResults() && i < fRets.size(); ++i)
-        setRes(i, std::move(fRets[i]));
-      return true;
-    }
-
-    auto snap0 = st_.snapshot();
-    std::vector<SymVal> tRets;
-    bool tOk = execBlockOps(o.getThenRegion().front(), env, condPath.land(cBool), tRets, recorded);
-    eraseRegionVals(env, o.getThenRegion());
-    if (!tOk)
-      return false;
-    auto tSnap = st_.snapshot();
-
-    st_.restore(snap0);
-    std::vector<SymVal> fRets;
-    if (!o.getElseRegion().empty()) {
-      bool fOk = execBlockOps(o.getElseRegion().front(), env, condPath.land(cBool.lnot()), fRets,
-                              recorded);
-      eraseRegionVals(env, o.getElseRegion());
-      if (!fOk)
-        return false;
-    }
-    auto fSnap = st_.snapshot();
-    st_.mergeFromIf(cBool, tSnap, fSnap);
-    for (unsigned i = 0; i < o.getNumResults(); ++i) {
-      auto m = iteSymVal(cBool, tRets[i], fRets[i]);
-      if (!m)
-        return false;
-      setRes(i, std::move(*m));
-    }
-    return true;
+      recorded->push_back(RecordedVal{arg, vals[i], pc});
   }
-
-  if (auto o = dyn_cast<scf::ForOp>(op)) {
-    Elem lbE = std::get<TensorVal>(env[o.getLowerBound()]).elems[0];
-    Elem ubE = std::get<TensorVal>(env[o.getUpperBound()]).elems[0];
-    Elem stE = std::get<TensorVal>(env[o.getStep()]).elems[0];
-    bool isUnsigned = o.getUnsignedCmp();
-    Z3Expr boundsDef = lbE.np.land(ubE.np).land(stE.np);
-    st_.addUB(pathCond.land(boundsDef.lnot()));
-    Z3Expr loopPath = pathCond.land(boundsDef);
-    unsigned stepBW = stE.val.bvSize();
-    Z3Expr stepNonPos =
-        isUnsigned ? stE.val.eq(ctx.bvVal(0, stepBW)) : stE.val.bvsle(ctx.bvVal(0, stepBW));
-    st_.addUB(loopPath.land(stepNonPos));
-    loopPath = loopPath.land(stepNonPos.lnot());
-
-    std::vector<SymVal> curArgs;
-    for (Value init : o.getInitArgs())
-      curArgs.push_back(env[init]);
-    if (loopPath.isFalse()) {
-      for (unsigned i = 0; i < o.getNumResults(); ++i)
-        setRes(i, curArgs[i]);
-      return true;
-    }
-    Block &body = o.getRegion().front();
-    Type ivTy = o.getInductionVar().getType();
-
-    // Fast exact unrolling when bounds are static constants (enforcing MLIR
-    // SCFOps.td positive-step and LB + n*Step no-overflow UB up to maxUnroll).
-    Z3Expr lbS = lbE.val.simplify(), ubS = ubE.val.simplify(), stS = stE.val.simplify();
-    uint64_t lbU = 0, ubU = 0, stU = 0;
-    if (lbS.bvSize() <= 64 && lbS.isBVNumeral(lbU) && ubS.isBVNumeral(ubU) &&
-        stS.isBVNumeral(stU)) {
-      unsigned bw = lbS.bvSize();
-      uint64_t mask = (bw == 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
-      auto toSigned = [&](uint64_t u) -> int64_t {
-        if (bw == 64)
-          return static_cast<int64_t>(u);
-        uint64_t signBit = 1ULL << (bw - 1);
-        return (u & signBit) ? static_cast<int64_t>(u | (~0ULL << bw)) : static_cast<int64_t>(u);
-      };
-      auto inBounds = [&](uint64_t iv) -> bool {
-        return isUnsigned ? (iv < (ubU & mask)) : (toSigned(iv) < toSigned(ubU & mask));
-      };
-      uint64_t stepM = stU & mask;
-      int64_t maxSigned = static_cast<int64_t>(mask >> 1);
-      uint64_t curIvU = lbU & mask;
-      bool ivOverflowed = false;
-      for (unsigned iter = 0; iter < st_.maxUnroll && inBounds(curIvU); ++iter) {
-        Z3Expr curIterPath = st_.guardActive(loopPath);
-        if (curIterPath.isFalse())
-          break;
-        SymVal ivSym = TensorVal{{}, ivTy, {Elem{ctx.bvVal(curIvU, bw), ctx.boolVal(true)}}};
-        env[body.getArgument(0)] = ivSym;
-        if (recorded)
-          recorded->push_back(RecordedVal{body.getArgument(0), ivSym, curIterPath});
-        for (size_t i = 0; i < curArgs.size(); ++i) {
-          env[body.getArgument(i + 1)] = curArgs[i];
-          if (recorded)
-            recorded->push_back(RecordedVal{body.getArgument(i + 1), curArgs[i], curIterPath});
-        }
-        std::vector<SymVal> nextArgs;
-        if (!execBlockOps(body, env, curIterPath, nextArgs, recorded)) {
-          eraseRegionVals(env, o.getRegion());
-          return false;
-        }
-        curArgs = std::move(nextArgs);
-        bool ivOv =
-            isUnsigned ? (curIvU > mask - stepM) : (toSigned(curIvU) > maxSigned - toSigned(stepM));
-        if (ivOv) {
-          st_.addUB(curIterPath);
-          ivOverflowed = true;
-          break;
-        }
-        curIvU = (curIvU + stepM) & mask;
-      }
-      eraseRegionVals(env, o.getRegion());
-      if (!ivOverflowed && inBounds(curIvU))
-        st_.addHitUnrollBound(loopPath);
-      for (unsigned i = 0; i < o.getNumResults(); ++i)
-        setRes(i, curArgs[i]);
-      return true;
-    }
-
-    // Symbolic bounded unrolling with exact #sink-safe bound tracking
-    Elem curIv = lbE;
-    Z3Expr alive = ctx.boolVal(true);
-    for (unsigned step = 0; step < st_.maxUnroll; ++step) {
-      Z3Expr inLoop = isUnsigned ? curIv.val.bvult(ubE.val) : curIv.val.bvslt(ubE.val);
-      Z3Expr stepCond = alive.land(inLoop);
-      if (stepCond.simplify().isFalse())
-        break;
-      auto snap0 = st_.snapshot();
-      Z3Expr iterPath = st_.guardActive(loopPath.land(stepCond));
-      if (iterPath.isFalse())
-        break;
-      SymVal ivSym = TensorVal{{}, ivTy, {curIv}};
-      env[body.getArgument(0)] = ivSym;
-      if (recorded)
-        recorded->push_back(RecordedVal{body.getArgument(0), ivSym, iterPath});
-      for (size_t i = 0; i < curArgs.size(); ++i) {
-        env[body.getArgument(i + 1)] = curArgs[i];
-        if (recorded)
-          recorded->push_back(RecordedVal{body.getArgument(i + 1), curArgs[i], iterPath});
-      }
-      std::vector<SymVal> nextArgs;
-      if (!execBlockOps(body, env, iterPath, nextArgs, recorded)) {
-        eraseRegionVals(env, o.getRegion());
-        return false;
-      }
-      auto snap1 = st_.snapshot();
-      st_.mergeFromIf(stepCond, snap1, snap0);
-      for (size_t i = 0; i < curArgs.size(); ++i) {
-        auto m = iteSymVal(stepCond, nextArgs[i], curArgs[i]);
-        if (!m) {
-          eraseRegionVals(env, o.getRegion());
-          return false;
-        }
-        curArgs[i] = std::move(*m);
-      }
-      Z3Expr ivNoOv = curIv.val.bvaddNoOverflow(stE.val, !isUnsigned);
-      st_.addUB(iterPath.land(ivNoOv.lnot()));
-      curIv = Elem{curIv.val.bvadd(stE.val), curIv.np.land(stE.np)};
-      alive = stepCond.land(ivNoOv);
-    }
-    eraseRegionVals(env, o.getRegion());
-    Z3Expr stillIn = alive.land(isUnsigned ? curIv.val.bvult(ubE.val) : curIv.val.bvslt(ubE.val));
-    st_.addHitUnrollBound(loopPath.land(stillIn));
-    for (unsigned i = 0; i < o.getNumResults(); ++i)
-      setRes(i, curArgs[i]);
-    return true;
-  }
-
-  if (auto o = dyn_cast<scf::WhileOp>(op)) {
-    if (pathCond.isFalse())
-      return bindFallback();
-    std::vector<SymVal> curArgs;
-    for (Value v : o.getInits())
-      curArgs.push_back(env[v]);
-    Block &beforeBlk = o.getBefore().front();
-    Block &afterBlk = o.getAfter().front();
-    Z3Expr alive = ctx.boolVal(true);
-    std::vector<SymVal> finalVals;
-    bool hasFinal = false;
-    auto clearWhileEnv = [&]() {
-      eraseRegionVals(env, o.getBefore());
-      eraseRegionVals(env, o.getAfter());
-    };
-
-    for (unsigned step = 0; step < st_.maxUnroll; ++step) {
-      auto snap0 = st_.snapshot();
-      Z3Expr beforePath = st_.guardActive(pathCond.land(alive));
-      if (beforePath.isFalse())
-        break;
-      for (size_t i = 0; i < curArgs.size(); ++i) {
-        env[beforeBlk.getArgument(i)] = curArgs[i];
-        if (recorded)
-          recorded->push_back(RecordedVal{beforeBlk.getArgument(i), curArgs[i], beforePath});
-      }
-      std::vector<SymVal> condRes;
-      if (!execBlockOps(beforeBlk, env, beforePath, condRes, recorded)) {
-        clearWhileEnv();
-        return false;
-      }
-      auto snapB = st_.snapshot();
-      st_.mergeFromIf(alive, snapB, snap0);
-
-      const Elem &ce = std::get<TensorVal>(condRes[0]).elems[0];
-      st_.addUB(beforePath.land(ce.np.lnot()));
-      Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
-      std::vector<SymVal> yielded(condRes.begin() + 1, condRes.end());
-
-      Z3Expr exitNow = alive.land(ce.np).land(cBool.lnot());
-      if (!hasFinal) {
-        finalVals = yielded;
-        hasFinal = true;
-      } else {
-        for (size_t i = 0; i < finalVals.size(); ++i) {
-          auto m = iteSymVal(exitNow, yielded[i], finalVals[i]);
-          if (!m) {
-            clearWhileEnv();
-            return false;
-          }
-          finalVals[i] = std::move(*m);
-        }
-      }
-      Z3Expr stepCond = alive.land(ce.np).land(cBool);
-      if (stepCond.simplify().isFalse()) {
-        alive = ctx.boolVal(false);
-        break;
-      }
-      auto snap1 = st_.snapshot();
-      Z3Expr afterPath = st_.guardActive(pathCond.land(stepCond));
-      for (size_t i = 0; i < yielded.size(); ++i) {
-        env[afterBlk.getArgument(i)] = yielded[i];
-        if (recorded)
-          recorded->push_back(RecordedVal{afterBlk.getArgument(i), yielded[i], afterPath});
-      }
-      std::vector<SymVal> nextArgs;
-      if (!execBlockOps(afterBlk, env, afterPath, nextArgs, recorded)) {
-        clearWhileEnv();
-        return false;
-      }
-      auto snap2 = st_.snapshot();
-      st_.mergeFromIf(stepCond, snap2, snap1);
-      for (size_t i = 0; i < curArgs.size(); ++i) {
-        auto m = iteSymVal(stepCond, nextArgs[i], curArgs[i]);
-        if (!m) {
-          clearWhileEnv();
-          return false;
-        }
-        curArgs[i] = std::move(*m);
-      }
-      alive = stepCond;
-    }
-    clearWhileEnv();
-    st_.addHitUnrollBound(pathCond.land(alive));
-    if (!hasFinal)
-      return bindFallback();
-    for (unsigned i = 0; i < o.getNumResults() && i < finalVals.size(); ++i)
-      setRes(i, finalVals[i]);
-    return true;
-  }
-
-  return false;
 }
 
-template <> struct OpSMT<scf::IfOp> {
-  static bool toSMT(scf::IfOp o, ExecContext &ec) { return ec.execStructuredCF(*o); }
-};
-
-template <> struct OpSMT<scf::ForOp> {
-  static bool toSMT(scf::ForOp o, ExecContext &ec) { return ec.execStructuredCF(*o); }
-};
-
-template <> struct OpSMT<scf::WhileOp> {
-  static bool toSMT(scf::WhileOp o, ExecContext &ec) { return ec.execStructuredCF(*o); }
-};
+static bool mergeSymValVec(ExecContext &ec, const Z3Expr &cond, const std::vector<SymVal> &tVals,
+                           std::vector<SymVal> &fVals) {
+  for (size_t i = 0; i < fVals.size(); ++i) {
+    auto m = ec.iteSymVal(cond, tVals[i], fVals[i]);
+    if (!m)
+      return false;
+    fVals[i] = std::move(*m);
+  }
+  return true;
+}
 
 static bool bindRegionResults(Operation &op, ExecContext &ec, const std::vector<SymVal> &rets) {
   Z3Ctx &ctx = ec.ctx();
@@ -529,6 +222,240 @@ static bool bindRegionResults(Operation &op, ExecContext &ec, const std::vector<
   }
   return true;
 }
+
+template <> struct OpSMT<scf::IfOp> {
+  static bool toSMT(scf::IfOp o, ExecContext &ec) {
+    if (ec.pathCond.isFalse())
+      return bindRegionResults(*o, ec, {});
+    Z3Ctx &ctx = ec.ctx();
+    const Elem &ce = std::get<TensorVal>(ec.env[o.getCondition()]).elems[0];
+    ec.st.addUB(ec.pathCond.land(ce.np.lnot()));
+    Z3Expr condPath = ec.pathCond.land(ce.np);
+    if (condPath.isFalse())
+      return bindRegionResults(*o, ec, {});
+    Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
+
+    if (cBool.isTrue()) {
+      std::vector<SymVal> tRets;
+      bool ok = ec.execBlock(o.getThenRegion().front(), ec.env, condPath, tRets, ec.recorded);
+      eraseRegionVals(ec.env, o.getThenRegion());
+      return ok && bindRegionResults(*o, ec, tRets);
+    }
+    if (cBool.isFalse()) {
+      std::vector<SymVal> fRets;
+      if (!o.getElseRegion().empty()) {
+        bool ok = ec.execBlock(o.getElseRegion().front(), ec.env, condPath, fRets, ec.recorded);
+        eraseRegionVals(ec.env, o.getElseRegion());
+        if (!ok)
+          return false;
+      }
+      return bindRegionResults(*o, ec, fRets);
+    }
+
+    auto snap0 = ec.st.snapshot();
+    std::vector<SymVal> tRets;
+    bool tOk =
+        ec.execBlock(o.getThenRegion().front(), ec.env, condPath.land(cBool), tRets, ec.recorded);
+    eraseRegionVals(ec.env, o.getThenRegion());
+    if (!tOk)
+      return false;
+    auto tSnap = ec.st.snapshot();
+
+    ec.st.restore(snap0);
+    std::vector<SymVal> fRets;
+    if (!o.getElseRegion().empty()) {
+      bool fOk = ec.execBlock(o.getElseRegion().front(), ec.env, condPath.land(cBool.lnot()), fRets,
+                              ec.recorded);
+      eraseRegionVals(ec.env, o.getElseRegion());
+      if (!fOk)
+        return false;
+    }
+    auto fSnap = ec.st.snapshot();
+    ec.st.mergeFromIf(cBool, tSnap, fSnap);
+    if (o.getNumResults() > 0 && !mergeSymValVec(ec, cBool, tRets, fRets))
+      return false;
+    return bindRegionResults(*o, ec, fRets);
+  }
+};
+
+template <> struct OpSMT<scf::ForOp> {
+  static bool toSMT(scf::ForOp o, ExecContext &ec) {
+    Z3Ctx &ctx = ec.ctx();
+    Elem lbE = std::get<TensorVal>(ec.env[o.getLowerBound()]).elems[0];
+    Elem ubE = std::get<TensorVal>(ec.env[o.getUpperBound()]).elems[0];
+    Elem stE = std::get<TensorVal>(ec.env[o.getStep()]).elems[0];
+    bool isUnsigned = o.getUnsignedCmp();
+    Z3Expr boundsDef = lbE.np.land(ubE.np).land(stE.np);
+    ec.st.addUB(ec.pathCond.land(boundsDef.lnot()));
+    Z3Expr loopPath = ec.pathCond.land(boundsDef);
+    unsigned stepBW = stE.val.bvSize();
+    Z3Expr stepNonPos =
+        isUnsigned ? stE.val.eq(ctx.bvVal(0, stepBW)) : stE.val.bvsle(ctx.bvVal(0, stepBW));
+    ec.st.addUB(loopPath.land(stepNonPos));
+    loopPath = loopPath.land(stepNonPos.lnot());
+
+    std::vector<SymVal> curArgs;
+    for (Value init : o.getInitArgs())
+      curArgs.push_back(ec.env[init]);
+    if (loopPath.isFalse())
+      return bindRegionResults(*o, ec, curArgs);
+    Block &body = o.getRegion().front();
+    Type ivTy = o.getInductionVar().getType();
+
+    // Fast exact unrolling when bounds are static constants (enforcing MLIR
+    // SCFOps.td positive-step and LB + n*Step no-overflow UB up to maxUnroll).
+    Z3Expr lbS = lbE.val.simplify(), ubS = ubE.val.simplify(), stS = stE.val.simplify();
+    uint64_t lbU = 0, ubU = 0, stU = 0;
+    if (lbS.bvSize() <= 64 && lbS.isBVNumeral(lbU) && ubS.isBVNumeral(ubU) &&
+        stS.isBVNumeral(stU)) {
+      unsigned bw = lbS.bvSize();
+      uint64_t mask = maskBits(~0ULL, bw);
+      auto inBounds = [&](uint64_t iv) -> bool {
+        return isUnsigned ? (iv < (ubU & mask)) : (sextBits(iv, bw) < sextBits(ubU & mask, bw));
+      };
+      uint64_t stepM = stU & mask;
+      int64_t maxSigned = static_cast<int64_t>(mask >> 1);
+      uint64_t curIvU = lbU & mask;
+      bool ivOverflowed = false;
+      for (unsigned iter = 0; iter < ec.st.maxUnroll && inBounds(curIvU); ++iter) {
+        Z3Expr curIterPath = ec.st.guardActive(loopPath);
+        if (curIterPath.isFalse())
+          break;
+        SymVal ivSym = TensorVal{{}, ivTy, {Elem{ctx.bvVal(curIvU, bw), ctx.boolVal(true)}}};
+        bindBlockArgs(ec.env, ec.recorded, body, 0, {ivSym}, curIterPath);
+        bindBlockArgs(ec.env, ec.recorded, body, 1, curArgs, curIterPath);
+        std::vector<SymVal> nextArgs;
+        if (!ec.execBlock(body, ec.env, curIterPath, nextArgs, ec.recorded)) {
+          eraseRegionVals(ec.env, o.getRegion());
+          return false;
+        }
+        curArgs = std::move(nextArgs);
+        bool ivOv = isUnsigned ? (curIvU > mask - stepM)
+                               : (sextBits(curIvU, bw) > maxSigned - sextBits(stepM, bw));
+        if (ivOv) {
+          ec.st.addUB(curIterPath);
+          ivOverflowed = true;
+          break;
+        }
+        curIvU = (curIvU + stepM) & mask;
+      }
+      eraseRegionVals(ec.env, o.getRegion());
+      if (!ivOverflowed && inBounds(curIvU))
+        ec.st.addHitUnrollBound(loopPath);
+      return bindRegionResults(*o, ec, curArgs);
+    }
+
+    // Symbolic bounded unrolling with exact #sink-safe bound tracking
+    Elem curIv = lbE;
+    Z3Expr alive = ctx.boolVal(true);
+    for (unsigned step = 0; step < ec.st.maxUnroll; ++step) {
+      Z3Expr inLoop = isUnsigned ? curIv.val.bvult(ubE.val) : curIv.val.bvslt(ubE.val);
+      Z3Expr stepCond = alive.land(inLoop);
+      if (stepCond.simplify().isFalse())
+        break;
+      auto snap0 = ec.st.snapshot();
+      Z3Expr iterPath = ec.st.guardActive(loopPath.land(stepCond));
+      if (iterPath.isFalse())
+        break;
+      SymVal ivSym = TensorVal{{}, ivTy, {curIv}};
+      bindBlockArgs(ec.env, ec.recorded, body, 0, {ivSym}, iterPath);
+      bindBlockArgs(ec.env, ec.recorded, body, 1, curArgs, iterPath);
+      std::vector<SymVal> nextArgs;
+      if (!ec.execBlock(body, ec.env, iterPath, nextArgs, ec.recorded)) {
+        eraseRegionVals(ec.env, o.getRegion());
+        return false;
+      }
+      auto snap1 = ec.st.snapshot();
+      ec.st.mergeFromIf(stepCond, snap1, snap0);
+      if (!mergeSymValVec(ec, stepCond, nextArgs, curArgs)) {
+        eraseRegionVals(ec.env, o.getRegion());
+        return false;
+      }
+      Z3Expr ivNoOv = curIv.val.bvaddNoOverflow(stE.val, !isUnsigned);
+      ec.st.addUB(iterPath.land(ivNoOv.lnot()));
+      curIv = Elem{curIv.val.bvadd(stE.val), curIv.np.land(stE.np)};
+      alive = stepCond.land(ivNoOv);
+    }
+    eraseRegionVals(ec.env, o.getRegion());
+    Z3Expr stillIn = alive.land(isUnsigned ? curIv.val.bvult(ubE.val) : curIv.val.bvslt(ubE.val));
+    ec.st.addHitUnrollBound(loopPath.land(stillIn));
+    return bindRegionResults(*o, ec, curArgs);
+  }
+};
+
+template <> struct OpSMT<scf::WhileOp> {
+  static bool toSMT(scf::WhileOp o, ExecContext &ec) {
+    if (ec.pathCond.isFalse())
+      return bindRegionResults(*o, ec, {});
+    Z3Ctx &ctx = ec.ctx();
+    std::vector<SymVal> curArgs;
+    for (Value v : o.getInits())
+      curArgs.push_back(ec.env[v]);
+    Block &beforeBlk = o.getBefore().front();
+    Block &afterBlk = o.getAfter().front();
+    Z3Expr alive = ctx.boolVal(true);
+    std::vector<SymVal> finalVals;
+    bool hasFinal = false;
+    auto clearWhileEnv = [&]() {
+      eraseRegionVals(ec.env, o.getBefore());
+      eraseRegionVals(ec.env, o.getAfter());
+    };
+
+    for (unsigned step = 0; step < ec.st.maxUnroll; ++step) {
+      auto snap0 = ec.st.snapshot();
+      Z3Expr beforePath = ec.st.guardActive(ec.pathCond.land(alive));
+      if (beforePath.isFalse())
+        break;
+      bindBlockArgs(ec.env, ec.recorded, beforeBlk, 0, curArgs, beforePath);
+      std::vector<SymVal> condRes;
+      if (!ec.execBlock(beforeBlk, ec.env, beforePath, condRes, ec.recorded)) {
+        clearWhileEnv();
+        return false;
+      }
+      auto snapB = ec.st.snapshot();
+      ec.st.mergeFromIf(alive, snapB, snap0);
+
+      const Elem &ce = std::get<TensorVal>(condRes[0]).elems[0];
+      ec.st.addUB(beforePath.land(ce.np.lnot()));
+      Z3Expr cBool = ce.val.eq(ctx.bvVal(1, 1));
+      std::vector<SymVal> yielded(condRes.begin() + 1, condRes.end());
+
+      Z3Expr exitNow = alive.land(ce.np).land(cBool.lnot());
+      if (!hasFinal) {
+        finalVals = yielded;
+        hasFinal = true;
+      } else if (!mergeSymValVec(ec, exitNow, yielded, finalVals)) {
+        clearWhileEnv();
+        return false;
+      }
+      Z3Expr stepCond = alive.land(ce.np).land(cBool);
+      if (stepCond.simplify().isFalse()) {
+        alive = ctx.boolVal(false);
+        break;
+      }
+      auto snap1 = ec.st.snapshot();
+      Z3Expr afterPath = ec.st.guardActive(ec.pathCond.land(stepCond));
+      bindBlockArgs(ec.env, ec.recorded, afterBlk, 0, yielded, afterPath);
+      std::vector<SymVal> nextArgs;
+      if (!ec.execBlock(afterBlk, ec.env, afterPath, nextArgs, ec.recorded)) {
+        clearWhileEnv();
+        return false;
+      }
+      auto snap2 = ec.st.snapshot();
+      ec.st.mergeFromIf(stepCond, snap2, snap1);
+      if (!mergeSymValVec(ec, stepCond, nextArgs, curArgs)) {
+        clearWhileEnv();
+        return false;
+      }
+      alive = stepCond;
+    }
+    clearWhileEnv();
+    ec.st.addHitUnrollBound(ec.pathCond.land(alive));
+    if (!hasFinal)
+      return bindRegionResults(*o, ec, {});
+    return bindRegionResults(*o, ec, finalVals);
+  }
+};
 
 template <> struct OpSMT<scf::ExecuteRegionOp> {
   static bool toSMT(scf::ExecuteRegionOp o, ExecContext &ec) {
@@ -573,9 +500,9 @@ static bool callOpToSMT(Operation &op, StringRef calleeName, ValueRange operands
       if (std::holds_alternative<TensorVal>(ec.env[operands[i]])) {
         std::vector<Z3Expr> hintUBs;
         bool nszSignObs = false;
-        verifier_detail::collectArgHintConstraints(
-            ec.ctx(), std::get<TensorVal>(ec.env[operands[i]]), attrs,
-            /*isTargetUB=*/true, /*skipScalarDiv=*/false, hintUBs, &nszSignObs);
+        collectArgHintConstraints(ec.ctx(), std::get<TensorVal>(ec.env[operands[i]]), attrs,
+                                  /*isTargetUB=*/true, /*skipScalarDiv=*/false, hintUBs,
+                                  &nszSignObs);
         if (nszSignObs)
           ec.st.addApprox("fastmath_nsz_sign_observable");
         for (const auto &u : hintUBs)

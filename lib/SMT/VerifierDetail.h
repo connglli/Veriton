@@ -25,14 +25,8 @@ namespace verifier_detail {
 inline Z3Expr fpEqual(const Z3Expr &a, const Z3Expr &b) { return a.eq(b); }
 
 inline Z3Expr fpValueRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt) {
-  Z3Expr exactEq = src.val.eq(tgt.val);
-  if (!src.anyZero && !tgt.anyZero)
-    return exactEq;
-  Z3Expr srcAZ = elemAnyZero(ctx, src);
-  Z3Expr tgtAZ = elemAnyZero(ctx, tgt);
-  Z3Expr zeroAnyOk = srcAZ.land(src.val.fpIsZero()).land(tgt.val.fpIsZero());
-  Z3Expr tgtExactOk = exactEq.land(tgtAZ.land(tgt.val.fpIsZero()).lnot());
-  return zeroAnyOk.lor(tgtExactOk);
+  return fpRefinesWithAnyZero(ctx, src, tgt, src.val.eq(tgt.val), src.val.fpIsZero(),
+                              tgt.val.fpIsZero());
 }
 
 inline Z3Expr elemValRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt, mlir::Type ty) {
@@ -41,100 +35,93 @@ inline Z3Expr elemValRefines(Z3Ctx &ctx, const Elem &src, const Elem &tgt, mlir:
   return mlir::isa<mlir::FloatType>(ty) ? fpValueRefines(ctx, src, tgt) : src.val.eq(tgt.val);
 }
 
-inline Z3Expr isDivisibleBy(Z3Ctx &ctx, const Z3Expr &val, uint64_t divK) {
-  if (divK <= 1)
-    return ctx.boolVal(true);
-  unsigned bw = val.bvSize();
-  if ((divK & (divK - 1)) == 0) {
-    unsigned tz = static_cast<unsigned>(std::countr_zero(divK));
-    if (tz >= bw)
-      return val.eq(ctx.bvVal(0, bw));
-    return val.extract(tz - 1, 0).eq(ctx.bvVal(0, tz));
-  }
-  if (bw < 64 && divK >= (1ULL << bw))
-    return val.eq(ctx.bvVal(0, bw));
-  return val.bvurem(ctx.bvVal(divK, bw)).eq(ctx.bvVal(0, bw));
-}
-
-inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::DictionaryAttr attrs,
-                                      bool isTargetUB, bool skipScalarDiv,
-                                      std::vector<Z3Expr> &outConds,
-                                      bool *nszSignObsOut = nullptr) {
-  if (!attrs || tv.elems.empty())
-    return;
-  auto contVec = parseHintIntVec(attrs.get("tt.contiguity"));
-  auto divVec = parseHintIntVec(attrs.get("tt.divisibility"));
-  auto consVec = parseHintIntVec(attrs.get("tt.constancy"));
-  if (contVec.empty() && divVec.empty() && consVec.empty())
-    return;
-
-  llvm::SmallVector<int64_t, 4> shape = tv.shape;
-  if (shape.empty())
-    shape.push_back(1);
-  size_t rank = shape.size();
-  auto strides = computeRowMajorStrides(shape);
-
-  bool isIntOrPtr =
-      mlir::isa<mlir::IntegerType, mlir::IndexType, mlir::triton::PointerType>(tv.elemType);
-  unsigned bw = isIntOrPtr ? tv.elems[0].val.bvSize() : 0;
-  unsigned ptrStride = 1;
-  if (auto pt = mlir::dyn_cast<mlir::triton::PointerType>(tv.elemType))
-    ptrStride = mlirScalarByteWidth(pt.getPointeeType());
-
-  for (size_t d = 0; d < rank; ++d) {
-    int64_t cont = (d < contVec.size() && contVec[d] > 0) ? contVec[d] : 1;
-    int64_t div = (d < divVec.size()) ? divVec[d] : 1;
-    int64_t cons = (d < consVec.size() && consVec[d] > 0) ? consVec[d] : 1;
-    int64_t dimSz = shape[d];
-    for (size_t f = 0; f < tv.numel(); ++f) {
-      int64_t cd = static_cast<int64_t>((f / strides[d]) % static_cast<size_t>(dimSz));
-      if (isIntOrPtr && cont > 1 && (cd % cont) != 0) {
-        int64_t baseCd = cd - (cd % cont);
-        size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
-        uint64_t delta = static_cast<uint64_t>(cd - baseCd) * ptrStride;
-        Z3Expr expected = tv.elems[baseF].val.bvadd(ctx.bvVal(delta, bw));
-        Z3Expr npSame = tv.elems[f].np.eq(tv.elems[baseF].np);
-        Z3Expr valOk = tv.elems[f].val.eq(expected);
-        if (!isTargetUB) {
-          outConds.push_back(npSame);
-          outConds.push_back(tv.elems[baseF].np.implies(valOk));
-        } else {
-          outConds.push_back(npSame.lnot().lor(tv.elems[baseF].np.land(valOk.lnot())));
-        }
-      }
-      if (isIntOrPtr && div > 1 && (cd % cont) == 0 && !(skipScalarDiv && tv.numel() == 1)) {
-        Z3Expr ok = isDivisibleBy(ctx, tv.elems[f].val, static_cast<uint64_t>(div));
-        if (!isTargetUB)
-          outConds.push_back(tv.elems[f].np.implies(ok));
-        else
-          outConds.push_back(tv.elems[f].np.land(ok.lnot()));
-      }
-      if (cons > 1 && (cd % cons) != 0) {
-        int64_t baseCd = cd - (cd % cons);
-        size_t baseF = f - static_cast<size_t>(cd - baseCd) * strides[d];
-        if (isTargetUB && nszSignObsOut && mlir::isa<mlir::FloatType>(tv.elemType)) {
-          if ((tv.elems[f].anyZero && !tv.elems[f].anyZero->isFalse()) ||
-              (tv.elems[baseF].anyZero && !tv.elems[baseF].anyZero->isFalse()))
-            *nszSignObsOut = true;
-        }
-        Z3Expr npSame = tv.elems[f].np.eq(tv.elems[baseF].np);
-        Z3Expr valEq =
-            isFP8E4M3FN(tv.elemType)
-                ? tv.elems[f].val.eq(tv.elems[baseF].val)
-                : (mlir::isa<mlir::FloatType>(tv.elemType)
-                       ? ((tv.elems[f].rawBits || tv.elems[baseF].rawBits)
-                              ? elemToBV(ctx, tv.elems[f]).eq(elemToBV(ctx, tv.elems[baseF]))
-                              : fpEqual(tv.elems[f].val, tv.elems[baseF].val))
-                       : tv.elems[f].val.eq(tv.elems[baseF].val));
-        if (!isTargetUB) {
-          outConds.push_back(npSame);
-          outConds.push_back(tv.elems[baseF].np.implies(valEq));
-        } else {
-          outConds.push_back(npSame.lnot().lor(tv.elems[baseF].np.land(valEq.lnot())));
-        }
+inline std::string
+formatApproxReason(std::initializer_list<const std::vector<std::string> *> lists) {
+  std::string msg = "Approximations used:";
+  std::vector<std::string> seen;
+  for (const auto *list : lists) {
+    for (const auto &tag : *list) {
+      if (std::find(seen.begin(), seen.end(), tag) == seen.end()) {
+        seen.push_back(tag);
+        msg += " " + tag;
       }
     }
   }
+  return msg;
+}
+
+class ReusableSolver {
+public:
+  ReusableSolver(Z3Ctx &ctx, unsigned defaultTimeoutMs)
+      : solver_(ctx, defaultTimeoutMs), defaultTimeoutMs_(defaultTimeoutMs) {}
+
+  void prepare(const std::vector<Z3Expr> &preconds,
+               std::initializer_list<const Z3Expr *> baseGuards, unsigned timeoutMs = 0) {
+    if (dirty_)
+      solver_.reset();
+    solver_.setTimeout(timeoutMs ? timeoutMs : defaultTimeoutMs_);
+    for (const auto &p : preconds)
+      if (!p.isTrue())
+        solver_.add(p);
+    for (const Z3Expr *g : baseGuards)
+      if (g && !g->isFalse())
+        solver_.add(g->lnot());
+    dirty_ = true;
+  }
+
+  Z3Solver &solver() { return solver_; }
+
+private:
+  Z3Solver solver_;
+  unsigned defaultTimeoutMs_;
+  bool dirty_ = false;
+};
+
+inline bool hasDefinedExecAllMemValid(Z3Ctx &ctx, const SharedEnv &shared,
+                                      const std::vector<Z3Expr> &preconds, const Z3Expr &ub,
+                                      const std::vector<Z3Expr> &extraConds, unsigned timeoutMs,
+                                      bool treatUnknownAsTrue, unsigned *checksCounter = nullptr) {
+  Z3Sort slotSort = ctx.bvSort(shared.mem.ptrBits - shared.mem.granShift);
+  Z3Expr allValid = ctx.constArray(slotSort, ctx.boolVal(true));
+  Z3Solver s(ctx, std::min<unsigned>(timeoutMs, 3000));
+  for (const auto &p : preconds)
+    if (!p.isTrue())
+      s.add(p);
+  s.add(shared.mem.validRead.eq(allValid));
+  s.add(shared.mem.validWrite.eq(allValid));
+  if (!ub.isFalse())
+    s.add(ub.lnot());
+  for (const auto &c : extraConds)
+    if (!c.isTrue())
+      s.add(c);
+  if (checksCounter)
+    ++(*checksCounter);
+  Z3_lbool r = s.check();
+  return treatUnknownAsTrue ? (r != Z3_L_FALSE) : (r == Z3_L_TRUE);
+}
+
+inline bool isVacuousUnrollBound(Z3Ctx &ctx, const SharedEnv &shared,
+                                 const std::vector<Z3Expr> &preconds, const Z3Expr &ub,
+                                 std::initializer_list<const Z3Expr *> hitBounds,
+                                 unsigned timeoutMs, unsigned *checksCounter = nullptr) {
+  bool anyHit = false, anyAlwaysHit = false;
+  std::vector<Z3Expr> nonHitConds;
+  for (const Z3Expr *hb : hitBounds) {
+    if (!hb || hb->isFalse())
+      continue;
+    anyHit = true;
+    if (hb->isTrue())
+      anyAlwaysHit = true;
+    else
+      nonHitConds.push_back(hb->lnot());
+  }
+  if (!anyHit || ub.isTrue())
+    return false;
+  if (!anyAlwaysHit && hasDefinedExecAllMemValid(ctx, shared, preconds, ub, nonHitConds, timeoutMs,
+                                                 /*treatUnknownAsTrue=*/false, checksCounter))
+    return false;
+  return hasDefinedExecAllMemValid(ctx, shared, preconds, ub, {}, timeoutMs,
+                                   /*treatUnknownAsTrue=*/true, checksCounter);
 }
 
 inline std::optional<SymVal> makeSymbolicArg(Z3Ctx &ctx, unsigned idx, mlir::Type ty,
@@ -288,6 +275,18 @@ inline std::string fmtBD(const Z3Model &m, const BufferDescVal &bd) {
   return "{base=" + fmtElem(m, bd.base) + ", num_records=" + fmtElem(m, bd.numRecords) + "}";
 }
 
+inline std::optional<std::string> fmtSymVal(const Z3Model &m, const SymVal &sv,
+                                            bool preserveNaNBits, bool fullTensors = false,
+                                            size_t defaultLimit = 8) {
+  if (std::holds_alternative<TensorVal>(sv))
+    return fmtTV(m, std::get<TensorVal>(sv), preserveNaNBits, fullTensors, defaultLimit);
+  if (std::holds_alternative<TensorDescVal>(sv))
+    return fmtTD(m, std::get<TensorDescVal>(sv));
+  if (std::holds_alternative<BufferDescVal>(sv))
+    return fmtBD(m, std::get<BufferDescVal>(sv));
+  return std::nullopt;
+}
+
 inline void appendUsedGridToModel(const Z3Model &m, const SharedEnv &shared,
                                   const std::array<bool, 3> &usedGrid,
                                   std::map<std::string, std::string> &out) {
@@ -300,6 +299,26 @@ inline void appendUsedGridToModel(const Z3Model &m, const SharedEnv &shared,
   }
 }
 
+inline void appendArgsToModel(const Z3Model &m, const std::vector<SymVal> &symArgs,
+                              std::map<std::string, std::string> &out, bool fullTensors = false) {
+  for (size_t i = 0; i < symArgs.size(); ++i)
+    if (auto s = fmtSymVal(m, symArgs[i], /*preserveNaNBits=*/true, fullTensors))
+      out["%arg" + std::to_string(i)] = std::move(*s);
+}
+
+inline std::map<std::string, std::string>
+extractSingleExecModel(const Z3Model &m, const SharedEnv &shared,
+                       const std::array<bool, 3> &usedGrid, const std::vector<SymVal> &symArgs,
+                       const std::vector<SymVal> &rets, bool fullTensors = false) {
+  std::map<std::string, std::string> out;
+  appendUsedGridToModel(m, shared, usedGrid, out);
+  appendArgsToModel(m, symArgs, out, fullTensors);
+  for (size_t i = 0; i < rets.size(); ++i)
+    if (auto s = fmtSymVal(m, rets[i], /*preserveNaNBits=*/false, fullTensors))
+      out["ret_" + std::to_string(i)] = std::move(*s);
+  return out;
+}
+
 inline std::map<std::string, std::string>
 extractCex(Z3Ctx &ctx, const Z3Model &m, const std::vector<SymVal> &symArgs,
            const std::vector<SymVal> &srcRets, const std::vector<SymVal> &tgtRets,
@@ -308,36 +327,21 @@ extractCex(Z3Ctx &ctx, const Z3Model &m, const std::vector<SymVal> &symArgs,
   std::map<std::string, std::string> cex;
   if (shared && usedGrid)
     appendUsedGridToModel(m, *shared, *usedGrid, cex);
-  for (size_t i = 0; i < symArgs.size(); ++i) {
-    if (std::holds_alternative<TensorVal>(symArgs[i]))
-      cex["%arg" + std::to_string(i)] =
-          fmtTV(m, std::get<TensorVal>(symArgs[i]), true, fullTensors);
-    else if (std::holds_alternative<TensorDescVal>(symArgs[i]))
-      cex["%arg" + std::to_string(i)] = fmtTD(m, std::get<TensorDescVal>(symArgs[i]));
-    else if (std::holds_alternative<BufferDescVal>(symArgs[i]))
-      cex["%arg" + std::to_string(i)] = fmtBD(m, std::get<BufferDescVal>(symArgs[i]));
-  }
+  appendArgsToModel(m, symArgs, cex, fullTensors);
   for (size_t i = 0; i < srcRets.size() && i < tgtRets.size(); ++i) {
-    if (std::holds_alternative<TensorDescVal>(srcRets[i]) &&
-        std::holds_alternative<TensorDescVal>(tgtRets[i])) {
-      cex["src_ret_" + std::to_string(i)] = fmtTD(m, std::get<TensorDescVal>(srcRets[i]));
-      cex["tgt_ret_" + std::to_string(i)] = fmtTD(m, std::get<TensorDescVal>(tgtRets[i]));
+    if (srcRets[i].index() != tgtRets[i].index())
       continue;
-    }
-    if (std::holds_alternative<BufferDescVal>(srcRets[i]) &&
-        std::holds_alternative<BufferDescVal>(tgtRets[i])) {
-      cex["src_ret_" + std::to_string(i)] = fmtBD(m, std::get<BufferDescVal>(srcRets[i]));
-      cex["tgt_ret_" + std::to_string(i)] = fmtBD(m, std::get<BufferDescVal>(tgtRets[i]));
+    auto ss = fmtSymVal(m, srcRets[i], /*preserveNaNBits=*/false, fullTensors);
+    auto ts = fmtSymVal(m, tgtRets[i], /*preserveNaNBits=*/false, fullTensors);
+    if (!ss || !ts)
       continue;
-    }
-    if (std::holds_alternative<TensorVal>(srcRets[i]) &&
-        std::holds_alternative<TensorVal>(tgtRets[i])) {
+    cex["src_ret_" + std::to_string(i)] = std::move(*ss);
+    cex["tgt_ret_" + std::to_string(i)] = std::move(*ts);
+    if (includeMismatchLane && std::holds_alternative<TensorVal>(srcRets[i]) &&
+        !cex.count("mismatch_lane")) {
       const auto &sr = std::get<TensorVal>(srcRets[i]);
       const auto &tr = std::get<TensorVal>(tgtRets[i]);
-      cex["src_ret_" + std::to_string(i)] = fmtTV(m, sr, false, fullTensors);
-      cex["tgt_ret_" + std::to_string(i)] = fmtTV(m, tr, false, fullTensors);
-      if (includeMismatchLane && sr.numel() > 1 && sr.numel() == tr.numel() &&
-          !cex.count("mismatch_lane")) {
+      if (sr.numel() > 1 && sr.numel() == tr.numel()) {
         for (size_t k = 0; k < sr.numel(); ++k) {
           bool sDef = m.eval(sr.elems[k].np).isTrue();
           bool tDef = m.eval(tr.elems[k].np).isTrue();

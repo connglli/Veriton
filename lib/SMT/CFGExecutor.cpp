@@ -85,7 +85,7 @@ struct IncomingEdge {
 
 } // namespace
 
-bool SymbolicExecutor::execCFG(Region &region, Block *entry, llvm::DenseMap<Value, SymVal> initEnv,
+bool SymbolicExecutor::execCFG(Block *entry, llvm::DenseMap<Value, SymVal> initEnv,
                                const Z3Expr &initPathCond, std::vector<SymVal> &outRets,
                                std::vector<RecordedVal> *recorded) {
   Z3Ctx &ctx = st_.ctx();

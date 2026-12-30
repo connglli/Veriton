@@ -37,72 +37,6 @@ static bool intWidthCastToSMT(Operation &op, ExecContext &ec, bool isUnsigned, b
   return true;
 }
 
-static bool fpWidthCastToSMT(Operation &op, ExecContext &ec, arith::FastMathFlags fmf,
-                             std::optional<arith::RoundingMode> rmode = std::nullopt) {
-  Z3Ctx &ctx = ec.ctx();
-  const auto &a = std::get<TensorVal>(ec.env[op.getOperand(0)]);
-  Type dstEt = getElemType(op.getResult(0).getType());
-  auto dstSortOpt = mlirScalarToZ3Sort(ctx, dstEt);
-  if (!dstSortOpt || (!dstSortOpt->isFP() && !isFP8E4M3FN(dstEt))) {
-    ec.st.errorMsg = "Unsupported FP cast target type";
-    return false;
-  }
-  Z3Expr rm = ctx.rne();
-  FP8OverflowMode ovMode = FP8OverflowMode::NaN;
-  if (rmode) {
-    switch (*rmode) {
-    case arith::RoundingMode::toward_zero:
-      rm = ctx.rtz();
-      ovMode = FP8OverflowMode::SatBoth;
-      break;
-    case arith::RoundingMode::downward:
-      rm = ctx.rtn();
-      ovMode = FP8OverflowMode::SatPosOnly;
-      break;
-    case arith::RoundingMode::upward:
-      rm = ctx.rtp();
-      ovMode = FP8OverflowMode::SatNegOnly;
-      break;
-    case arith::RoundingMode::to_nearest_away:
-      rm = ctx.rna();
-      break;
-    default:
-      rm = ctx.rne();
-      break;
-    }
-  }
-  bool srcIsE4 = isFP8E4M3FN(a.elemType);
-  bool dstIsE4 = isFP8E4M3FN(dstEt);
-  bool hasNsz = arith::bitEnumContainsAny(fmf, arith::FastMathFlags::nsz);
-  auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
-    Z3Expr srcFP = srcIsE4 ? fp8E4M3FNToF16(ctx, e.val) : e.val;
-    Z3Expr r;
-    Z3Expr resFP;
-    if (srcIsE4 && dstIsE4) {
-      r = e.val;
-      resFP = srcFP;
-    } else if (dstIsE4) {
-      r = fpToFP8E4M3FN(ctx, rm, srcFP, ovMode);
-      resFP = fp8E4M3FNToF16(ctx, r);
-    } else if (srcIsE4) {
-      r = fp8E4M3FNToSort(ctx, rm, e.val, *dstSortOpt);
-      resFP = r;
-    } else {
-      r = ctx.fpToFP(rm, e.val, *dstSortOpt);
-      resFP = r;
-    }
-    Z3Expr np = e.np;
-    ec.checkFMF1(op, fmf, srcFP, resFP, np);
-    std::optional<Z3Expr> az =
-        hasNsz
-            ? std::optional<Z3Expr>(resFP.fpIsZero())
-            : (e.anyZero ? std::optional<Z3Expr>(resFP.fpIsZero().land(*e.anyZero)) : std::nullopt);
-    return Elem{r, np, std::nullopt, az};
-  });
-  ec.setRes(op, 0, TensorVal{a.shape, dstEt, std::move(elems)});
-  return true;
-}
-
 static bool intToFPToSMT(Operation &op, ExecContext &ec, bool isSigned, bool nneg = false) {
   Z3Ctx &ctx = ec.ctx();
   const auto &a = std::get<TensorVal>(ec.env[op.getOperand(0)]);
@@ -133,18 +67,11 @@ static bool fpToIntToSMT(Operation &op, ExecContext &ec, bool isSigned) {
   Type dstEt = getElemType(op.getResult(0).getType());
   unsigned dstBW = mlirScalarBitWidth(dstEt);
   bool srcIsE4 = isFP8E4M3FN(a.elemType);
-  unsigned maxExp = (srcIsE4 || isa<Float16Type, Float8E5M2Type>(a.elemType)) ? 15u
-                    : isa<BFloat16Type, Float32Type>(a.elemType)              ? 127u
-                                                                              : 1023u;
-  unsigned sigBits = srcIsE4                           ? 11u
-                     : isa<Float8E5M2Type>(a.elemType) ? 3u
-                     : isa<BFloat16Type>(a.elemType)   ? 8u
-                     : isa<Float16Type>(a.elemType)    ? 11u
-                     : isa<Float32Type>(a.elemType)    ? 24u
-                                                       : 53u;
   auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
     Z3Expr fv = srcIsE4 ? fp8E4M3FNToF16(ctx, e.val) : e.val;
     Z3Sort s = fv.sort();
+    unsigned maxExp = (1u << (s.fpEBits() - 1)) - 1u;
+    unsigned sigBits = s.fpSBits();
     Z3Expr v = isSigned ? ctx.fpToSBV(ctx.rtz(), fv, dstBW) : ctx.fpToUBV(ctx.rtz(), fv, dstBW);
     Z3Expr inRng = fv.fpIsNaN().lnot().land(fv.fpIsInf().lnot());
     if (isSigned) {
@@ -204,39 +131,22 @@ template <> struct OpSMT<arith::IndexCastUIOp> {
 };
 
 template <> struct OpSMT<arith::BitcastOp> {
-  static bool toSMT(arith::BitcastOp o, ExecContext &ec) {
-    Z3Ctx &ctx = ec.ctx();
-    const auto &a = std::get<TensorVal>(ec.env[o.getIn()]);
-    Type rty = o.getType();
-    Type dstEt = getElemType(rty);
-    auto dstSortOpt = mlirScalarToZ3Sort(ctx, dstEt, ec.st.mem.ptrBits());
-    if (!dstSortOpt) {
-      ec.st.errorMsg = "Unsupported bitcast destination type";
-      return false;
-    }
-    auto elems = mapUnaryElems(a.elems, [&](const Elem &e) {
-      if (e.anyZero && !e.anyZero->isFalse())
-        ec.st.addApprox("fastmath_nsz_sign_observable");
-      Z3Expr bv = elemToBV(ctx, e);
-      if (dstSortOpt->isFP())
-        return Elem{ctx.fpFromBV(bv, *dstSortOpt), e.np, bv, std::nullopt};
-      return Elem{bv, e.np};
-    });
-    ec.setRes(*o, 0, TensorVal{getShapeVec(rty), dstEt, std::move(elems)});
-    return true;
-  }
+  static bool toSMT(arith::BitcastOp o, ExecContext &ec) { return bitcastOpToSMT(*o, ec); }
 };
 
 template <> struct OpSMT<arith::ExtFOp> {
   static bool toSMT(arith::ExtFOp o, ExecContext &ec) {
-    return fpWidthCastToSMT(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none));
+    return fpConvertToSMT(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none),
+                          ec.ctx().rne(), FP8OverflowMode::NaN);
   }
 };
 
 template <> struct OpSMT<arith::TruncFOp> {
   static bool toSMT(arith::TruncFOp o, ExecContext &ec) {
-    return fpWidthCastToSMT(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none),
-                            o.getRoundingmode());
+    Z3Expr rm;
+    FP8OverflowMode ovMode;
+    decodeRoundingMode(ec.ctx(), o.getRoundingmode(), rm, ovMode);
+    return fpConvertToSMT(*o, ec, o.getFastmath().value_or(arith::FastMathFlags::none), rm, ovMode);
   }
 };
 

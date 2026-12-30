@@ -186,6 +186,23 @@ public:
   Z3Expr extract(unsigned hi, unsigned lo) const;
   Z3Expr concat(const Z3Expr &lo) const;
 
+  Z3Expr zextOrTrunc(unsigned targetBits) const {
+    unsigned bw = bvSize();
+    if (bw < targetBits)
+      return zext(targetBits - bw);
+    if (bw > targetBits)
+      return extract(targetBits - 1, 0);
+    return *this;
+  }
+  Z3Expr sextOrTrunc(unsigned targetBits) const {
+    unsigned bw = bvSize();
+    if (bw < targetBits)
+      return sext(targetBits - bw);
+    if (bw > targetBits)
+      return extract(targetBits - 1, 0);
+    return *this;
+  }
+
   // Array ops
   Z3Expr select(const Z3Expr &idx) const {
     return Z3Expr(ctx_, Z3_mk_select(ctx_, ast_, idx.ast_));

@@ -56,9 +56,9 @@ Z3_func_decl SharedEnv::getUF(const std::string &name, const std::vector<Z3Sort>
   return f;
 }
 
-SymState::SymState(SharedEnv &shared, unsigned maxUnroll, std::string prefix)
+SymState::SymState(SharedEnv &shared, unsigned maxUnroll)
     : mem(shared.mem), ub(shared.ctx.boolVal(false)), hitUnrollBound(shared.ctx.boolVal(false)),
-      maxUnroll(maxUnroll), shared_(shared), prefix_(std::move(prefix)) {}
+      maxUnroll(maxUnroll), shared_(shared) {}
 
 void SymState::addUB(const Z3Expr &cond) {
   if (cond.isFalse() || hitUnrollBound.isTrue())

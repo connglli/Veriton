@@ -20,15 +20,12 @@ struct RetPairKey {
 
 struct RetPairKeyHash {
   size_t operator()(const RetPairKey &k) const {
-    auto mix = [](size_t h, const void *p) {
-      return h ^ (std::hash<const void *>{}(p) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
-    };
     size_t h = std::hash<const void *>{}(k.sv);
-    h = mix(h, k.snp);
-    h = mix(h, k.saz);
-    h = mix(h, k.tv);
-    h = mix(h, k.tnp);
-    h = mix(h, k.taz);
+    h = hashCombinePtr(h, k.snp);
+    h = hashCombinePtr(h, k.saz);
+    h = hashCombinePtr(h, k.tv);
+    h = hashCombinePtr(h, k.tnp);
+    h = hashCombinePtr(h, k.taz);
     return h;
   }
 };
@@ -71,8 +68,8 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
     symArgs.push_back(std::move(*v));
   }
 
-  SymState srcSt(shared, srcUnroll, "src");
-  SymState tgtSt(shared, tgtUnroll, "tgt");
+  SymState srcSt(shared, srcUnroll);
+  SymState tgtSt(shared, tgtUnroll);
   // Strengthening tt.divisibility/tt.contiguity/tt.constancy on @tgt adds a stricter
   // precondition (UB when violated).
   for (unsigned i = 0; i < tgtArgTys.size(); ++i) {
@@ -91,21 +88,9 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
   if (!SymbolicExecutor(tgtSt).execFunction(tgtFunc, symArgs, tgtRets))
     return {VerifyStatus::Error, "tgt: " + tgtSt.errorMsg, {}, elapsed()};
 
-  if (!srcSt.approxs.empty() || !tgtSt.approxs.empty()) {
-    std::string msg = "Approximations used:";
-    std::vector<std::string> seen;
-    auto addTag = [&](const std::string &a) {
-      if (std::find(seen.begin(), seen.end(), a) == seen.end()) {
-        seen.push_back(a);
-        msg += " " + a;
-      }
-    };
-    for (const auto &a : srcSt.approxs)
-      addTag(a);
-    for (const auto &a : tgtSt.approxs)
-      addTag(a);
-    return {VerifyStatus::Unknown, msg, {}, elapsed()};
-  }
+  if (!srcSt.approxs.empty() || !tgtSt.approxs.empty())
+    return {
+        VerifyStatus::Unknown, formatApproxReason({&srcSt.approxs, &tgtSt.approxs}), {}, elapsed()};
 
   if (!srcResTys.empty() && srcRets.size() != srcResTys.size() && srcSt.ub.isFalse() &&
       srcSt.hitUnrollBound.isFalse())
@@ -208,43 +193,13 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
                         /*hasSmtStats=*/true};
   };
 
-  // Guard against vacuous proofs where every defined execution hits the unroll bound
-  // (e.g., a static loop with trip count > --unroll or a CFG loop that never returns).
-  // Setting validRead/validWrite to all-true is equisatisfiable (they appear only
-  // with positive polarity in !srcSt.ub) and avoids bit-blasting large memory arrays.
-  auto isVacuousUnrollBound = [&]() -> bool {
-    if (srcSt.hitUnrollBound.isFalse() && tgtSt.hitUnrollBound.isFalse())
-      return false;
-    if (srcSt.ub.isTrue())
-      return false;
-    Z3Sort slotSort = ctx.bvSort(shared.mem.ptrBits - shared.mem.granShift);
-    Z3Expr allValid = ctx.constArray(slotSort, ctx.boolVal(true));
-    auto addBase = [&](Z3Solver &s) {
-      for (const auto &p : preconds)
-        if (!p.isTrue())
-          s.add(p);
-      s.add(shared.mem.validRead.eq(allValid));
-      s.add(shared.mem.validWrite.eq(allValid));
-      if (!srcSt.ub.isFalse())
-        s.add(srcSt.ub.lnot());
-    };
-    if (!srcSt.hitUnrollBound.isTrue() && !tgtSt.hitUnrollBound.isTrue()) {
-      Z3Solver boundSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
-      addBase(boundSolver);
-      if (!srcSt.hitUnrollBound.isFalse())
-        boundSolver.add(srcSt.hitUnrollBound.lnot());
-      if (!tgtSt.hitUnrollBound.isFalse())
-        boundSolver.add(tgtSt.hitUnrollBound.lnot());
-      if (boundSolver.check() == Z3_L_TRUE)
-        return false;
-    }
-    Z3Solver defSolver(ctx, std::min<unsigned>(opts.timeoutMs, 3000));
-    addBase(defSolver);
-    return defSolver.check() != Z3_L_FALSE;
+  auto checkVacuousBound = [&]() {
+    return isVacuousUnrollBound(ctx, shared, preconds, srcSt.ub,
+                                {&srcSt.hitUnrollBound, &tgtSt.hitUnrollBound}, opts.timeoutMs);
   };
 
   if (!needUBCheck && !needRetCheck && !needMemCheck && !needVolCheck) {
-    if (isVacuousUnrollBound())
+    if (checkVacuousBound())
       return finish(VerifyStatus::Unknown,
                     "All defined executions exceed unroll bound; increase --unroll");
     stats.syntacticFastPath = true;
@@ -253,23 +208,12 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
 
   // Reuse one scope-0 Z3Solver across checks via reset() so Z3 runs full
   // non-incremental tactics without rebuilding tactic objects or pushing scopes.
-  Z3Solver solver(ctx, opts.timeoutMs);
-  bool solverDirty = false;
+  ReusableSolver reusable(ctx, opts.timeoutMs);
   auto prepareSolver = [&](unsigned timeoutMs) {
-    if (solverDirty)
-      solver.reset();
-    solver.setTimeout(timeoutMs);
-    for (const auto &p : preconds)
-      if (!p.isTrue())
-        solver.add(p);
-    if (!srcSt.hitUnrollBound.isFalse())
-      solver.add(srcSt.hitUnrollBound.lnot());
-    if (!tgtSt.hitUnrollBound.isFalse())
-      solver.add(tgtSt.hitUnrollBound.lnot());
-    if (!srcSt.ub.isFalse())
-      solver.add(srcSt.ub.lnot());
-    solverDirty = true;
+    reusable.prepare(preconds, {&srcSt.hitUnrollBound, &tgtSt.hitUnrollBound, &srcSt.ub},
+                     timeoutMs);
   };
+  Z3Solver &solver = reusable.solver();
   auto runCheck = [&](const char *label, Z3Solver &s) -> Z3_lbool {
     ++stats.solverChecks;
     if (opts.dumpSMT)
@@ -351,29 +295,10 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
         auto cex =
             extractCex(ctx, m, symArgs, srcRets, tgtRets, opts.cexFull, true, &shared, &usedGrid);
         bool isPoison = false;
-        auto checkElemPoison = [&](const Elem &se, const Elem &te) {
-          if (m.eval(se.np).isTrue() && m.eval(te.np).isFalse())
+        for (const auto &pv : poisonViols) {
+          if (m.eval(pv).isTrue()) {
             isPoison = true;
-        };
-        for (size_t i = 0; i < srcRets.size(); ++i) {
-          if (std::holds_alternative<TensorVal>(srcRets[i])) {
-            const auto &sr = std::get<TensorVal>(srcRets[i]);
-            const auto &tr = std::get<TensorVal>(tgtRets[i]);
-            for (size_t k = 0; k < sr.numel(); ++k)
-              checkElemPoison(sr.elems[k], tr.elems[k]);
-          } else if (std::holds_alternative<TensorDescVal>(srcRets[i])) {
-            const auto &sd = std::get<TensorDescVal>(srcRets[i]);
-            const auto &td = std::get<TensorDescVal>(tgtRets[i]);
-            checkElemPoison(sd.base, td.base);
-            for (size_t d = 0; d < sd.shape.size(); ++d)
-              checkElemPoison(sd.shape[d], td.shape[d]);
-            for (size_t d = 0; d < sd.strides.size(); ++d)
-              checkElemPoison(sd.strides[d], td.strides[d]);
-          } else if (std::holds_alternative<BufferDescVal>(srcRets[i])) {
-            const auto &sb = std::get<BufferDescVal>(srcRets[i]);
-            const auto &tb = std::get<BufferDescVal>(tgtRets[i]);
-            checkElemPoison(sb.base, tb.base);
-            checkElemPoison(sb.numRecords, tb.numRecords);
+            break;
           }
         }
         if (!isPoison) {
@@ -432,7 +357,7 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
                     "Solver unknown on volatile accesses: " + solver.reasonUnknown());
   }
 
-  if (isVacuousUnrollBound())
+  if (checkVacuousBound())
     return finish(VerifyStatus::Unknown,
                   "All defined executions exceed unroll bound; increase --unroll");
 

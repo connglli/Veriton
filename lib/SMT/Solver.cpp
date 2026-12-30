@@ -5,11 +5,19 @@
 #include "veriton/Z3Wrap.h"
 
 #include <algorithm>
-#include <unordered_map>
 
 namespace veriton {
 
 namespace {
+
+struct ParamsRef {
+  Z3_context c;
+  Z3_params p;
+  explicit ParamsRef(Z3_context ctx) : c(ctx), p(Z3_mk_params(ctx)) { Z3_params_inc_ref(c, p); }
+  ~ParamsRef() { Z3_params_dec_ref(c, p); }
+  ParamsRef(const ParamsRef &) = delete;
+  ParamsRef &operator=(const ParamsRef &) = delete;
+};
 
 struct TacticRef {
   Z3_context c;
@@ -59,13 +67,11 @@ static TacticRef condTactic(Z3_context c, const ProbeRef &p, const TacticRef &t1
 static Z3_solver buildTacticSolver(Z3_context c) {
   // Configured simplify pass (matches Alive2's algebraic/ite/bv rewrites).
   TacticRef simpBase = mkTactic(c, "simplify");
-  Z3_params sp = Z3_mk_params(c);
-  Z3_params_inc_ref(c, sp);
-  Z3_params_set_bool(c, sp, Z3_mk_string_symbol(c, "elim_and"), true);
-  Z3_params_set_bool(c, sp, Z3_mk_string_symbol(c, "bv_ite2id"), true);
-  Z3_params_set_bool(c, sp, Z3_mk_string_symbol(c, "flat"), true);
-  TacticRef simp(c, Z3_tactic_using_params(c, simpBase.t, sp));
-  Z3_params_dec_ref(c, sp);
+  ParamsRef sp(c);
+  Z3_params_set_bool(c, sp.p, Z3_mk_string_symbol(c, "elim_and"), true);
+  Z3_params_set_bool(c, sp.p, Z3_mk_string_symbol(c, "bv_ite2id"), true);
+  Z3_params_set_bool(c, sp.p, Z3_mk_string_symbol(c, "flat"), true);
+  TacticRef simp(c, Z3_tactic_using_params(c, simpBase.t, sp.p));
 
   TacticRef propVals = mkTactic(c, "propagate-values");
   TacticRef ctxSimpBase = mkTactic(c, "ctx-simplify");
@@ -74,13 +80,11 @@ static Z3_solver buildTacticSolver(Z3_context c) {
   TacticRef ctxSimp(c, Z3_tactic_or_else(c, ctxSimpBounded.t, skip.t));
   TacticRef qfbv = mkTactic(c, "qfbv");
   TacticRef qffpbvBase = mkTactic(c, "qffpbv");
-  Z3_params fpParams = Z3_mk_params(c);
-  Z3_params_inc_ref(c, fpParams);
+  ParamsRef fpParams(c);
   // Prefer false-phase assignments so FP counterexamples favor finite/zero values over NaNs.
-  Z3_params_set_symbol(c, fpParams, Z3_mk_string_symbol(c, "phase"),
+  Z3_params_set_symbol(c, fpParams.p, Z3_mk_string_symbol(c, "phase"),
                        Z3_mk_string_symbol(c, "always_false"));
-  TacticRef qffpbv(c, Z3_tactic_using_params(c, qffpbvBase.t, fpParams));
-  Z3_params_dec_ref(c, fpParams);
+  TacticRef qffpbv(c, Z3_tactic_using_params(c, qffpbvBase.t, fpParams.p));
   TacticRef solveEqs = mkTactic(c, "solve-eqs");
   TacticRef smt = mkTactic(c, "smt");
 
@@ -135,11 +139,9 @@ void Z3Solver::reset() {
 
 void Z3Solver::setTimeout(unsigned timeoutMs) {
   timeoutMs_ = timeoutMs;
-  Z3_params p = Z3_mk_params(ctx_);
-  Z3_params_inc_ref(ctx_, p);
-  Z3_params_set_uint(ctx_, p, Z3_mk_string_symbol(ctx_, "timeout"), timeoutMs);
-  Z3_solver_set_params(ctx_, s_, p);
-  Z3_params_dec_ref(ctx_, p);
+  ParamsRef p(ctx_);
+  Z3_params_set_uint(ctx_, p.p, Z3_mk_string_symbol(ctx_, "timeout"), timeoutMs);
+  Z3_solver_set_params(ctx_, s_, p.p);
 }
 
 std::string Z3Solver::toSMTLIB2() const {
@@ -219,12 +221,10 @@ Z3Expr FPAbstractor::abstractExpr(const Z3Expr &e) {
     if (isHeavyFP) {
       abstractedAny = true;
       // IEEE-754 add/mul are commutative in value (and fma(rm, a, b, c) in a, b).
-      if ((dk == Z3_OP_FPA_ADD || dk == Z3_OP_FPA_MUL) && nargs == 3) {
-        if (Z3_get_ast_id(c, newArgs[1]) > Z3_get_ast_id(c, newArgs[2]))
-          std::swap(newArgs[1], newArgs[2]);
-      } else if (dk == Z3_OP_FPA_FMA && nargs == 4) {
-        if (Z3_get_ast_id(c, newArgs[1]) > Z3_get_ast_id(c, newArgs[2]))
-          std::swap(newArgs[1], newArgs[2]);
+      if ((((dk == Z3_OP_FPA_ADD || dk == Z3_OP_FPA_MUL) && nargs == 3) ||
+           (dk == Z3_OP_FPA_FMA && nargs == 4)) &&
+          Z3_get_ast_id(c, newArgs[1]) > Z3_get_ast_id(c, newArgs[2])) {
+        std::swap(newArgs[1], newArgs[2]);
       }
       Z3_func_decl uf = getOrMakeUF(dk, newArgs, Z3_get_sort(c, a));
       out = Z3_mk_app(c, uf, nargs, newArgs.data());

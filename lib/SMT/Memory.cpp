@@ -83,11 +83,7 @@ Elem iteElem(Z3Ctx &ctx, const Z3Expr &c, const Elem &a, const Elem &b) {
     return a;
   if (c.isFalse())
     return b;
-  if (a.val.raw() == b.val.raw() && a.np.raw() == b.np.raw() &&
-      ((!a.rawBits && !b.rawBits) ||
-       (a.rawBits && b.rawBits && a.rawBits->raw() == b.rawBits->raw())) &&
-      ((!a.anyZero && !b.anyZero) ||
-       (a.anyZero && b.anyZero && a.anyZero->raw() == b.anyZero->raw())))
+  if (sameElem(a, b))
     return a;
   std::optional<Z3Expr> rb;
   if (a.rawBits || b.rawBits)
@@ -120,16 +116,15 @@ GlobalMemEnv::GlobalMemEnv(Z3Ctx &c, const GlobalMemConfig &cfg)
   validWrite = ctx.constVar("valid_write", ctx.arraySort(slotSort, bSort));
 }
 
-static Elem decodeVolatileRead(Z3Ctx &ctx, const Z3Expr &rawBV, const Z3Expr &np, Type elemTy,
-                               unsigned ptrBits, bool trackFPRawBits) {
+static Elem decodeLoadedBV(Z3Ctx &ctx, const Z3Expr &rawBV, const Z3Expr &np, Type elemTy,
+                           unsigned nbytes, unsigned ptrBits, bool trackFPRawBits) {
   auto sortOpt = mlirScalarToZ3Sort(ctx, elemTy, ptrBits);
   assert(sortOpt.has_value());
-  unsigned nbytes = mlirScalarByteWidth(elemTy);
-  unsigned bw = mlirScalarBitWidth(elemTy);
   if (sortOpt->isFP()) {
+    unsigned bw = mlirScalarBitWidth(elemTy);
     Z3Expr bits = (bw < 8 * nbytes) ? rawBV.extract(bw - 1, 0) : rawBV;
     std::optional<Z3Expr> rb = trackFPRawBits ? std::optional<Z3Expr>(bits) : std::nullopt;
-    return Elem{ctx.fpFromBV(bits, *sortOpt), np, rb, std::nullopt};
+    return Elem{ctx.fpFromBV(bits, *sortOpt), np, std::move(rb), std::nullopt};
   }
   unsigned sbw = sortOpt->bvSize();
   Z3Expr v = (sbw < 8 * nbytes) ? rawBV.extract(sbw - 1, 0) : rawBV;
@@ -150,7 +145,7 @@ Elem GlobalMemEnv::getVolatileRead(const Z3Expr &seqIdx, Type elemTy) {
   }
   Z3Expr rawBV = it->second.first.select(seqIdx);
   Z3Expr np = allowPoisonInput ? it->second.second.select(seqIdx) : ctx.boolVal(true);
-  return decodeVolatileRead(ctx, rawBV, np, elemTy, ptrBits, trackFPRawBits);
+  return decodeLoadedBV(ctx, rawBV, np, elemTy, nbytes, ptrBits, trackFPRawBits);
 }
 
 MemoryState::MemoryState(GlobalMemEnv &env)
@@ -174,10 +169,6 @@ struct SlotAddrInfo {
   uint64_t constSlotVal = 0;
 };
 
-static uint64_t maskSlotBits(uint64_t v, unsigned bits) {
-  return (bits >= 64) ? v : (v & ((1ULL << bits) - 1ULL));
-}
-
 // Decompose a slot address into (baseAst, constOff) modulo 2^slotBits for sound
 // syntactic store-to-load forwarding: base + c1 != base + c2 iff c1 != c2 (mod 2^W).
 static SlotAddrInfo decomposeSlotAddr(const Z3Expr &slot, unsigned slotBits) {
@@ -185,7 +176,7 @@ static SlotAddrInfo decomposeSlotAddr(const Z3Expr &slot, unsigned slotBits) {
   uint64_t cv = 0;
   if (slotBits <= 64 && slot.isBVNumeral(cv)) {
     info.isConstSlot = true;
-    info.constSlotVal = maskSlotBits(cv, slotBits);
+    info.constSlotVal = maskBits(cv, slotBits);
     info.baseAst = nullptr;
     info.constOff = info.constSlotVal;
     return info;
@@ -204,10 +195,10 @@ static SlotAddrInfo decomposeSlotAddr(const Z3Expr &slot, unsigned slotBits) {
     Z3Expr a1(c, Z3_get_app_arg(c, app, 1));
     uint64_t k = 0;
     if (a1.isBVNumeral(k)) {
-      off = maskSlotBits(off + k, slotBits);
+      off = maskBits(off + k, slotBits);
       cur = a0.raw();
     } else if (a0.isBVNumeral(k)) {
-      off = maskSlotBits(off + k, slotBits);
+      off = maskBits(off + k, slotBits);
       cur = a1.raw();
     } else {
       break;
@@ -216,6 +207,26 @@ static SlotAddrInfo decomposeSlotAddr(const Z3Expr &slot, unsigned slotBits) {
   info.baseAst = cur;
   info.constOff = off;
   return info;
+}
+
+static Z3Expr slotsPermitted(Z3Ctx &ctx, const Z3Expr &permArr, const Z3Expr &baseSlot,
+                             unsigned nSlots, unsigned slotBits) {
+  std::vector<Z3Expr> valids;
+  valids.reserve(nSlots);
+  for (unsigned k = 0; k < nSlots; ++k) {
+    Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx.bvVal(k, slotBits));
+    valids.push_back(permArr.select(slot));
+  }
+  return ctx.mkAnd(valids);
+}
+
+static void appendGuardedCopies(std::vector<PendingAsyncCopy> &dst,
+                                const std::vector<PendingAsyncCopy> &src, const Z3Expr &guard) {
+  for (auto c : src) {
+    c.pathCond = guard.land(c.pathCond);
+    if (!c.pathCond.isFalse())
+      dst.push_back(std::move(c));
+  }
 }
 
 } // namespace
@@ -303,16 +314,7 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy, co
   for (int k = static_cast<int>(nSlots) - 2; k >= 0; --k)
     rawBV = rawBV.concat(chunks[k]);
   Z3Expr allNp = memNpAllTrue_ ? ctx().boolVal(true) : ctx().mkAnd(nps);
-
-  auto sortOpt = mlirScalarToZ3Sort(ctx(), elemTy, pbw);
-  if (sortOpt->isFP()) {
-    std::optional<Z3Expr> rb = env_.trackFPRawBits ? std::optional<Z3Expr>(rawBV) : std::nullopt;
-    return Elem{ctx().fpFromBV(rawBV, *sortOpt), allNp, std::move(rb), std::nullopt};
-  }
-  unsigned bits = sortOpt->bvSize();
-  if (bits < nbytes * 8)
-    rawBV = rawBV.extract(bits - 1, 0);
-  return Elem{rawBV, allNp};
+  return decodeLoadedBV(ctx(), rawBV, allNp, elemTy, nbytes, pbw, env_.trackFPRawBits);
 }
 
 Elem MemoryState::loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy,
@@ -326,13 +328,8 @@ Elem MemoryState::loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, Type el
   assert(nbytes % G == 0 && "volatile load byte width must be a multiple of memory granularity");
   unsigned nSlots = nbytes / G;
   Z3Expr baseSlot = (s == 0) ? addr : addr.extract(pbw - 1, s);
-  std::vector<Z3Expr> valids;
-  valids.reserve(nSlots);
-  for (unsigned k = 0; k < nSlots; ++k) {
-    Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
-    valids.push_back(env_.validRead.select(slot));
-  }
-  recordUB(ctx(), ubOut, active.land(ctx().mkAnd(valids).lnot()));
+  recordUB(ctx(), ubOut,
+           active.land(slotsPermitted(ctx(), env_.validRead, baseSlot, nSlots, slotBits).lnot()));
   Z3Expr curIdx = allPriorVolTrue_ ? ctx().bvVal(static_cast<uint64_t>(volatileEvents_.size()), 32)
                                    : activeVolCount_;
   Elem res = env_.getVolatileRead(curIdx, elemTy);
@@ -365,14 +362,8 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy, con
   assert(nbytes % G == 0 && "store byte width must be a multiple of memory granularity");
   unsigned nSlots = nbytes / G;
   Z3Expr baseSlot = (s == 0) ? addr : addr.extract(pbw - 1, s);
-
-  std::vector<Z3Expr> valids;
-  valids.reserve(nSlots);
-  for (unsigned k = 0; k < nSlots; ++k) {
-    Z3Expr slot = (k == 0) ? baseSlot : baseSlot.bvadd(ctx().bvVal(k, slotBits));
-    valids.push_back(env_.validWrite.select(slot));
-  }
-  recordUB(ctx(), ubOut, active.land(ctx().mkAnd(valids).lnot()));
+  recordUB(ctx(), ubOut,
+           active.land(slotsPermitted(ctx(), env_.validWrite, baseSlot, nSlots, slotBits).lnot()));
   bool dupRange = false;
   for (const auto &wr : writtenAddrs_) {
     if (wr.baseSlot.raw() == baseSlot.raw() && wr.nSlots == nSlots &&
@@ -604,17 +595,10 @@ void MemoryState::mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
   }
   smem_ = std::move(merged);
 
+  Z3Expr notCond = cond.lnot();
   curAsyncGroup_.clear();
-  for (auto c : tSnap.curAsyncGroup) {
-    c.pathCond = cond.land(c.pathCond);
-    if (!c.pathCond.isFalse())
-      curAsyncGroup_.push_back(std::move(c));
-  }
-  for (auto c : fSnap.curAsyncGroup) {
-    c.pathCond = cond.lnot().land(c.pathCond);
-    if (!c.pathCond.isFalse())
-      curAsyncGroup_.push_back(std::move(c));
-  }
+  appendGuardedCopies(curAsyncGroup_, tSnap.curAsyncGroup, cond);
+  appendGuardedCopies(curAsyncGroup_, fSnap.curAsyncGroup, notCond);
   // Align pending async groups from the back because async_wait(num) retains
   // the newest `num` committed groups and drains older groups from the front.
   size_t tSz = tSnap.pendingAsyncGroups.size();
@@ -622,22 +606,11 @@ void MemoryState::mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
   size_t mSz = std::max(tSz, fSz);
   pendingAsyncGroups_.clear();
   pendingAsyncGroups_.resize(mSz);
-  for (size_t gi = 0; gi < tSz; ++gi) {
-    size_t dstIdx = (mSz - tSz) + gi;
-    for (auto c : tSnap.pendingAsyncGroups[gi]) {
-      c.pathCond = cond.land(c.pathCond);
-      if (!c.pathCond.isFalse())
-        pendingAsyncGroups_[dstIdx].push_back(std::move(c));
-    }
-  }
-  for (size_t gi = 0; gi < fSz; ++gi) {
-    size_t dstIdx = (mSz - fSz) + gi;
-    for (auto c : fSnap.pendingAsyncGroups[gi]) {
-      c.pathCond = cond.lnot().land(c.pathCond);
-      if (!c.pathCond.isFalse())
-        pendingAsyncGroups_[dstIdx].push_back(std::move(c));
-    }
-  }
+  for (size_t gi = 0; gi < tSz; ++gi)
+    appendGuardedCopies(pendingAsyncGroups_[(mSz - tSz) + gi], tSnap.pendingAsyncGroups[gi], cond);
+  for (size_t gi = 0; gi < fSz; ++gi)
+    appendGuardedCopies(pendingAsyncGroups_[(mSz - fSz) + gi], fSnap.pendingAsyncGroups[gi],
+                        notCond);
 }
 
 } // namespace veriton

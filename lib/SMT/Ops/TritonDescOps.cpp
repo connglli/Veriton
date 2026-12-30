@@ -53,10 +53,8 @@ static bool forEachDescElem(ExecContext &ec, const TensorDescVal &td, ValueRange
   for (size_t d = 0; d < rank; ++d) {
     metaOk = metaOk.land(idxElems[d].np).land(td.shape[d].np);
     strideOk = strideOk.land(td.strides[d].np);
-    Z3Expr iv = idxElems[d].val;
-    idx64.push_back((iv.bvSize() < 64) ? iv.sext(64 - iv.bvSize()) : iv);
-    Z3Expr sv = td.shape[d].val;
-    shape64.push_back((sv.bvSize() < 64) ? sv.zext(64 - sv.bvSize()) : sv);
+    idx64.push_back(idxElems[d].val.sextOrTrunc(64));
+    shape64.push_back(td.shape[d].val.zextOrTrunc(64));
   }
   ec.st.addUB(ec.pathCond.land(metaOk.lnot()));
 
@@ -84,9 +82,7 @@ static bool forEachDescElem(ExecContext &ec, const TensorDescVal &td, ValueRange
       inBounds = inBounds.land(dimInBounds[d][c]);
       totalOff64 = totalOff64.bvadd(dimTerm[d][c]);
     }
-    Z3Expr byteOff = totalOff64.bvmul(elemBytes64);
-    if (ptrBits < 64)
-      byteOff = byteOff.extract(ptrBits - 1, 0);
+    Z3Expr byteOff = totalOff64.bvmul(elemBytes64).zextOrTrunc(ptrBits);
     Z3Expr active = ec.pathCond.land(inBounds);
     ec.st.addUB(active.land(strideOk.lnot()));
     fn(f, td.base.val.bvadd(byteOff), inBounds, active);
@@ -109,9 +105,9 @@ static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td, V
   unsigned nbytes = mlirScalarByteWidth(ety);
   unsigned ptrBits = ec.st.mem.ptrBits();
   Z3Expr zero64 = ctx.bvVal(0, 64), elemBytes64 = ctx.bvVal(nbytes, 64);
-  Z3Expr shape0 = td.shape[0].val.zext(64 - td.shape[0].val.bvSize());
-  Z3Expr shape1 = td.shape[1].val.zext(64 - td.shape[1].val.bvSize());
-  Z3Expr y64 = (yOffE.val.bvSize() < 64) ? yOffE.val.sext(64 - yOffE.val.bvSize()) : yOffE.val;
+  Z3Expr shape0 = td.shape[0].val.zextOrTrunc(64);
+  Z3Expr shape1 = td.shape[1].val.zextOrTrunc(64);
+  Z3Expr y64 = yOffE.val.sextOrTrunc(64);
   ec.st.addUB(ec.pathCond.land(yOffE.np.land(td.shape[0].np).land(td.shape[1].np).lnot()));
   Z3Expr strideOk = td.base.np.land(td.strides[0].np).land(td.strides[1].np);
 
@@ -127,15 +123,13 @@ static bool forEachGatherScatterElem(ExecContext &ec, const TensorDescVal &td, V
   for (int64_t r = 0; r < bsh[0]; ++r) {
     const Elem &xe = xOffT.elems[static_cast<size_t>(r)];
     ec.st.addUB(ec.pathCond.land(xe.np.lnot()));
-    Z3Expr off0 = (xe.val.bvSize() < 64) ? xe.val.sext(64 - xe.val.bvSize()) : xe.val;
+    Z3Expr off0 = xe.val.sextOrTrunc(64);
     Z3Expr rowOk = off0.bvsge(zero64).land(off0.bvslt(shape0));
     Z3Expr rowTerm = off0.bvmul(td.strides[0].val);
     for (int64_t c = 0; c < bsh[1]; ++c) {
       size_t cu = static_cast<size_t>(c);
       Z3Expr inBounds = rowOk.land(colOk[cu]);
-      Z3Expr byteOff = rowTerm.bvadd(colTerm[cu]).bvmul(elemBytes64);
-      if (ptrBits < 64)
-        byteOff = byteOff.extract(ptrBits - 1, 0);
+      Z3Expr byteOff = rowTerm.bvadd(colTerm[cu]).bvmul(elemBytes64).zextOrTrunc(ptrBits);
       Z3Expr active = ec.pathCond.land(inBounds);
       ec.st.addUB(active.land(strideOk.lnot()));
       fn(static_cast<size_t>(r * bsh[1] + c), td.base.val.bvadd(byteOff), inBounds, active);
@@ -168,11 +162,7 @@ static void forEachBufferElem(ExecContext &ec, Value ptrV, Value offsV, Value ma
   Z3Expr numRec64 = numRec.val.zext(32);
 
   for (size_t i = 0; i < offT.numel(); ++i) {
-    Z3Expr m = ctx.boolVal(true);
-    if (maskT) {
-      ec.st.addUB(ec.pathCond.land(maskT->elems[i].np.lnot()));
-      m = maskT->elems[i].val.eq(ctx.bvVal(1, 1));
-    }
+    Z3Expr m = evalMaskLane(ec, maskT, i);
     Z3Expr active = ec.pathCond.land(m);
     const Elem &eo = offT.elems[i];
     Z3Expr offNp = eo.np;
@@ -181,12 +171,7 @@ static void forEachBufferElem(ExecContext &ec, Value ptrV, Value offsV, Value ma
     if (soffT) {
       const Elem &es = (soffT->numel() == 1) ? soffT->elems[0] : soffT->elems[i];
       offNp = offNp.land(es.np);
-      Z3Expr sv = es.val;
-      if (sv.bvSize() > 32)
-        sv = sv.extract(31, 0);
-      else if (sv.bvSize() < 32)
-        sv = sv.sext(32 - sv.bvSize());
-      sOffBytes32 = sv.bvmul(elemBytes32);
+      sOffBytes32 = es.val.sextOrTrunc(32).bvmul(elemBytes32);
     }
     ec.st.addUB(active.land(basePtr.np.lnot().lor(numRec.np.lnot()).lor(offNp.lnot())));
     Z3Expr totalOff64 = vOffBytes32.zext(32).bvadd(sOffBytes32.zext(32));

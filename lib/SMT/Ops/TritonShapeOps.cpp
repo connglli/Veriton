@@ -155,8 +155,7 @@ template <> struct OpSMT<triton::GatherOp> {
       unsigned cmpBW = std::max(ibw, 64u);
       // Match Triton's GatherOpToLLVM::convertIndexToI32: sub-32-bit indices are
       // zero-extended (negative indices do not make sense for i1/i8/i16).
-      Z3Expr idxW = (ibw < 32) ? ei.val.zext(cmpBW - ibw)
-                               : ((ibw < cmpBW) ? ei.val.sext(cmpBW - ibw) : ei.val);
+      Z3Expr idxW = (ibw < 32) ? ei.val.zextOrTrunc(cmpBW) : ei.val.sextOrTrunc(cmpBW);
       Z3Expr inRng = idxW.bvsge(ctx.bvVal(0, cmpBW))
                          .land(idxW.bvslt(ctx.bvVal(static_cast<uint64_t>(axisLen), cmpBW)));
       Elem cur{defaultScalarVal(ctx, src.elemType, ec.st.mem.ptrBits()), ctx.boolVal(false)};

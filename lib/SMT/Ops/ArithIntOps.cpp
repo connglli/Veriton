@@ -38,6 +38,26 @@ static Z3Expr evalCmpI(arith::CmpIPredicate pred, const Z3Expr &a, const Z3Expr 
   llvm_unreachable("unhandled CmpIPredicate");
 }
 
+static Elem makeFloatConstElem(Z3Ctx &ctx, const llvm::APFloat &apf, Type ety, bool trackRawBits) {
+  std::optional<Z3Expr> rb;
+  if (trackRawBits && !isFP8E4M3FN(ety))
+    rb = apIntToBV(ctx, apf.bitcastToAPInt());
+  return Elem{apFloatToFP(ctx, apf, ety), ctx.boolVal(true), std::move(rb), std::nullopt};
+}
+
+static bool rightShiftToSMT(Operation &op, ExecContext &ec, bool isSigned, bool exact) {
+  Z3Ctx &ctx = ec.ctx();
+  return ec.runIntBinOp(op,
+                        [&](const Z3Expr &x, const Z3Expr &y, bool, bool, Z3Expr &np, Z3Expr &) {
+                          unsigned bw = x.bvSize();
+                          Z3Expr r = isSigned ? x.bvashr(y) : x.bvlshr(y);
+                          np = y.bvult(ctx.bvVal(bw, bw));
+                          if (exact)
+                            np = np.land(r.bvshl(y).eq(x));
+                          return r;
+                        });
+}
+
 } // namespace
 
 template <> struct OpSMT<arith::ConstantOp> {
@@ -50,41 +70,29 @@ template <> struct OpSMT<arith::ConstantOp> {
       ec.st.errorMsg = "Unsupported constant scalar type";
       return false;
     }
+    bool trackRB = ec.st.shared().mem.trackFPRawBits;
     TensorVal tv{shape, ety, {}};
     Attribute val = cst.getValue();
     if (auto ia = dyn_cast<IntegerAttr>(val)) {
       tv.elems.push_back(Elem{apIntToBV(ctx, ia.getValue()), ctx.boolVal(true)});
     } else if (auto fa = dyn_cast<FloatAttr>(val)) {
-      std::optional<Z3Expr> rb;
-      if (ec.st.shared().mem.trackFPRawBits && !isFP8E4M3FN(ety))
-        rb = apIntToBV(ctx, fa.getValue().bitcastToAPInt());
-      tv.elems.push_back(Elem{apFloatToFP(ctx, fa.getValue(), ety), ctx.boolVal(true),
-                              std::move(rb), std::nullopt});
+      tv.elems.push_back(makeFloatConstElem(ctx, fa.getValue(), ety, trackRB));
     } else if (auto dea = dyn_cast<DenseElementsAttr>(val)) {
       size_t n = numelFromShape(shape);
       tv.elems.reserve(n);
       if (dea.isSplat()) {
         Elem e{defaultScalarVal(ctx, ety), ctx.boolVal(true)};
-        if (isa<IntegerType, IndexType>(ety)) {
+        if (isa<IntegerType, IndexType>(ety))
           e.val = apIntToBV(ctx, dea.getSplatValue<llvm::APInt>());
-        } else if (isa<FloatType>(ety)) {
-          llvm::APFloat apf = dea.getSplatValue<llvm::APFloat>();
-          e.val = apFloatToFP(ctx, apf, ety);
-          if (ec.st.shared().mem.trackFPRawBits && !isFP8E4M3FN(ety))
-            e.rawBits = apIntToBV(ctx, apf.bitcastToAPInt());
-        }
-        tv.elems.assign(n, e);
+        else if (isa<FloatType>(ety))
+          e = makeFloatConstElem(ctx, dea.getSplatValue<llvm::APFloat>(), ety, trackRB);
+        tv.elems.assign(n, std::move(e));
       } else if (isa<IntegerType, IndexType>(ety)) {
         for (const llvm::APInt &ap : dea.getValues<llvm::APInt>())
           tv.elems.push_back(Elem{apIntToBV(ctx, ap), ctx.boolVal(true)});
       } else if (isa<FloatType>(ety)) {
-        for (const llvm::APFloat &apf : dea.getValues<llvm::APFloat>()) {
-          std::optional<Z3Expr> rb;
-          if (ec.st.shared().mem.trackFPRawBits && !isFP8E4M3FN(ety))
-            rb = apIntToBV(ctx, apf.bitcastToAPInt());
-          tv.elems.push_back(
-              Elem{apFloatToFP(ctx, apf, ety), ctx.boolVal(true), std::move(rb), std::nullopt});
-        }
+        for (const llvm::APFloat &apf : dea.getValues<llvm::APFloat>())
+          tv.elems.push_back(makeFloatConstElem(ctx, apf, ety, trackRB));
       } else {
         ec.st.errorMsg = "Unsupported DenseElementsAttr element type";
         return false;
@@ -328,33 +336,13 @@ template <> struct OpSMT<arith::ShLIOp> {
 
 template <> struct OpSMT<arith::ShRSIOp> {
   static bool toSMT(arith::ShRSIOp o, ExecContext &ec) {
-    Z3Ctx &ctx = ec.ctx();
-    bool exact = o.getIsExact();
-    return ec.runIntBinOp(*o,
-                          [&](const Z3Expr &x, const Z3Expr &y, bool, bool, Z3Expr &np, Z3Expr &) {
-                            unsigned bw = x.bvSize();
-                            Z3Expr r = x.bvashr(y);
-                            np = y.bvult(ctx.bvVal(bw, bw));
-                            if (exact)
-                              np = np.land(r.bvshl(y).eq(x));
-                            return r;
-                          });
+    return rightShiftToSMT(*o, ec, /*isSigned=*/true, o.getIsExact());
   }
 };
 
 template <> struct OpSMT<arith::ShRUIOp> {
   static bool toSMT(arith::ShRUIOp o, ExecContext &ec) {
-    Z3Ctx &ctx = ec.ctx();
-    bool exact = o.getIsExact();
-    return ec.runIntBinOp(*o,
-                          [&](const Z3Expr &x, const Z3Expr &y, bool, bool, Z3Expr &np, Z3Expr &) {
-                            unsigned bw = x.bvSize();
-                            Z3Expr r = x.bvlshr(y);
-                            np = y.bvult(ctx.bvVal(bw, bw));
-                            if (exact)
-                              np = np.land(r.bvshl(y).eq(x));
-                            return r;
-                          });
+    return rightShiftToSMT(*o, ec, /*isSigned=*/false, o.getIsExact());
   }
 };
 

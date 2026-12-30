@@ -31,13 +31,25 @@ static bool isMemoryFreeRegion(Region &r) {
   return pure;
 }
 
-static void eraseBlockVals(llvm::DenseMap<Value, SymVal> &env, Block &blk) {
-  for (BlockArgument arg : blk.getArguments())
-    env.erase(arg);
-  blk.walk([&](Operation *op) {
-    for (Value res : op->getResults())
-      env.erase(res);
-  });
+static void appendElemKey(std::vector<Z3_ast> &key, const Elem &e) {
+  key.push_back(e.val.raw());
+  key.push_back(e.np.raw());
+  key.push_back(e.rawBits ? e.rawBits->raw() : nullptr);
+  key.push_back(e.anyZero ? e.anyZero->raw() : nullptr);
+}
+
+static bool execCombineStep(Block &comb, size_t nIn, const std::vector<SymVal> &accs,
+                            const std::vector<SymVal> &cur, ExecContext &ec,
+                            std::vector<SymVal> &nextAccs) {
+  for (size_t r = 0; r < nIn; ++r) {
+    ec.env[comb.getArgument(r)] = accs[r];
+    ec.env[comb.getArgument(nIn + r)] = cur[r];
+  }
+  if (!ec.execBlock(comb, ec.env, ec.pathCond, nextAccs, ec.recorded)) {
+    eraseBlockVals(ec.env, comb);
+    return false;
+  }
+  return true;
 }
 
 } // namespace
@@ -62,17 +74,9 @@ template <> struct OpSMT<triton::DotOp> {
     int64_t batch = dims.batch, M = dims.M, K = dims.K, N = dims.N;
     bool isFP = dims.isFP;
     if (isFP) {
-      auto checkAZ = [&](const TensorVal &tv) {
-        for (const auto &e : tv.elems) {
-          if (e.anyZero && !e.anyZero->isFalse()) {
-            ec.st.addApprox("fastmath_nsz_sign_observable");
-            return;
-          }
-        }
-      };
-      checkAZ(a);
-      checkAZ(b);
-      checkAZ(c);
+      noteAnyZeroApprox(ec, a.elems);
+      noteAnyZeroApprox(ec, b.elems);
+      noteAnyZeroApprox(ec, c.elems);
     }
     TensorVal out{getShapeVec(o.getType()), c.elemType, {}};
     size_t totalOut = static_cast<size_t>(batch * M * N);
@@ -127,21 +131,15 @@ template <> struct OpSMT<triton::DotOp> {
                 acc = Elem{sum8, acc.np.land(ea.np).land(eb.np)};
               } else {
                 Z3Sort s = acc.val.sort();
-                Z3Expr va =
-                    isFP8E4M3FN(a.elemType)
-                        ? fp8E4M3FNToSort(ctx, ctx.rne(), ea.val, s)
-                        : ((ea.val.sort() == s) ? ea.val : ctx.fpToFP(ctx.rne(), ea.val, s));
-                Z3Expr vb =
-                    isFP8E4M3FN(b.elemType)
-                        ? fp8E4M3FNToSort(ctx, ctx.rne(), eb.val, s)
-                        : ((eb.val.sort() == s) ? eb.val : ctx.fpToFP(ctx.rne(), eb.val, s));
+                Z3Expr va = castFPToSort(ctx, ea, a.elemType, s);
+                Z3Expr vb = castFPToSort(ctx, eb, b.elemType, s);
                 acc = Elem{ctx.fpAdd(ctx.rne(), acc.val, ctx.fpMul(ctx.rne(), va, vb)),
                            acc.np.land(ea.np).land(eb.np)};
               }
             } else {
               unsigned bw = acc.val.bvSize();
-              Z3Expr va = (ea.val.bvSize() < bw) ? ea.val.sext(bw - ea.val.bvSize()) : ea.val;
-              Z3Expr vb = (eb.val.bvSize() < bw) ? eb.val.sext(bw - eb.val.bvSize()) : eb.val;
+              Z3Expr va = widenIntBV(ea.val, bw, /*isUnsigned=*/false);
+              Z3Expr vb = widenIntBV(eb.val, bw, /*isUnsigned=*/false);
               acc = Elem{acc.val.bvadd(va.bvmul(vb)), acc.np.land(ea.np).land(eb.np)};
             }
           }
@@ -193,13 +191,8 @@ template <> struct OpSMT<triton::ReduceOp> {
         for (int64_t k = 0; k < axisLen; ++k) {
           sc[axis] = k;
           size_t fk = flatFromCoords(sc, srcShape);
-          for (size_t r = 0; r < nIn; ++r) {
-            const Elem &e = srcs[r].elems[fk];
-            sliceKey.push_back(e.val.raw());
-            sliceKey.push_back(e.np.raw());
-            sliceKey.push_back(e.rawBits ? e.rawBits->raw() : nullptr);
-            sliceKey.push_back(e.anyZero ? e.anyZero->raw() : nullptr);
-          }
+          for (size_t r = 0; r < nIn; ++r)
+            appendElemKey(sliceKey, srcs[r].elems[fk]);
         }
         if (auto it = sliceCache.find(sliceKey); it != sliceCache.end()) {
           for (size_t r = 0; r < nIn; ++r)
@@ -215,15 +208,13 @@ template <> struct OpSMT<triton::ReduceOp> {
       for (int64_t k = 1; k < axisLen; ++k) {
         sc[axis] = k;
         size_t fk = flatFromCoords(sc, srcShape);
-        for (size_t r = 0; r < nIn; ++r) {
-          ec.env[comb.getArgument(r)] = accs[r];
-          ec.env[comb.getArgument(nIn + r)] = TensorVal{{}, srcs[r].elemType, {srcs[r].elems[fk]}};
-        }
+        std::vector<SymVal> cur;
+        cur.reserve(nIn);
+        for (size_t r = 0; r < nIn; ++r)
+          cur.push_back(TensorVal{{}, srcs[r].elemType, {srcs[r].elems[fk]}});
         std::vector<SymVal> nextAccs;
-        if (!ec.execBlock(comb, ec.env, ec.pathCond, nextAccs, ec.recorded)) {
-          eraseBlockVals(ec.env, comb);
+        if (!execCombineStep(comb, nIn, accs, cur, ec, nextAccs))
           return false;
-        }
         accs = std::move(nextAccs);
       }
       eraseBlockVals(ec.env, comb);
@@ -284,13 +275,8 @@ template <> struct OpSMT<triton::ScanOp> {
         for (int64_t step = 0; step < axisLen; ++step) {
           sc[axis] = rev ? (axisLen - 1 - step) : step;
           size_t fk = flatFromCoords(sc, srcShape);
-          for (size_t r = 0; r < nIn; ++r) {
-            const Elem &e = srcs[r].elems[fk];
-            sliceKey.push_back(e.val.raw());
-            sliceKey.push_back(e.np.raw());
-            sliceKey.push_back(e.rawBits ? e.rawBits->raw() : nullptr);
-            sliceKey.push_back(e.anyZero ? e.anyZero->raw() : nullptr);
-          }
+          for (size_t r = 0; r < nIn; ++r)
+            appendElemKey(sliceKey, srcs[r].elems[fk]);
         }
         if (auto it = scanCache.find(sliceKey); it != scanCache.end()) {
           for (int64_t step = 0; step < axisLen; ++step) {
@@ -313,20 +299,15 @@ template <> struct OpSMT<triton::ScanOp> {
         sc[axis] = rev ? (axisLen - 1 - step) : step;
         size_t fk = flatFromCoords(sc, srcShape);
         std::vector<SymVal> cur;
+        cur.reserve(nIn);
         for (size_t r = 0; r < nIn; ++r)
           cur.push_back(TensorVal{{}, srcs[r].elemType, {srcs[r].elems[fk]}});
         if (step == 0) {
           accs = std::move(cur);
         } else {
-          for (size_t r = 0; r < nIn; ++r) {
-            ec.env[comb.getArgument(r)] = accs[r];
-            ec.env[comb.getArgument(nIn + r)] = cur[r];
-          }
           std::vector<SymVal> nextAccs;
-          if (!ec.execBlock(comb, ec.env, ec.pathCond, nextAccs, ec.recorded)) {
-            eraseBlockVals(ec.env, comb);
+          if (!execCombineStep(comb, nIn, accs, cur, ec, nextAccs))
             return false;
-          }
           accs = std::move(nextAccs);
         }
         for (size_t r = 0; r < nIn; ++r) {

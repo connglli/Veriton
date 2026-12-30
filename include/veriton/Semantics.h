@@ -1,6 +1,5 @@
 #pragma once
 
-#include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
@@ -25,7 +24,6 @@ struct TensorVal {
   std::vector<Elem> elems;
 
   size_t numel() const { return elems.size(); }
-  bool isScalar() const { return shape.empty(); }
 };
 
 using SymVal = std::variant<TensorVal, MemDescVal, AsyncTokenVal, BufferDescVal, TensorDescVal>;
@@ -58,7 +56,7 @@ struct SharedEnv {
 
 class SymState {
 public:
-  SymState(SharedEnv &shared, unsigned maxUnroll, std::string prefix);
+  SymState(SharedEnv &shared, unsigned maxUnroll);
 
   Z3Ctx &ctx() { return shared_.ctx; }
   SharedEnv &shared() { return shared_; }
@@ -111,7 +109,6 @@ public:
 
 private:
   SharedEnv &shared_;
-  std::string prefix_;
 };
 
 TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const TensorVal &b);
@@ -131,12 +128,9 @@ private:
                     const Z3Expr &pathCond, std::vector<SymVal> &yielded,
                     std::vector<RecordedVal> *recorded);
 
-  bool execCFG(mlir::Region &region, mlir::Block *entry,
-               llvm::DenseMap<mlir::Value, SymVal> initEnv, const Z3Expr &initPathCond,
-               std::vector<SymVal> &outRets, std::vector<RecordedVal> *recorded);
-
-  bool execStructuredControlFlow(mlir::Operation &op, llvm::DenseMap<mlir::Value, SymVal> &env,
-                                 const Z3Expr &pathCond, std::vector<RecordedVal> *recorded);
+  bool execCFG(mlir::Block *entry, llvm::DenseMap<mlir::Value, SymVal> initEnv,
+               const Z3Expr &initPathCond, std::vector<SymVal> &outRets,
+               std::vector<RecordedVal> *recorded);
 
   bool execOp(mlir::Operation &op, llvm::DenseMap<mlir::Value, SymVal> &env, const Z3Expr &pathCond,
               std::vector<RecordedVal> *recorded);
