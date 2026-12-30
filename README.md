@@ -10,9 +10,13 @@
 - **`veriton-eval`** — Zero-Z3 concrete MLIR interpreter and differential evaluator for replaying counterexamples and checking pass transformations on concrete inputs.
 - **`triton-exec`** — Thin Veriton-free Triton compiler and GPU execution oracle (`tools/triton_exec.py`, installed into `build/triton-exec`) for multi-profile compilation checks, pre/post-pass differential execution, and cross-checking against `veriton-eval`.
 
-## Supported Scope
+## Scope
 
-Veriton supports 149 operations across Triton (`tt`, including tensor descriptors/TMA load/store/gather/scatter, atomics, volatile loads, `clmul`, and intra-module `tt.call`), TritonGPU (`ttg`), Gluon (`gluon`), NVIDIA Blackwell TMEM (`ttng`), AMDGPU buffer (`amdg`), and standard MLIR (`arith`, `math`, `ub`, `scf`, `cf`, `func`, `llvm.intr.assume`) under single-CTA sequential semantics with Alive2-style poison/UB refinement and bit-exact IEEE-754 + OCP FP8 (`f8E4M3FN`, `f8E5M2`) arithmetic. Multi-warp/multi-CTA barrier races, non-IEEE fast-math/TF32 dot approximations, and raw LLVM/NVVM/ROCDL dialects are currently unsupported (conservative `UNKNOWN` or error). Run `veriton-tv --list-ops` or see [DOCUMENT.md](DOCUMENT.md) for the complete reference.
+**Semantics**. Veriton models single-CTA sequential semantics with Alive2-style poison/UB refinement and bit-exact IEEE-754 + OCP FP8 (`f8E4M3FN`, `f8E5M2`) arithmetic. Multi-warp/multi-CTA barrier races, non-IEEE fast-math/TF32 dot approximations, and raw LLVM/NVVM/ROCDL dialects are currently unsupported (conservative `UNKNOWN` or error).
+
+**Supported operations**. Run `veriton-tv --list-ops` or see [DOCUMENT.md](DOCUMENT.md) for the complete reference of supported operators across Triton (`tt`, including tensor descriptors/TMA load/store/gather/scatter, atomics, volatile loads, `clmul`, and intra-module `tt.call`), TritonGPU (`ttg`), Gluon (`gluon`), NVIDIA Blackwell TMEM (`ttng`), AMDGPU buffer (`amdg`), and standard MLIR (`arith`, `math`, `ub`, `scf`, `cf`, `func`, `llvm.intr.assume`).
+
+**Memory model**. See [MEMORY.md](MEMORY.md) for Veriton's memory modeling for Triton.
 
 ## Building
 
