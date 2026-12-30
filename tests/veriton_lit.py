@@ -32,6 +32,7 @@ import subprocess
 
 import lit.formats
 import lit.Test
+import lit.TestRunner
 
 _KNOWN_DIRECTIVES = {
   "RUN",
@@ -58,6 +59,37 @@ _IGNORED_COMMENT_PREFIXES = {
 }
 
 
+_BOOL_DIRECTIVES = {"CHECK-AXIS-INFO", "SKIP-EVAL-CROSSCHECK"}
+_SINGLE_DIRECTIVES = {"PASSES", "ERROR", "EXPECT-EVAL", "CHECK-AXIS-INFO", "SKIP-EVAL-CROSSCHECK"}
+
+
+def _has_bool_flag(args, flag_name):
+  """Check if an llvm::cl boolean flag (e.g. 'check-ub') is enabled in `args`."""
+  enabled = False
+  for tok in args:
+    if tok in (f"--{flag_name}", f"-{flag_name}"):
+      enabled = True
+    elif tok.startswith((f"--{flag_name}=", f"-{flag_name}=")):
+      val = tok.split("=", 1)[1].lower()
+      if val in ("true", "1", ""):
+        enabled = True
+      elif val in ("false", "0"):
+        enabled = False
+  return enabled
+
+
+def _expected_eval_returncode(expected_sub):
+  if expected_sub.startswith("CONFIRMED_"):
+    return 1
+  if expected_sub.startswith(("AXISINFO_CONCRETE_OK", "DISAGREE_EQUAL")):
+    return 0
+  if expected_sub.startswith("DISAGREE_SRC_UB"):
+    return 3
+  if expected_sub.startswith(("EVAL_UNSUPPORTED", "EVAL_BOUND_HIT", "EVAL_APPROX", "EVAL_ERROR")):
+    return 2
+  return None
+
+
 def _parse_directives(path):
   test_args = []
   passes = None
@@ -67,35 +99,54 @@ def _parse_directives(path):
   checks = []
   check_nots = []
   unknown_directives = []
+  bad_directives = []
+  seen_single = {}
   skip_eval_crosscheck = False
   has_run = False
   with open(path, encoding="utf-8", errors="ignore") as f:
-    for line in f:
+    for lineno, line in enumerate(f, 1):
       s = line.strip()
-      if s.startswith("// RUN:") or s.startswith("# RUN:"):
+      if s.startswith(("// RUN:", "# RUN:")):
         has_run = True
-      elif s.startswith("// TEST-ARGS:"):
-        test_args.extend(shlex.split(s[len("// TEST-ARGS:") :].strip()))
-      elif s.startswith("// PASSES:"):
-        passes = s[len("// PASSES:") :].strip()
-      elif s == "// CHECK-AXIS-INFO":
-        check_axis = True
-      elif s.startswith("// ERROR:"):
-        expected_error = s[len("// ERROR:") :].strip()
-      elif s.startswith("// EXPECT-EVAL:"):
-        expected_eval = s[len("// EXPECT-EVAL:") :].strip()
-      elif s.startswith("// CHECK:"):
-        checks.append(s[len("// CHECK:") :].strip())
-      elif s.startswith("// CHECK-NOT:"):
-        check_nots.append(s[len("// CHECK-NOT:") :].strip())
-      elif s == "// SKIP-EVAL-CROSSCHECK":
-        skip_eval_crosscheck = True
-      else:
-        m = re.match(r"^//\s*([A-Z][A-Z0-9_-]+)\s*(?::|$)", s)
-        if m:
-          key = m.group(1)
-          if key not in _KNOWN_DIRECTIVES and key not in _IGNORED_COMMENT_PREFIXES:
-            unknown_directives.append(key)
+        continue
+      m = re.match(r"^//(\s*)([A-Z][A-Z0-9_-]+)(\s*)(:?)(.*)$", s)
+      if not m:
+        continue
+      sp1, key, sp2, colon, rest = m.groups()
+      if key in _KNOWN_DIRECTIVES:
+        if key in _BOOL_DIRECTIVES:
+          if sp1 != " " or sp2 != "" or colon != "" or rest.strip() != "":
+            bad_directives.append(f"line {lineno}: malformed boolean directive {s!r}")
+            continue
+        elif sp1 != " " or sp2 != "" or colon != ":":
+          bad_directives.append(f"line {lineno}: malformed directive {s!r}")
+          continue
+        if key in _SINGLE_DIRECTIVES:
+          if key in seen_single:
+            bad_directives.append(f"line {lineno}: duplicate directive {key}")
+            continue
+          seen_single[key] = lineno
+        if key == "TEST-ARGS":
+          test_args.extend(shlex.split(rest.strip()))
+        elif key == "PASSES":
+          passes = rest.strip()
+        elif key == "CHECK-AXIS-INFO":
+          check_axis = True
+        elif key == "ERROR":
+          expected_error = rest.strip()
+        elif key == "EXPECT-EVAL":
+          expected_eval = rest.strip()
+        elif key == "CHECK":
+          checks.append(rest.strip())
+        elif key == "CHECK-NOT":
+          check_nots.append(rest.strip())
+        elif key == "SKIP-EVAL-CROSSCHECK":
+          skip_eval_crosscheck = True
+      elif key not in _IGNORED_COMMENT_PREFIXES and (colon == ":" or rest.strip() == ""):
+        unknown_directives.append(key)
+  if has_run:
+    unknown_directives = []
+    bad_directives = []
   return {
     "has_run": has_run,
     "test_args": test_args,
@@ -106,6 +157,7 @@ def _parse_directives(path):
     "checks": checks,
     "check_nots": check_nots,
     "unknown_directives": unknown_directives,
+    "bad_directives": bad_directives,
     "skip_eval_crosscheck": skip_eval_crosscheck,
   }
 
@@ -364,8 +416,9 @@ class VeritonTestFormat(lit.formats.ShTest):
     for fn_info in models:
       fn = fn_info["func"]
       # Check 1: Sample defined execution -> Outcome: OK + exact return values
-      if fn_info["defined"] is not None:
-        m = fn_info["defined"]
+      # (Also cross-check 0-arg void UB-free functions that omit the witness block.)
+      if fn_info["defined"] is not None or fn_info["status"].startswith("UB-free"):
+        m = fn_info["defined"] or {"args": [], "rets": {}}
         cmd = [self.veriton_eval] + base_args + [f"--func={fn}"] + m["args"] + [path]
         ep, terr = run_eval(cmd)
         if terr is not None:
@@ -394,9 +447,9 @@ class VeritonTestFormat(lit.formats.ShTest):
               f"veriton-eval: {erets[ridx]!r} -> {c_eval}\nOutput:\n{eout}"
             )
 
-      # Check 2: UB counterexample -> Outcome: UB
-      if fn_info["ub"] is not None:
-        m = fn_info["ub"]
+      # Check 2: UB counterexample (or 0-arg Always UB with no witness block) -> Outcome: UB
+      if fn_info["ub"] is not None or fn_info["status"] == "Always UB":
+        m = fn_info["ub"] or {"args": []}
         cmd = [self.veriton_eval] + base_args + [f"--func={fn}"] + m["args"] + [path]
         ep, terr = run_eval(cmd)
         if terr is not None:
@@ -445,6 +498,15 @@ class VeritonTestFormat(lit.formats.ShTest):
     dirs = _parse_directives(path)
     if dirs["has_run"] or path.endswith(".test"):
       return super().execute(test, litConfig)
+    # Honor standard lit REQUIRES / UNSUPPORTED / XFAIL directives on declarative tests.
+    lit_res = lit.TestRunner.parseIntegratedTestScript(test, require_script=False)
+    if isinstance(lit_res, lit.Test.Result):
+      return lit_res
+    if dirs["bad_directives"]:
+      return (
+        lit.Test.FAIL,
+        f"Malformed or duplicate directive(s) in {path}:\n  " + "\n  ".join(dirs["bad_directives"]),
+      )
     if dirs["unknown_directives"]:
       return (
         lit.Test.FAIL,
@@ -453,6 +515,20 @@ class VeritonTestFormat(lit.formats.ShTest):
 
     # Declarative veriton-exec test (*.exec.mlir)
     if path.endswith(".exec.mlir"):
+      disallowed = []
+      if dirs["expected_error"] is not None:
+        disallowed.append("ERROR:")
+      if dirs["passes"] is not None:
+        disallowed.append("PASSES:")
+      if dirs["check_axis"]:
+        disallowed.append("CHECK-AXIS-INFO")
+      if dirs["expected_eval"] is not None:
+        disallowed.append("EXPECT-EVAL:")
+      if disallowed:
+        return (
+          lit.Test.FAIL,
+          f"Unsupported directive(s) for .exec.mlir test {path}: {', '.join(disallowed)}",
+        )
       cmd = [self.veriton_exec] + dirs["test_args"] + [path]
       try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
@@ -476,8 +552,8 @@ class VeritonTestFormat(lit.formats.ShTest):
             lit.Test.FAIL,
             f"Command: {' '.join(cmd)}\nFound forbidden CHECK-NOT substring: {cnot!r}\nOutput:\n{out}",
           )
-      has_check_ub = "--check-ub" in dirs["test_args"]
-      has_check_poison = "--check-poison" in dirs["test_args"]
+      has_check_ub = _has_bool_flag(dirs["test_args"], "check-ub")
+      has_check_poison = _has_bool_flag(dirs["test_args"], "check-poison")
       expect_fail = (
         any("Status: Always UB" in c for c in dirs["checks"])
         or (has_check_ub and any("Status: UB reachable" in c for c in dirs["checks"]))
@@ -535,11 +611,14 @@ class VeritonTestFormat(lit.formats.ShTest):
     if dirs["expected_error"] is not None:
       ok_banner = "Transformation doesn't verify!" in out
       ok_sub = dirs["expected_error"] in out
-      if proc.returncode != 1 or not ok_banner or not ok_sub:
+      ok_clean = dirs["check_axis"] or (
+        "0 failed-to-prove transformations" in out and "0 Veriton errors" in out
+      )
+      if proc.returncode != 1 or not ok_banner or not ok_sub or not ok_clean:
         return (
           lit.Test.FAIL,
           f"Command: {' '.join(cmd)}\n"
-          f"Expected exit=1 and ERROR substring: {dirs['expected_error']!r}\n"
+          f"Expected exit=1, zero failed-to-prove/errors, and ERROR substring: {dirs['expected_error']!r}\n"
           f"Actual exit={proc.returncode}\nOutput:\n{out}",
         )
     elif any("UNKNOWN:" in c or "VERITON_ERROR:" in c for c in dirs["checks"]):
@@ -604,12 +683,14 @@ class VeritonTestFormat(lit.formats.ShTest):
       except subprocess.TimeoutExpired:
         return lit.Test.FAIL, f"veriton-eval timed out running: {' '.join(eval_cmd)}"
       eout = ep.stdout + ("\n" + ep.stderr if ep.stderr else "")
-      if dirs["expected_eval"] not in eout:
+      exp_eval_rc = _expected_eval_returncode(dirs["expected_eval"])
+      rc_mismatch = exp_eval_rc is not None and ep.returncode != exp_eval_rc
+      if dirs["expected_eval"] not in eout or rc_mismatch:
         return (
           lit.Test.FAIL,
           f"veriton-eval cross-check failed!\n"
           f"Command: {' '.join(eval_cmd)}\n"
-          f"Expected substring: {dirs['expected_eval']!r}\n"
+          f"Expected substring: {dirs['expected_eval']!r} (exit={exp_eval_rc})\n"
           f"Actual exit={ep.returncode}\nOutput:\n{eout}",
         )
 

@@ -1,4 +1,4 @@
-// Cross-check veriton-exec <-> veriton-eval on fastmath<nnan/ninf> across cmpf, fma, sqrt, floor, copysign.
+// Cross-check veriton-exec <-> veriton-eval on fastmath<nnan/ninf> across cmpf, fma, and copysign.
 // CHECK: Return poison: reachable
 module {
   tt.func public @cmpf_nnan(%x: f16) -> i1 {

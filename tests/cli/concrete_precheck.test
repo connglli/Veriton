@@ -1,7 +1,9 @@
-# Verify --concrete-precheck handles value, UB, memory, volatile refutations, and arg-hint bailouts cleanly.
-# RUN: bash -c '%veriton-tv --concrete-precheck %S/../eval/concrete_mismatch.srctgt.mlir | grep -q "ERROR: Value mismatch"'
-# RUN: bash -c '%veriton-tv --concrete-precheck %S/../eval/mem_mismatch.srctgt.mlir | grep -q "ERROR: Mismatch in global memory"'
-# RUN: bash -c '%veriton-tv --concrete-precheck %S/../tv/memory/volatile_load_elim_bug.srctgt.mlir | grep -q "ERROR: Volatile memory access mismatch"'
-# RUN: bash -c '%veriton-tv --concrete-precheck %S/../tv/arith/known_bits_shift_oob_poison_bug.srctgt.mlir | grep -q "ERROR: Target is more poisonous than source"'
-# RUN: bash -c '%veriton-tv --concrete-precheck %S/../tv/triton/arg_constancy_ok.srctgt.mlir | grep -q "Transformation seems to be correct!"'
-# RUN: bash -c '%veriton-tv --concrete-precheck %S/../tv/fp/uf_fastpath_f64_heavy_ok.srctgt.mlir | grep -q "Transformation seems to be correct!"'
+# Verify --concrete-precheck refutes value, memory, volatile, and poison bugs directly
+# (without invoking Z3, confirmed by absence of smt_stats in --json --smt-stats) and
+# falls back cleanly to Z3 on arg-hint bailouts and sound proofs.
+# RUN: bash -c 'set -o pipefail; out=$(%veriton-tv --json --smt-stats --concrete-precheck %S/../eval/concrete_mismatch.srctgt.mlir); rc=$?; test "$rc" -eq 1 && %python -c "import json,sys; d=json.loads(sys.argv[1]); r=d[\"results\"][0]; assert r[\"status\"]==\"incorrect\" and \"Value mismatch\" in r[\"reason\"] and \"smt_stats\" not in r" "$out"'
+# RUN: bash -c 'set -o pipefail; out=$(%veriton-tv --json --smt-stats --concrete-precheck %S/../eval/mem_mismatch.srctgt.mlir); rc=$?; test "$rc" -eq 1 && %python -c "import json,sys; d=json.loads(sys.argv[1]); r=d[\"results\"][0]; assert r[\"status\"]==\"incorrect\" and \"Mismatch in global memory\" in r[\"reason\"] and \"smt_stats\" not in r" "$out"'
+# RUN: bash -c 'set -o pipefail; out=$(%veriton-tv --json --smt-stats --concrete-precheck %S/../tv/memory/volatile_load_elim_bug.srctgt.mlir); rc=$?; test "$rc" -eq 1 && %python -c "import json,sys; d=json.loads(sys.argv[1]); r=d[\"results\"][0]; assert r[\"status\"]==\"incorrect\" and \"Volatile memory access mismatch\" in r[\"reason\"] and \"smt_stats\" not in r" "$out"'
+# RUN: bash -c 'set -o pipefail; out=$(%veriton-tv --json --smt-stats --concrete-precheck %S/../tv/arith/known_bits_shift_oob_poison_bug.srctgt.mlir); rc=$?; test "$rc" -eq 1 && %python -c "import json,sys; d=json.loads(sys.argv[1]); r=d[\"results\"][0]; assert r[\"status\"]==\"incorrect\" and \"Target is more poisonous than source\" in r[\"reason\"] and \"smt_stats\" not in r" "$out"'
+# RUN: bash -c 'set -o pipefail; out=$(%veriton-tv --concrete-precheck %S/../tv/triton/arg_constancy_ok.srctgt.mlir); rc=$?; test "$rc" -eq 0 && echo "$out" | grep -q "Transformation seems to be correct!"'
+# RUN: bash -c 'set -o pipefail; out=$(%veriton-tv --concrete-precheck %S/../tv/fp/uf_fastpath_f64_heavy_ok.srctgt.mlir); rc=$?; test "$rc" -eq 0 && echo "$out" | grep -q "Transformation seems to be correct!"'

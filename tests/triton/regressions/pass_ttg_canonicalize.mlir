@@ -2,10 +2,6 @@
 // Verifies --passes=canonicalize preserves semantics when eliminating redundant convert_layout around tt.histogram.
 // PASSES: canonicalize
 // TEST-ARGS: --unroll=4
-//       CHECK:   %[[M:.+]] = ttg.convert_layout %[[MASK]]
-//       CHECK:   %[[V:.+]] = tt.histogram %[[SRC]], %[[M]]
-//   CHECK-NOT:   ttg.convert_layout
-//       CHECK:   tt.return %[[V]]
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #blocked2 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
