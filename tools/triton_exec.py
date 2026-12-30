@@ -330,9 +330,117 @@ def _f32_to_bf16_rne(val: float) -> int:
   return ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16) & 0xFFFF
 
 
+def _float_to_fp8_rne(val: float, dt_name: str, raw: str = "") -> int:
+  """Convert a Python float to exact RNE 8-bit OCP FP8 (f8E4M3FN / f8E5M2) raw bits."""
+  is_e4 = dt_name in ("f8E4M3FN", "fp8e4nv")
+  sign = 0x80 if math.copysign(1.0, val) < 0 else 0
+  if math.isnan(val):
+    return sign | (0x7F if is_e4 else 0x7E)
+  if math.isinf(val):
+    if is_e4:
+      raise ValueError(f"{dt_name} does not support infinity: {raw!r}")
+    return sign | 0x7C
+  av = abs(val)
+  if av == 0.0:
+    return sign
+  # Round-to-nearest-even against the finite grid of 127 (E4M3FN) or 124 (E5M2) magnitudes.
+  if is_e4:
+    mbits, bias, max_code, overflow_val, overflow_code = 3, 7, 0x7E, 480.0, 0x7F
+  else:
+    mbits, bias, max_code, overflow_val, overflow_code = 2, 15, 0x7B, 65536.0, 0x7C
+  sub_scale = 2.0 ** (1 - bias - mbits)
+  best_code = 0
+  best_val = 0.0
+  for code in range(max_code + 1):
+    exp = code >> mbits
+    man = code & ((1 << mbits) - 1)
+    cur = man * sub_scale if exp == 0 else (1.0 + man / (1 << mbits)) * (2.0 ** (exp - bias))
+    if cur >= av:
+      lo_d = av - best_val
+      hi_d = cur - av
+      if hi_d < lo_d or (hi_d == lo_d and (code & 1) == 0):
+        return sign | code
+      return sign | best_code
+    best_code, best_val = code, cur
+  lo_d = av - best_val
+  hi_d = overflow_val - av
+  if hi_d < lo_d or (hi_d == lo_d and (overflow_code & 1) == 0):
+    return sign | overflow_code
+  return sign | max_code
+
+
+_ALLOWED_SPECIAL_FLOATS = {
+  "inf",
+  "+inf",
+  "-inf",
+  "Inf",
+  "+Inf",
+  "-Inf",
+  "nan",
+  "+nan",
+  "-nan",
+  "NaN",
+  "+NaN",
+  "-NaN",
+}
+
+
+def _parse_strict_int(raw: str) -> int:
+  """Parse decimal, 0x/#x hex, or 0b/#b binary integer; reject Python-only '_' and octal."""
+  s = raw.strip()
+  if not s or "_" in s:
+    raise ValueError(f"Invalid integer literal: {raw!r}")
+  neg = False
+  if s[0] in "+-":
+    neg = s[0] == "-"
+    body = s[1:]
+  else:
+    body = s
+  if not body or body[0] in "+-":
+    raise ValueError(f"Invalid integer literal: {raw!r}")
+  lo = body.lower()
+  if lo.startswith("0o"):
+    raise ValueError(f"Octal integer literal {raw!r} is not supported")
+  if lo.startswith(("0x", "#x")):
+    val = int(body[2:], 16)
+  elif lo.startswith(("0b", "#b")):
+    val = int(body[2:], 2)
+  elif body.isdigit():
+    val = int(body, 10)
+  else:
+    raise ValueError(f"Invalid integer literal: {raw!r}")
+  return -val if neg else val
+
+
+def _parse_strict_float(raw: str) -> float:
+  """Parse decimal or APFloat-compatible inf/nan float; reject '_' and Python-only spellings."""
+  s = raw.strip()
+  if not s or "_" in s:
+    raise ValueError(f"Invalid float literal: {raw!r}")
+  if s in _ALLOWED_SPECIAL_FLOATS:
+    return float(s)
+  if s.lower() in (
+    "inf",
+    "+inf",
+    "-inf",
+    "infinity",
+    "+infinity",
+    "-infinity",
+    "nan",
+    "+nan",
+    "-nan",
+  ):
+    raise ValueError(
+      f"Unsupported float spelling {raw!r}; use inf/+inf/-inf/nan/NaN compatible with veriton-eval"
+    )
+  return float(s)
+
+
 def _parse_float_hex_bits(raw: str):
   """Return parsed raw hex integer for 0x/#x float bit literals, or None for decimal literals."""
   s = raw.strip()
+  if "_" in s:
+    raise ValueError(f"Invalid float literal: {raw!r}")
   lo = s.lower()
   if lo.startswith(("-0x", "+0x", "-#x", "+#x")):
     raise ValueError(
@@ -343,6 +451,74 @@ def _parse_float_hex_bits(raw: str):
   return None
 
 
+def _pack_scalar_float(raw: str, dt, dt_name: str):
+  """Parse scalar float and return (runtime_float, exact_hex_eval_arg) with bit-exact parity."""
+  bits = _parse_float_hex_bits(raw)
+  width_bits = 16 if dt_name == "bf16" else dt.itemsize * 8
+  mask = (1 << width_bits) - 1
+  if bits is not None:
+    if bits < 0 or bits > mask:
+      raise ValueError(f"Hex float literal {raw!r} exceeds {width_bits}-bit {dt_name}")
+    if dt_name == "bf16":
+      fval = struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+      return fval, f"0x{bits:04x}"
+    if dt.itemsize == 2:
+      fval = float(_np().frombuffer(struct.pack("<H", bits), dtype=_np().float16)[0])
+      actual = int(_np().array([fval], dtype=_np().float16).view(_np().uint16)[0])
+      return fval, f"0x{actual:04x}"
+    if dt.itemsize == 4:
+      fval = struct.unpack("<f", struct.pack("<I", bits))[0]
+      actual = struct.unpack("<I", struct.pack("<f", fval))[0]
+      return fval, f"0x{actual:08x}"
+    fval = struct.unpack("<d", struct.pack("<Q", bits))[0]
+    actual = struct.unpack("<Q", struct.pack("<d", fval))[0]
+    return fval, f"0x{actual:016x}"
+
+  fval = _parse_strict_float(raw)
+  if dt_name == "bf16":
+    b16 = _f32_to_bf16_rne(fval)
+    return struct.unpack("<f", struct.pack("<I", b16 << 16))[0], f"0x{b16:04x}"
+  if dt.itemsize == 2:
+    b16 = int(_np().array([fval], dtype=_np().float16).view(_np().uint16)[0])
+    return float(_np().frombuffer(struct.pack("<H", b16), dtype=_np().float16)[0]), f"0x{b16:04x}"
+  if dt.itemsize == 4:
+    try:
+      b32 = struct.unpack("<I", struct.pack("<f", fval))[0]
+    except OverflowError:
+      b32 = 0xFF800000 if math.copysign(1.0, fval) < 0 else 0x7F800000
+    return struct.unpack("<f", struct.pack("<I", b32))[0], f"0x{b32:08x}"
+  b64 = struct.unpack("<Q", struct.pack("<d", fval))[0]
+  return fval, f"0x{b64:016x}"
+
+
+def _fit_int_for_dtype(v: int, dt, raw: str) -> int:
+  """Validate and fit integer `v` into `dt` (avoiding NumPy 2.x OverflowError on signed/unsigned wraps)."""
+  bits = dt.itemsize * 8
+  lo_signed = -(1 << (bits - 1))
+  hi_unsigned = (1 << bits) - 1
+  if v < lo_signed or v > hi_unsigned:
+    raise ValueError(f"Integer literal {raw!r} out of range for {dt}")
+  masked = v & hi_unsigned
+  if dt.kind == "i" and masked >= (1 << (bits - 1)):
+    return masked - (1 << bits)
+  return masked
+
+
+def _parse_raw_float_bits(raw: str, dt_name: str) -> int:
+  """Parse a single bf16 or fp8 buffer token (hex bits or decimal float) into raw uint bits."""
+  width_bits = 16 if dt_name == "bf16" else 8
+  mask = (1 << width_bits) - 1
+  bits = _parse_float_hex_bits(raw)
+  if bits is not None:
+    if bits < 0 or bits > mask:
+      raise ValueError(f"Hex float literal {raw!r} exceeds {width_bits}-bit {dt_name}")
+    return bits
+  fval = _parse_strict_float(raw)
+  if dt_name == "bf16":
+    return _f32_to_bf16_rne(fval)
+  return _float_to_fp8_rne(fval, dt_name, raw)
+
+
 def _parse_scalar_val(raw: str, dt, tag: str, dt_name: str = ""):
   s = raw.strip()
   lo = s.lower()
@@ -351,29 +527,14 @@ def _parse_scalar_val(raw: str, dt, tag: str, dt_name: str = ""):
       return 1
     if lo in ("false", "0"):
       return 0
-    return int(s, 0) & 1
+    return _parse_strict_int(s) & 1
   if tag == "float" or dt_name == "bf16":
-    bits = _parse_float_hex_bits(raw)
-    if bits is not None:
-      if dt_name == "bf16":
-        return struct.unpack("<f", struct.pack("<I", (bits & 0xFFFF) << 16))[0]
-      if dt.itemsize == 2:
-        return float(_np().frombuffer(struct.pack("<H", bits & 0xFFFF), dtype=_np().float16)[0])
-      if dt.itemsize == 4:
-        return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
-      if dt.itemsize == 8:
-        return struct.unpack("<d", struct.pack("<Q", bits & 0xFFFFFFFFFFFFFFFF))[0]
-    fval = float(s)
-    if dt_name == "bf16":
-      bits = _f32_to_bf16_rne(fval)
-      return struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+    fval, _ = _pack_scalar_float(raw, dt, dt_name)
     return fval
-  v = int(s[2:], 16) if lo.startswith("#x") else int(s, 0)
-  if tag == "int":
-    bits = dt.itemsize * 8
-    if dt.kind == "i" and (1 << (bits - 1)) <= v < (1 << bits):
-      v -= 1 << bits
-  return v
+  if tag == "raw":
+    return _parse_raw_float_bits(raw, dt_name)
+  v = _parse_strict_int(s)
+  return _fit_int_for_dtype(v, dt, raw)
 
 
 def _parse_float_bits_array(tokens: list, dt):
@@ -385,28 +546,44 @@ def _parse_float_bits_array(tokens: list, dt):
   for i, raw in enumerate(tokens):
     bits = _parse_float_hex_bits(raw)
     if bits is not None:
-      raw_u[i] = bits & mask
+      if bits < 0 or bits > mask:
+        raise ValueError(f"Hex float literal {raw!r} exceeds {dt.itemsize * 8}-bit {dt}")
+      raw_u[i] = bits
     else:
-      raw_u[i] = np.array([float(raw.strip())], dtype=dt).view(uint_dt)[0]
+      raw_u[i] = np.array([_parse_strict_float(raw)], dtype=dt).view(uint_dt)[0]
   return raw_u.view(dt)
 
 
 def _is_single_float_literal(rest: str) -> bool:
-  s = rest.strip().lower()
+  s = rest.strip()
   if not s:
     return False
-  if s.startswith(("0x", "#x")):
+  lo = s.lower()
+  if lo.startswith(("0x", "#x", "-0x", "+0x", "-#x", "+#x")):
     return True
-  if s in ("nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+  if s in _ALLOWED_SPECIAL_FLOATS or lo in (
+    "inf",
+    "+inf",
+    "-inf",
+    "infinity",
+    "+infinity",
+    "-infinity",
+    "nan",
+    "+nan",
+    "-nan",
+  ):
     return True
-  return "." in s or "e" in s or s.startswith(("-", "+"))
+  return "." in s or "e" in lo or s.startswith(("-", "+"))
 
 
-def _parse_buf_tokens(tokens: list, dt, tag: str):
+def _parse_buf_tokens(tokens: list, dt, tag: str, dt_name: str = ""):
   np = _np()
   if tag == "float":
     return _parse_float_bits_array(tokens, dt)
-  vals = [_parse_scalar_val(x, dt, tag) for x in tokens]
+  if tag == "raw":
+    vals = [_parse_raw_float_bits(x, dt_name) for x in tokens]
+    return np.array(vals, dtype=dt)
+  vals = [_parse_scalar_val(x, dt, tag, dt_name) for x in tokens]
   return np.array(vals, dtype=dt)
 
 
@@ -418,7 +595,7 @@ def parse_all_args(raw_args: list):
     if "=" not in raw:
       raise ValueError(f"Malformed --arg {raw!r}; expected <idx>=<spec>")
     idx_s, spec = raw.split("=", 1)
-    idx = int(idx_s, 0)
+    idx = _parse_strict_int(idx_s)
     if idx < 0:
       raise ValueError(f"Negative --arg index: {idx}")
     if idx in parsed_raw:
@@ -440,10 +617,11 @@ def parse_all_args(raw_args: list):
       if len(parts) != 3:
         raise ValueError(f"Malformed buffer --arg {spec!r}; expected {parts[0]}:<dtype>:<n|v0,v1>")
       kind, dt_name, rest = parts
+      rest = rest.strip()
       dt, tag = _dtype_info(dt_name)
       base_addr = next_base
       if kind == "evalbuf":
-        n = int(rest, 0)
+        n = _parse_strict_int(rest)
         if n < 0:
           raise ValueError(f"Negative buffer length in {spec!r}")
         raw_bytes = bytearray(eval_init_byte(base_addr + k) for k in range(n * dt.itemsize))
@@ -456,14 +634,14 @@ def parse_all_args(raw_args: list):
         if not inner:
           arr = np.zeros(0, dtype=dt)
         else:
-          arr = _parse_buf_tokens(inner.split(","), dt, tag)
+          arr = _parse_buf_tokens(inner.split(","), dt, tag, dt_name)
       elif "," in rest:
-        arr = _parse_buf_tokens(rest.split(","), dt, tag)
+        arr = _parse_buf_tokens(rest.split(","), dt, tag, dt_name)
       else:
-        if tag == "float" and _is_single_float_literal(rest):
-          arr = _parse_buf_tokens([rest], dt, tag)
+        if tag in ("float", "raw") and _is_single_float_literal(rest):
+          arr = _parse_buf_tokens([rest], dt, tag, dt_name)
         else:
-          n = int(rest, 0)
+          n = _parse_strict_int(rest)
           if n < 0:
             raise ValueError(f"Negative buffer length in {spec!r}")
           arr = np.zeros(n, dtype=dt)
@@ -475,22 +653,26 @@ def parse_all_args(raw_args: list):
         raise ValueError(f"Malformed scalar --arg {spec!r}; expected <dtype>:<val>")
       dt_name, raw_val = parts
       dt, tag = _dtype_info(dt_name)
-      val = _parse_scalar_val(raw_val, dt, tag, dt_name)
-      if tag == "bool":
+      if tag == "float" or dt_name == "bf16":
+        val, eval_arg = _pack_scalar_float(raw_val, dt, dt_name)
+      elif tag == "raw":
+        val = _parse_raw_float_bits(raw_val, dt_name)
+        eval_arg = f"0x{val:02x}"
+      elif tag == "bool":
+        val = _parse_scalar_val(raw_val, dt, tag, dt_name)
         eval_arg = str(val)
-      elif dt_name == "bf16":
-        bits16 = (struct.unpack("<I", struct.pack("<f", val))[0] >> 16) & 0xFFFF
-        eval_arg = f"0x{bits16:04x}"
       else:
-        eval_arg = raw_val
+        val = _parse_scalar_val(raw_val, dt, tag, dt_name)
+        eval_arg = str(val)
       arg_specs[idx] = ArgSpec(val, "scalar", eval_arg, None, dt_name)
   return arg_specs
 
 
 def parse_grid(grid_str: str) -> tuple:
-  parts = [int(x.strip(), 0) for x in grid_str.split(",") if x.strip() != ""]
-  if not parts or len(parts) > 3:
+  raw_parts = grid_str.split(",")
+  if not raw_parts or len(raw_parts) > 3 or any(not x.strip() for x in raw_parts):
     raise ValueError(f"Invalid --grid {grid_str!r}; expected 1 to 3 positive integers")
+  parts = [_parse_strict_int(x) for x in raw_parts]
   if any(p <= 0 for p in parts):
     raise ValueError(f"Invalid --grid {grid_str!r}; dimensions must be > 0")
   while len(parts) < 3:

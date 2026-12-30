@@ -37,6 +37,7 @@ config.excludes = ["lit.cfg.py", "veriton_lit.py", "run_tests.sh"]
 config.test_source_root = tests_dir
 config.test_exec_root = os.path.join(build_dir, "test-output")
 
+config.substitutions.append(("%python", shlex.quote(sys.executable)))
 config.substitutions.append(("%veriton-tv", shlex.quote(veriton_tv)))
 config.substitutions.append(("%veriton-exec", shlex.quote(veriton_exec)))
 config.substitutions.append(("%veriton-eval", shlex.quote(veriton_eval)))
