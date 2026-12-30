@@ -1,13 +1,6 @@
 #include "VerifierDetail.h"
 
-#include "mlir/Interfaces/FunctionInterfaces.h"
-#include "llvm/ADT/APFloat.h"
-#include "llvm/ADT/APInt.h"
-#include "llvm/Support/Error.h"
-
 #include <chrono>
-#include <limits>
-#include <sstream>
 
 using namespace mlir;
 
@@ -17,22 +10,6 @@ using namespace verifier_detail;
 
 namespace {
 
-static const llvm::fltSemantics *getFloatSem(Type ety) {
-  if (isa<Float16Type>(ety))
-    return &llvm::APFloat::IEEEhalf();
-  if (isa<BFloat16Type>(ety))
-    return &llvm::APFloat::BFloat();
-  if (isa<Float32Type>(ety))
-    return &llvm::APFloat::IEEEsingle();
-  if (isa<Float64Type>(ety))
-    return &llvm::APFloat::IEEEdouble();
-  if (isa<Float8E5M2Type>(ety))
-    return &llvm::APFloat::Float8E5M2();
-  if (isa<Float8E4M3FNType>(ety))
-    return &llvm::APFloat::Float8E4M3FN();
-  return nullptr;
-}
-
 struct PinnedAtom {
   bool isPoison = false;
   bool exactBits = false;
@@ -40,196 +17,52 @@ struct PinnedAtom {
   std::optional<Z3Expr> rawBV;
 };
 
-static std::optional<PinnedAtom> parsePinnedAtom(Z3Ctx &ctx, const std::string &raw, Type ety) {
+static std::optional<PinnedAtom> parsePinnedAtom(Z3Ctx &ctx, llvm::StringRef raw, Type ety) {
   auto sortOpt = mlirScalarToZ3Sort(ctx, ety);
   if (!sortOpt)
     return std::nullopt;
-  size_t a = raw.find_first_not_of(" \t\r\n");
-  if (a == std::string::npos)
+  auto parsed = parseScalarAtom(raw, ety);
+  if (!parsed)
     return std::nullopt;
-  size_t b = raw.find_last_not_of(" \t\r\n");
-  std::string s = raw.substr(a, b - a + 1);
-  if (s == "poison")
+  if (parsed->isPoison)
     return PinnedAtom{true, false, Z3Expr(), std::nullopt};
-
-  bool isFP = isa<FloatType>(ety);
-  unsigned bw = sortOpt->isBV() ? sortOpt->bvSize() : mlirScalarBitWidth(ety);
-
-  auto makeFPFromBits = [&](uint64_t bits, bool exact) -> PinnedAtom {
-    Z3Expr bv = ctx.bvVal(bits, bw);
+  if (isa<FloatType>(ety)) {
+    Z3Expr bv = ctx.bvVal(parsed->bits.getZExtValue(), parsed->bits.getBitWidth());
     if (isFP8E4M3FN(ety))
-      return PinnedAtom{false, exact, bv, bv};
-    return PinnedAtom{false, exact, ctx.fpFromBV(bv, *sortOpt), bv};
-  };
-
-  if (isFP) {
-    const llvm::fltSemantics *sem = getFloatSem(ety);
-    if (!sem)
-      return std::nullopt;
-    if (s.rfind("#x", 0) == 0 || s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0) {
-      uint64_t bits = 0;
-      if (!parseU64(llvm::StringRef(s).substr(2), bits, 16))
-        return std::nullopt;
-      return makeFPFromBits(bits, true);
-    }
-    if (s.rfind("#b", 0) == 0 || s.rfind("0b", 0) == 0) {
-      uint64_t bits = 0;
-      if (!parseU64(llvm::StringRef(s).substr(2), bits, 2))
-        return std::nullopt;
-      return makeFPFromBits(bits, true);
-    }
-    if (s.rfind("(_ +zero", 0) == 0)
-      return makeFPFromBits(llvm::APFloat::getZero(*sem, false).bitcastToAPInt().getZExtValue(),
-                            true);
-    if (s.rfind("(_ -zero", 0) == 0)
-      return makeFPFromBits(llvm::APFloat::getZero(*sem, true).bitcastToAPInt().getZExtValue(),
-                            true);
-    if (s.rfind("(_ +oo", 0) == 0) {
-      if (isFP8E4M3FN(ety))
-        return std::nullopt;
-      return makeFPFromBits(llvm::APFloat::getInf(*sem, false).bitcastToAPInt().getZExtValue(),
-                            true);
-    }
-    if (s.rfind("(_ -oo", 0) == 0) {
-      if (isFP8E4M3FN(ety))
-        return std::nullopt;
-      return makeFPFromBits(llvm::APFloat::getInf(*sem, true).bitcastToAPInt().getZExtValue(),
-                            true);
-    }
-    if (s.rfind("(_ NaN", 0) == 0 || s == "nan" || s == "NaN")
-      return makeFPFromBits(llvm::APFloat::getNaN(*sem).bitcastToAPInt().getZExtValue(), false);
-    if (s.rfind("(fp ", 0) == 0 && s.back() == ')') {
-      std::istringstream iss(s.substr(4, s.size() - 5));
-      std::string sg, ex, si;
-      if (!(iss >> sg >> ex >> si))
-        return std::nullopt;
-      auto parseBitTok = [](const std::string &t, unsigned &nbits, uint64_t &out) -> bool {
-        if (t.rfind("#x", 0) == 0) {
-          nbits = static_cast<unsigned>(t.size() - 2) * 4;
-          return parseU64(llvm::StringRef(t).substr(2), out, 16);
-        }
-        if (t.rfind("#b", 0) == 0) {
-          nbits = static_cast<unsigned>(t.size() - 2);
-          return parseU64(llvm::StringRef(t).substr(2), out, 2);
-        }
-        return false;
-      };
-      unsigned sb = 0, eb = 0, mb = 0;
-      uint64_t sv = 0, ev = 0, mv = 0;
-      if (!parseBitTok(sg, sb, sv) || !parseBitTok(ex, eb, ev) || !parseBitTok(si, mb, mv))
-        return std::nullopt;
-      if (sb != 1 || eb == 0 || mb == 0 || sb + eb + mb != bw || bw > 64)
-        return std::nullopt;
-      return makeFPFromBits((sv << (eb + mb)) | (ev << mb) | mv, true);
-    }
-    if (s == "+inf" || s == "inf") {
-      if (isFP8E4M3FN(ety))
-        return std::nullopt;
-      return makeFPFromBits(llvm::APFloat::getInf(*sem, false).bitcastToAPInt().getZExtValue(),
-                            true);
-    }
-    if (s == "-inf") {
-      if (isFP8E4M3FN(ety))
-        return std::nullopt;
-      return makeFPFromBits(llvm::APFloat::getInf(*sem, true).bitcastToAPInt().getZExtValue(),
-                            true);
-    }
-    llvm::APFloat f(*sem);
-    auto res = f.convertFromString(s, llvm::APFloat::rmNearestTiesToEven);
-    if (!res) {
-      llvm::consumeError(res.takeError());
-      return std::nullopt;
-    }
-    return makeFPFromBits(f.bitcastToAPInt().getZExtValue(), !f.isNaN());
+      return PinnedAtom{false, parsed->exactBits, bv, bv};
+    return PinnedAtom{false, parsed->exactBits, ctx.fpFromBV(bv, *sortOpt), bv};
   }
-
   if (sortOpt->isBV()) {
-    llvm::StringRef sr(s);
-    llvm::APInt ap(bw, 0);
-    if (sr.starts_with("#x") || sr.starts_with("0x") || sr.starts_with("0X")) {
-      llvm::StringRef digits = sr.drop_front(2);
-      if (digits.empty() || digits.getAsInteger(16, ap))
-        return std::nullopt;
-      ap = ap.zextOrTrunc(bw);
-    } else if (sr.starts_with("#b") || sr.starts_with("0b")) {
-      llvm::StringRef digits = sr.drop_front(2);
-      if (digits.empty() || digits.getAsInteger(2, ap))
-        return std::nullopt;
-      ap = ap.zextOrTrunc(bw);
-    } else {
-      bool neg = sr.starts_with("-");
-      llvm::StringRef magStr =
-          neg ? sr.drop_front(1) : (sr.starts_with("+") ? sr.drop_front(1) : sr);
-      if (magStr.empty())
-        return std::nullopt;
-      unsigned parseBits = std::max(bw + 1, 65u);
-      llvm::APInt mag(parseBits, 0);
-      if (magStr.getAsInteger(10, mag))
-        return std::nullopt;
-      if (neg)
-        mag = -mag;
-      ap = mag.sextOrTrunc(bw);
-    }
+    llvm::APInt ap = parsed->bits.zextOrTrunc(sortOpt->bvSize());
     return PinnedAtom{false, true, apIntToBV(ctx, ap), std::nullopt};
   }
   return std::nullopt;
 }
 
-static std::optional<std::vector<PinnedAtom>> parsePinnedTensor(Z3Ctx &ctx, const std::string &raw,
+static std::optional<std::vector<PinnedAtom>> parsePinnedTensor(Z3Ctx &ctx, llvm::StringRef raw,
                                                                 const TensorVal &tv) {
   size_t n = tv.numel();
-  size_t a = raw.find_first_not_of(" \t\r\n");
-  if (a == std::string::npos)
+  std::vector<std::string> toks;
+  bool isSplat = false, hasEllipsis = false;
+  if (!splitTensorArgTokens(raw, !tv.shape.empty(), toks, isSplat, hasEllipsis))
     return std::nullopt;
-  size_t b = raw.find_last_not_of(" \t\r\n");
-  std::string trimmed = raw.substr(a, b - a + 1);
-  if (!tv.shape.empty() && trimmed.front() == '[') {
-    if (trimmed.size() < 2 || trimmed.back() != ']')
+  if (isSplat) {
+    auto atom = parsePinnedAtom(ctx, toks[0], tv.elemType);
+    if (!atom)
       return std::nullopt;
-    std::string inner = trimmed.substr(1, trimmed.size() - 2);
-    std::vector<PinnedAtom> out;
-    int dep = 0;
-    bool hasEllipsis = false;
-    std::string cur;
-    auto flushTok = [&]() -> bool {
-      size_t ta = cur.find_first_not_of(" \t\r\n");
-      if (ta == std::string::npos)
-        return false;
-      size_t tb = cur.find_last_not_of(" \t\r\n");
-      std::string tok = cur.substr(ta, tb - ta + 1);
-      if (tok == "...") {
-        hasEllipsis = true;
-        return true;
-      }
-      auto atom = parsePinnedAtom(ctx, tok, tv.elemType);
-      if (!atom)
-        return false;
-      out.push_back(std::move(*atom));
-      return true;
-    };
-    for (char ch : inner) {
-      if (ch == '(')
-        ++dep;
-      else if (ch == ')')
-        --dep;
-      if (ch == ',' && dep == 0) {
-        if (!flushTok())
-          return std::nullopt;
-        cur.clear();
-      } else {
-        cur.push_back(ch);
-      }
-    }
-    if (!cur.empty() && !flushTok())
-      return std::nullopt;
-    if (out.empty() || out.size() > n || (!hasEllipsis && out.size() != n))
-      return std::nullopt;
-    return out;
+    return std::vector<PinnedAtom>(n, *atom);
   }
-  auto atom = parsePinnedAtom(ctx, trimmed, tv.elemType);
-  if (!atom)
+  if (toks.size() > n || (!hasEllipsis && toks.size() != n))
     return std::nullopt;
-  return std::vector<PinnedAtom>(n, *atom);
+  std::vector<PinnedAtom> out;
+  out.reserve(toks.size());
+  for (const std::string &tok : toks) {
+    auto atom = parsePinnedAtom(ctx, tok, tv.elemType);
+    if (!atom)
+      return std::nullopt;
+    out.push_back(std::move(*atom));
+  }
+  return out;
 }
 
 static std::map<std::string, std::string>

@@ -116,12 +116,8 @@ GlobalMemConfig analyzeGlobalMem(llvm::ArrayRef<Operation *> funcs, bool allowPo
     if (!mod)
       continue;
     fn->walk([&](Operation *op) {
-      StringRef callee;
-      if (auto c = dyn_cast<triton::CallOp>(op))
-        callee = c.getCallee();
-      else if (auto c = dyn_cast<func::CallOp>(op))
-        callee = c.getCallee();
-      else
+      StringRef callee = getDirectCalleeName(op);
+      if (callee.empty())
         return;
       // Interprocedural calls (including repeated/recursive calls) may
       // accumulate pointer offsets across frames; keep full 64-bit pointers.

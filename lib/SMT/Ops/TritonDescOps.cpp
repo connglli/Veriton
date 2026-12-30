@@ -28,20 +28,6 @@ static Elem makeDescPadElem(ExecContext &ec, const TensorDescVal &td, Type ety) 
   return zeroElem;
 }
 
-static bool isValidRankReducedDescShape(llvm::ArrayRef<int64_t> accessShape,
-                                        llvm::ArrayRef<int64_t> descBlockShape) {
-  if (accessShape.size() > descBlockShape.size())
-    return false;
-  size_t drop = descBlockShape.size() - accessShape.size();
-  for (size_t i = 0; i < drop; ++i)
-    if (descBlockShape[i] != 1)
-      return false;
-  for (size_t i = 0; i < accessShape.size(); ++i)
-    if (descBlockShape[drop + i] != accessShape[i])
-      return false;
-  return true;
-}
-
 template <typename Fn>
 static bool forEachDescElem(ExecContext &ec, const TensorDescVal &td, ValueRange indices,
                             llvm::ArrayRef<int64_t> bsh, Type ety, Fn &&fn) {

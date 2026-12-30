@@ -12,21 +12,9 @@ namespace veriton {
 namespace {
 
 static bool passThroughLayoutToSMT(Operation &op, ExecContext &ec) {
-  if (op.getNumOperands() != 1 || op.getNumResults() != 1) {
-    ec.st.errorMsg = "Unsupported conversion cast arity";
+  if (!isLayoutOnlyConversionCast(op, ec.st.errorMsg))
     return false;
-  }
-  Type inTy = op.getOperand(0).getType();
   Type outTy = op.getResult(0).getType();
-  bool okTy = false;
-  if (isa<triton::gpu::MemDescType>(inTy) && isa<triton::gpu::MemDescType>(outTy))
-    okTy = getShapeVec(inTy) == getShapeVec(outTy) && getElemType(inTy) == getElemType(outTy);
-  else
-    okTy = typesStructurallyCompatible(inTy, outTy);
-  if (!okTy) {
-    ec.st.errorMsg = "Unsupported non-layout-only conversion cast";
-    return false;
-  }
   const auto &in = ec.env[op.getOperand(0)];
   if (std::holds_alternative<TensorVal>(in)) {
     const auto &a = std::get<TensorVal>(in);

@@ -72,9 +72,7 @@ inline void collectArgHintConstraints(Z3Ctx &ctx, const TensorVal &tv, mlir::Dic
   if (shape.empty())
     shape.push_back(1);
   size_t rank = shape.size();
-  llvm::SmallVector<size_t, 4> strides(rank, 1);
-  for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
-    strides[d] = strides[d + 1] * static_cast<size_t>(shape[d + 1]);
+  auto strides = computeRowMajorStrides(shape);
 
   bool isIntOrPtr =
       mlir::isa<mlir::IntegerType, mlir::IndexType, mlir::triton::PointerType>(tv.elemType);
@@ -348,18 +346,8 @@ extractCex(Z3Ctx &ctx, const Z3Model &m, const std::vector<SymVal> &symArgs,
               (!tDef ||
                m.eval(elemValRefines(ctx, sr.elems[k], tr.elems[k], sr.elemType)).isFalse());
           if (laneViol) {
-            std::string sv = fmtElem(m, sr.elems[k]);
-            std::string tv = fmtElem(m, tr.elems[k]);
-            llvm::SmallVector<int64_t, 4> coords;
-            coordsFromFlat(k, sr.shape, coords);
-            std::string coordStr = "ret_" + std::to_string(i) + "[";
-            for (size_t d = 0; d < coords.size(); ++d) {
-              if (d)
-                coordStr += ", ";
-              coordStr += std::to_string(coords[d]);
-            }
-            coordStr += "] (src=" + sv + ", tgt=" + tv + ")";
-            cex["mismatch_lane"] = std::move(coordStr);
+            cex["mismatch_lane"] = formatMismatchLane(i, k, sr.shape, fmtElem(m, sr.elems[k]),
+                                                      fmtElem(m, tr.elems[k]));
             break;
           }
         }
@@ -389,11 +377,7 @@ inline std::array<bool, 3> collectUsedGridPreconds(llvm::ArrayRef<mlir::Operatio
       else if (auto np = mlir::dyn_cast<mlir::triton::GetNumProgramsOp>(op))
         axisUsed[static_cast<unsigned>(np.getAxis())] = true;
       else if (mod) {
-        mlir::StringRef calleeName;
-        if (auto tc = mlir::dyn_cast<mlir::triton::CallOp>(op))
-          calleeName = tc.getCallee();
-        else if (auto fc = mlir::dyn_cast<mlir::func::CallOp>(op))
-          calleeName = fc.getCallee();
+        mlir::StringRef calleeName = getDirectCalleeName(op);
         if (!calleeName.empty()) {
           if (auto callee = mod.lookupSymbol<mlir::FunctionOpInterface>(calleeName)) {
             if (!callee.isExternal() && visited.insert(callee.getOperation()).second)

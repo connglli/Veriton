@@ -22,55 +22,16 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
   if (!validateModuleAxisHints(mod, hintErr))
     return AxisInfoCheckResult{VerifyStatus::Error, std::move(hintErr), "", {}, 0, elapsed()};
 
-  llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> origArgAttrs;
-  for (Operation &topOp : mod.getBody()->getOperations()) {
-    auto fi = dyn_cast<FunctionOpInterface>(topOp);
-    if (!fi || fi.isExternal())
-      continue;
-    std::vector<DictionaryAttr> attrs;
-    attrs.reserve(fi.getNumArguments());
-    for (unsigned i = 0; i < fi.getNumArguments(); ++i)
-      attrs.push_back(fi.getArgAttrDict(i));
-    origArgAttrs[&topOp] = std::move(attrs);
-  }
-
-  struct RestoreArgAttrs {
-    llvm::DenseMap<Operation *, std::vector<DictionaryAttr>> &saved;
-    ~RestoreArgAttrs() {
-      for (auto &[op, attrs] : saved) {
-        if (auto fi = dyn_cast<FunctionOpInterface>(op))
-          for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
-            fi.setArgAttrs(i, attrs[i]);
-      }
-    }
-  } restoreGuard{origArgAttrs};
-
+  ScopedArgAttrGuard argGuard(mod);
   triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
-  // Restore original parameter attributes immediately after analysis (while
-  // keeping restoreGuard active) so callOpToSMT never enforces mutated callee
-  // attributes during symbolic verification.
-  for (auto &[op, attrs] : origArgAttrs) {
-    if (auto fi = dyn_cast<FunctionOpInterface>(op))
-      for (unsigned i = 0; i < attrs.size() && i < fi.getNumArguments(); ++i)
-        fi.setArgAttrs(i, attrs[i]);
-  }
+  // Restore original parameter attributes immediately after analysis so
+  // callOpToSMT never enforces mutated callee attributes during verification.
+  argGuard.restore();
 
   // Private callees with in-module call sites are verified in-context when
   // executing their callers (callOpToSMT records callee args and body ops),
   // avoiding false positives on sound IPA facts propagated from callers.
-  llvm::SmallPtrSet<Operation *, 16> calledPrivate;
-  mod.walk([&](Operation *op) {
-    StringRef calleeName;
-    if (auto tc = dyn_cast<triton::CallOp>(op))
-      calleeName = tc.getCallee();
-    else if (auto fc = dyn_cast<func::CallOp>(op))
-      calleeName = fc.getCallee();
-    if (!calleeName.empty()) {
-      if (auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName))
-        if (callee.isPrivate())
-          calledPrivate.insert(callee.getOperation());
-    }
-  });
+  auto calledPrivate = collectCalledPrivateFuncs(mod);
 
   unsigned checked = 0;
   bool matchedAny = false;
@@ -104,9 +65,10 @@ AxisInfoCheckResult verifyAxisInfoSoundness(ModuleOp mod, const VerifyOptions &o
     std::array<bool, 3> usedGrid = collectUsedGridPreconds({&topOp}, shared, preconds);
     std::vector<SymVal> symArgs;
     std::string errMsg;
-    const auto &savedAttrs = origArgAttrs[&topOp];
+    const auto *savedAttrs = argGuard.origAttrs(&topOp);
     for (unsigned i = 0; i < fi.getNumArguments(); ++i) {
-      DictionaryAttr aa = (i < savedAttrs.size()) ? savedAttrs[i] : DictionaryAttr();
+      DictionaryAttr aa =
+          (savedAttrs && i < savedAttrs->size()) ? (*savedAttrs)[i] : DictionaryAttr();
       auto v = makeSymbolicArg(ctx, i, fi.getArgumentTypes()[i], aa, opts.allowPoisonInput,
                                shared.mem.ptrBits, shared.mem.trackFPRawBits, preconds, errMsg);
       if (!v)

@@ -2,15 +2,11 @@
 // Symbolically executes each function to check definedness, UB reachability, and return poison,
 // reporting concrete Z3 witnesses and counterexamples.
 
-#include "RegisterTritonDialects.h"
 #include "veriton/Common.h"
 #include "veriton/Verifier.h"
 
-#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
-#include "mlir/Interfaces/FunctionInterfaces.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
@@ -71,9 +67,7 @@ int main(int argc, char **argv) {
   llvm::InitLLVM y(argc, argv);
 
   DialectRegistry registry;
-  registerTritonDialects(registry);
-  registry.insert<mlir::func::FuncDialect>();
-  mlir::func::registerInlinerExtension(registry);
+  veriton::registerVeritonDialects(registry);
 
   llvm::cl::SetVersionPrinter([](llvm::raw_ostream &os) {
     os << "Veriton-Exec (Z3 " << veriton::z3VersionString() << ")\n";
@@ -116,15 +110,12 @@ int main(int argc, char **argv) {
     llvm::errs() << "VERITON_ERROR: No matching defined functions found\n";
     return 2;
   }
-  unsigned maxArgs = 0;
+  llvm::SmallVector<Operation *, 8> fnOps;
   for (const auto &[name, fn] : funcs)
-    maxArgs = std::max(maxArgs, cast<FunctionOpInterface>(fn).getNumArguments());
-  for (const auto &[idx, _] : opts.pinnedArgs) {
-    if (idx >= maxArgs) {
-      llvm::errs() << "VERITON_ERROR: --arg index " << idx
-                   << " out of range (max function arity is " << maxArgs << ")\n";
-      return 2;
-    }
+    fnOps.push_back(fn);
+  if (!veriton::validateArgIndices(fnOps, opts.pinnedArgs, err)) {
+    llvm::errs() << "VERITON_ERROR: " << err << "\n";
+    return 2;
   }
 
   bool anyFail = false;

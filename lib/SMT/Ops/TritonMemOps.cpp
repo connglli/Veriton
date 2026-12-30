@@ -89,24 +89,12 @@ template <> struct OpSMT<triton::AtomicRMWOp> {
     const auto &valT = std::get<TensorVal>(ec.env[o.getVal()]);
     const TensorVal *maskT = o.getMask() ? &std::get<TensorVal>(ec.env[o.getMask()]) : nullptr;
     Type ety = valT.elemType;
-    if (getElemType(o.getType()) != ety || getShapeVec(o.getType()) != valT.shape ||
-        ptrT.numel() != valT.numel() || (maskT && maskT->numel() != ptrT.numel())) {
-      ec.st.errorMsg = "Unsupported tt.atomic_rmw operand/result type mismatch";
+    std::optional<size_t> maskN = maskT ? std::optional<size_t>(maskT->numel()) : std::nullopt;
+    if (!validateAtomicRMWOp(*o, ptrT.numel(), valT.numel(), maskN, ec.st.errorMsg))
       return false;
-    }
     bool isFP = isa<FloatType>(ety);
     bool isE4 = isFP8E4M3FN(ety);
     auto rmwOp = o.getAtomicRmwOp();
-    if (rmwOp == triton::RMWOp::FADD && !isFP) {
-      ec.st.errorMsg = "Unsupported tt.atomic_rmw fadd on non-float type";
-      return false;
-    }
-    if (isFP && (rmwOp == triton::RMWOp::ADD || rmwOp == triton::RMWOp::AND ||
-                 rmwOp == triton::RMWOp::OR || rmwOp == triton::RMWOp::XOR ||
-                 rmwOp == triton::RMWOp::UMAX || rmwOp == triton::RMWOp::UMIN)) {
-      ec.st.errorMsg = "Unsupported integer tt.atomic_rmw op on float type";
-      return false;
-    }
     unsigned nbytes = mlirScalarByteWidth(ety);
     Z3Sort f32 = ctx.fpSort(8, 24);
     auto fpMinMax = [&](const Z3Expr &a, const Z3Expr &b, bool isMin) -> Z3Expr {

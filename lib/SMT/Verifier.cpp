@@ -41,30 +41,16 @@ VerifyResult verifyFunctions(Operation *srcFunc, Operation *tgtFunc, const Verif
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   };
 
-  auto srcFI = dyn_cast<FunctionOpInterface>(srcFunc);
-  auto tgtFI = dyn_cast<FunctionOpInterface>(tgtFunc);
-  if (!srcFI || !tgtFI)
-    return {VerifyStatus::Error, "Operations are not FunctionOpInterface", {}, elapsed()};
-  if (srcFI.isExternal() || tgtFI.isExternal())
-    return {VerifyStatus::Error, "Cannot verify external function declaration", {}, elapsed()};
+  std::string sigErr;
+  if (!checkFuncPairCompatible(srcFunc, tgtFunc, sigErr))
+    return {VerifyStatus::Error, std::move(sigErr), {}, elapsed()};
 
+  auto srcFI = cast<FunctionOpInterface>(srcFunc);
+  auto tgtFI = cast<FunctionOpInterface>(tgtFunc);
   auto srcArgTys = srcFI.getArgumentTypes();
   auto tgtArgTys = tgtFI.getArgumentTypes();
   auto srcResTys = srcFI.getResultTypes();
   auto tgtResTys = tgtFI.getResultTypes();
-  if (srcArgTys.size() != tgtArgTys.size())
-    return {VerifyStatus::Error, "Argument count mismatch", {}, elapsed()};
-  if (srcResTys.size() != tgtResTys.size())
-    return {VerifyStatus::Error, "Return count mismatch", {}, elapsed()};
-  for (unsigned i = 0; i < srcArgTys.size(); ++i) {
-    if (!typesStructurallyCompatible(srcArgTys[i], tgtArgTys[i]))
-      return {
-          VerifyStatus::Error, "Argument " + std::to_string(i) + " type mismatch", {}, elapsed()};
-  }
-  for (unsigned i = 0; i < srcResTys.size(); ++i) {
-    if (!typesStructurallyCompatible(srcResTys[i], tgtResTys[i]))
-      return {VerifyStatus::Error, "Return " + std::to_string(i) + " type mismatch", {}, elapsed()};
-  }
 
   Z3Ctx ctx;
   unsigned srcUnroll = opts.srcUnroll ? opts.srcUnroll : opts.maxUnroll;

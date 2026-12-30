@@ -10,21 +10,8 @@ using namespace mlir;
 namespace veriton {
 
 static bool evalPassThroughLayout(Operation &op, EvalContext &ec) {
-  if (op.getNumOperands() != 1 || op.getNumResults() != 1) {
-    ec.st.err = "Unsupported conversion cast arity";
+  if (!isLayoutOnlyConversionCast(op, ec.st.err))
     return false;
-  }
-  Type inTy = op.getOperand(0).getType();
-  Type outTy = op.getResult(0).getType();
-  bool okTy = false;
-  if (isa<triton::gpu::MemDescType>(inTy) && isa<triton::gpu::MemDescType>(outTy))
-    okTy = getShapeVec(inTy) == getShapeVec(outTy) && getElemType(inTy) == getElemType(outTy);
-  else
-    okTy = typesStructurallyCompatible(inTy, outTy);
-  if (!okTy) {
-    ec.st.err = "Unsupported non-layout-only conversion cast";
-    return false;
-  }
   ec.setR(op, 0, ec.env[op.getOperand(0)]);
   return true;
 }

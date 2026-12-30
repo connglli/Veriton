@@ -12,32 +12,13 @@
 
 namespace veriton {
 
-inline uint64_t maskU(uint64_t v, unsigned bw) {
-  return (bw >= 64) ? v : (v & ((1ULL << bw) - 1ULL));
-}
+inline uint64_t maskU(uint64_t v, unsigned bw) { return maskBits(v, bw); }
 
-inline int64_t toS(uint64_t v, unsigned bw) {
-  v = maskU(v, bw);
-  if (bw >= 64)
-    return static_cast<int64_t>(v);
-  uint64_t sb = 1ULL << (bw - 1);
-  return (v & sb) ? static_cast<int64_t>(v | (~0ULL << bw)) : static_cast<int64_t>(v);
-}
+inline int64_t toS(uint64_t v, unsigned bw) { return sextBits(v, bw); }
 
 inline const llvm::fltSemantics &fpSem(mlir::Type ty) {
-  if (mlir::isa<mlir::Float16Type>(ty))
-    return llvm::APFloat::IEEEhalf();
-  if (mlir::isa<mlir::BFloat16Type>(ty))
-    return llvm::APFloat::BFloat();
-  if (mlir::isa<mlir::Float32Type>(ty))
-    return llvm::APFloat::IEEEsingle();
-  if (mlir::isa<mlir::Float64Type>(ty))
-    return llvm::APFloat::IEEEdouble();
-  if (mlir::isa<mlir::Float8E5M2Type>(ty))
-    return llvm::APFloat::Float8E5M2();
-  if (mlir::isa<mlir::Float8E4M3FNType>(ty))
-    return llvm::APFloat::Float8E4M3FN();
-  return llvm::APFloat::IEEEsingle();
+  const llvm::fltSemantics *sem = getMLIRFloatSemantics(ty);
+  return sem ? *sem : llvm::APFloat::IEEEsingle();
 }
 
 inline llvm::APFloat toAPF(uint64_t bits, mlir::Type ty) {
@@ -60,11 +41,7 @@ inline bool fmfViol(mlir::arith::FastMathFlags fmf, const llvm::APFloat &f) {
   return false;
 }
 
-inline bool hasApproxFMF(mlir::arith::FastMathFlags fmf) {
-  return mlir::arith::bitEnumContainsAny(
-      fmf, mlir::arith::FastMathFlags::reassoc | mlir::arith::FastMathFlags::arcp |
-               mlir::arith::FastMathFlags::contract | mlir::arith::FastMathFlags::afn);
-}
+inline bool hasApproxFMF(mlir::arith::FastMathFlags fmf) { return hasApproxFastMathFlags(fmf); }
 
 std::optional<std::vector<int64_t>> resolveMD(const CMemDesc &md);
 

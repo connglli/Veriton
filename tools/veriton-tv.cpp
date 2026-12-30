@@ -1,10 +1,7 @@
-#include "RegisterTritonDialects.h"
 #include "veriton/Common.h"
 #include "veriton/Eval.h"
 #include "veriton/Verifier.h"
 
-#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
-#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "llvm/Support/CommandLine.h"
@@ -102,9 +99,10 @@ static const char *statusName(veriton::VerifyStatus st) {
   return "error";
 }
 
-static void printVerifyResult(const std::string &label, const veriton::VerifyResult &res) {
+static void printVerifyResult(const std::string &header, const veriton::VerifyResult &res,
+                              const std::string &offendingOp = "") {
   llvm::outs() << "----------------------------------------\n";
-  llvm::outs() << "Function: " << label << " (" << llvm::format("%.2f", res.elapsedSec) << "s)\n";
+  llvm::outs() << header << "\n";
   switch (res.status) {
   case veriton::VerifyStatus::Correct:
     llvm::outs() << res.reason << "\n";
@@ -112,8 +110,11 @@ static void printVerifyResult(const std::string &label, const veriton::VerifyRes
   case veriton::VerifyStatus::Incorrect:
     llvm::outs() << "Transformation doesn't verify!\n";
     llvm::outs() << "ERROR: " << res.reason << "\n";
+    if (!offendingOp.empty())
+      llvm::outs() << "Op: " << offendingOp << "\n";
     if (!res.counterexample.empty()) {
-      llvm::outs() << "Example:\n";
+      if (offendingOp.empty())
+        llvm::outs() << "Example:\n";
       for (const auto &[k, v] : res.counterexample)
         llvm::outs() << "  " << k << " = " << v << "\n";
     }
@@ -138,6 +139,14 @@ static void printVerifyResult(const std::string &label, const veriton::VerifyRes
     for (const auto &[qname, qtext] : res.smtQueries)
       llvm::outs() << "; === SMT query: " << qname << " ===\n" << qtext << "\n";
   }
+}
+
+static int exitCodeForStatus(veriton::VerifyStatus st) {
+  if (st == veriton::VerifyStatus::Correct)
+    return 0;
+  if (st == veriton::VerifyStatus::Incorrect)
+    return 1;
+  return 2;
 }
 
 static void
@@ -206,9 +215,7 @@ int main(int argc, char **argv) {
   llvm::InitLLVM y(argc, argv);
 
   DialectRegistry registry;
-  registerTritonDialects(registry);
-  registry.insert<mlir::func::FuncDialect>();
-  mlir::func::registerInlinerExtension(registry);
+  veriton::registerVeritonDialects(registry);
 
   llvm::cl::SetVersionPrinter(
       [](llvm::raw_ostream &os) { os << "Veriton (Z3 " << veriton::z3VersionString() << ")\n"; });
@@ -268,68 +275,45 @@ int main(int argc, char **argv) {
     if (!mod)
       return emitEarlyError(err, 2);
     auto res = veriton::verifyAxisInfoSoundness(*mod, opts);
+    veriton::VerifyResult vr;
+    vr.status = res.status;
+    vr.reason = res.reason;
+    vr.elapsedSec = res.elapsedSec;
+    vr.counterexample = res.counterexample;
+    vr.stats = res.stats;
+    vr.smtQueries = res.smtQueries;
+    vr.hasSmtStats = res.hasSmtStats;
     if (JsonOutput) {
-      veriton::VerifyResult vr;
-      vr.status = res.status;
-      vr.reason = res.reason;
-      vr.elapsedSec = res.elapsedSec;
-      vr.counterexample = res.counterexample;
-      vr.stats = res.stats;
-      vr.smtQueries = res.smtQueries;
-      vr.hasSmtStats = res.hasSmtStats;
       if (!res.offendingOp.empty())
         vr.counterexample["offending_op"] = res.offendingOp;
-      unsigned nC = (res.status == veriton::VerifyStatus::Correct) ? 1 : 0;
-      unsigned nI = (res.status == veriton::VerifyStatus::Incorrect) ? 1 : 0;
-      unsigned nU = (res.status == veriton::VerifyStatus::Unknown) ? 1 : 0;
-      unsigned nE = (res.status == veriton::VerifyStatus::Error) ? 1 : 0;
-      printJsonResults({{"axis_info", std::move(vr)}}, nC, nI, nU, nE);
-      if (res.status == veriton::VerifyStatus::Correct)
-        return 0;
-      if (res.status == veriton::VerifyStatus::Incorrect)
-        return 1;
-      return 2;
-    }
-    llvm::outs() << "----------------------------------------\n";
-    llvm::outs() << "AxisInfo check (" << res.checkedValues << " values, "
-                 << llvm::format("%.2f", res.elapsedSec) << "s)\n";
-    int rc = 2;
-    if (res.status == veriton::VerifyStatus::Correct) {
-      llvm::outs() << res.reason << "\n";
-      rc = 0;
-    } else if (res.status == veriton::VerifyStatus::Incorrect) {
-      llvm::outs() << "Transformation doesn't verify!\n";
-      llvm::outs() << "ERROR: " << res.reason << "\n";
-      llvm::outs() << "Op: " << res.offendingOp << "\n";
-      for (const auto &[k, v] : res.counterexample)
-        llvm::outs() << "  " << k << " = " << v << "\n";
-      rc = 1;
-    } else if (res.status == veriton::VerifyStatus::Unknown) {
-      llvm::outs() << "UNKNOWN: " << res.reason << "\n";
+      printJsonResults({{"axis_info", std::move(vr)}},
+                       res.status == veriton::VerifyStatus::Correct ? 1 : 0,
+                       res.status == veriton::VerifyStatus::Incorrect ? 1 : 0,
+                       res.status == veriton::VerifyStatus::Unknown ? 1 : 0,
+                       res.status == veriton::VerifyStatus::Error ? 1 : 0);
     } else {
-      llvm::outs() << "VERITON_ERROR: " << res.reason << "\n";
+      std::string hdr;
+      llvm::raw_string_ostream os(hdr);
+      os << "AxisInfo check (" << res.checkedValues << " values, "
+         << llvm::format("%.2f", res.elapsedSec) << "s)";
+      printVerifyResult(hdr, vr, res.offendingOp);
     }
-    if (SmtStatsArg && res.hasSmtStats) {
-      llvm::outs() << "SMT stats: checks=" << res.stats.solverChecks
-                   << " uf_fastpath=" << res.stats.ufFastPathHits
-                   << " syntactic_fastpath=" << (res.stats.syntacticFastPath ? "yes" : "no")
-                   << " mem_granularity=" << res.stats.memGranularity
-                   << " ptr_bits=" << res.stats.ptrBits << "\n";
-      if (!res.stats.z3Stats.empty())
-        llvm::outs() << res.stats.z3Stats << "\n";
-    }
-    if (SmtDumpArg) {
-      for (const auto &[qname, qtext] : res.smtQueries)
-        llvm::outs() << "; === SMT query: " << qname << " ===\n" << qtext << "\n";
-    }
-    return rc;
+    return exitCodeForStatus(res.status);
   }
+
+  veriton::LoadedComparison loaded;
+  if (!veriton::loadComparisonPairs(ctx, InputFiles, PassesArg, FuncArg, loaded))
+    return emitEarlyError(loaded.error, loaded.verifierFailed ? 1 : 2);
 
   unsigned nCor = 0, nInc = 0, nUnk = 0, nErr = 0;
   std::vector<std::pair<std::string, veriton::VerifyResult>> recordedResults;
   auto tally = [&](const std::string &lbl, veriton::VerifyResult r) {
-    if (!JsonOutput)
-      printVerifyResult(lbl, r);
+    if (!JsonOutput) {
+      std::string hdr;
+      llvm::raw_string_ostream os(hdr);
+      os << "Function: " << lbl << " (" << llvm::format("%.2f", r.elapsedSec) << "s)";
+      printVerifyResult(hdr, r);
+    }
     switch (r.status) {
     case veriton::VerifyStatus::Correct:
       ++nCor;
@@ -366,72 +350,16 @@ int main(int argc, char **argv) {
     return veriton::verifyFunctions(sf, tf, opts);
   };
 
-  auto verifyPairModules = [&](ModuleOp srcMod, ModuleOp tgtMod,
-                               bool skipDeletedPrivate = false) -> bool {
-    auto funcs = veriton::listDefinedFuncs(srcMod, FuncArg);
-    if (funcs.empty())
-      return false;
-    bool verifiedAny = false;
-    for (const auto &[nm, sf] : funcs) {
-      Operation *tf = veriton::findFuncByName(tgtMod, nm);
-      if (!tf) {
-        if (skipDeletedPrivate && FuncArg.empty()) {
-          if (auto sym = dyn_cast<SymbolOpInterface>(sf); sym && sym.isPrivate())
-            continue;
-        }
-        veriton::VerifyResult vr;
-        vr.status = veriton::VerifyStatus::Error;
-        vr.reason = "Function missing in tgt";
-        vr.hasSmtStats = false;
-        tally(nm, std::move(vr));
-        verifiedAny = true;
-        continue;
-      }
-      tally(nm, verifyPair(sf, tf));
-      verifiedAny = true;
+  for (const auto &p : loaded.pairs) {
+    if (!p.tgt) {
+      veriton::VerifyResult vr;
+      vr.status = veriton::VerifyStatus::Error;
+      vr.reason = "Function missing in tgt";
+      vr.hasSmtStats = false;
+      tally(p.label, std::move(vr));
+      continue;
     }
-    return verifiedAny;
-  };
-
-  auto verifyWithPipeline = [&](ModuleOp srcMod, llvm::StringRef pipeline) -> int {
-    OwningOpRef<ModuleOp> tgtMod = cast<ModuleOp>(srcMod.clone());
-    bool verifierFailed = false;
-    if (!veriton::runPassPipeline(ctx, *tgtMod, pipeline, err, verifierFailed))
-      return emitEarlyError(err, verifierFailed ? 1 : 2);
-    if (!verifyPairModules(srcMod, *tgtMod, /*skipDeletedPrivate=*/true))
-      return emitEarlyError("No matching defined functions found", 2);
-    return -1;
-  };
-
-  if (InputFiles.size() == 2) {
-    auto srcMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!srcMod)
-      return emitEarlyError(err, 2);
-    auto tgtMod = veriton::parseMLIRFile(ctx, InputFiles[1], err);
-    if (!tgtMod)
-      return emitEarlyError(err, 2);
-    if (!verifyPairModules(*srcMod, *tgtMod))
-      return emitEarlyError("No matching defined functions found", 2);
-  } else if (!PassesArg.empty()) {
-    auto srcMod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!srcMod)
-      return emitEarlyError(err, 2);
-    if (int rc = verifyWithPipeline(*srcMod, PassesArg); rc >= 0)
-      return rc;
-  } else {
-    auto mod = veriton::parseMLIRFile(ctx, InputFiles[0], err);
-    if (!mod)
-      return emitEarlyError(err, 2);
-    Operation *sf = veriton::findFuncByName(*mod, "src");
-    Operation *tf = veriton::findFuncByName(*mod, "tgt");
-    if (sf && tf) {
-      if (!FuncArg.empty())
-        return emitEarlyError("cannot use --func in single-file @src/@tgt mode", 2);
-      tally("src => tgt", verifyPair(sf, tf));
-    } else {
-      if (int rc = verifyWithPipeline(*mod, veriton::kDefaultPassPipeline); rc >= 0)
-        return rc;
-    }
+    tally(p.label, verifyPair(p.src, p.tgt));
   }
 
   if (JsonOutput) {

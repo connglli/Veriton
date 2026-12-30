@@ -124,17 +124,9 @@ buildCexMap(MLIRContext *ctx, const std::vector<CVal> &args, const std::vector<C
           !cex.count("mismatch_lane")) {
         for (size_t k = 0; k < sr.elems.size(); ++k) {
           if (!elemRefines(sr.elems[k], tr.elems[k], sr.elemTy)) {
-            llvm::SmallVector<int64_t, 4> coords;
-            coordsFromFlat(k, sr.shape, coords);
-            std::string cs = "ret_" + std::to_string(i) + "[";
-            for (size_t d = 0; d < coords.size(); ++d) {
-              if (d)
-                cs += ", ";
-              cs += std::to_string(coords[d]);
-            }
-            cs += "] (src=" + fmtHexAtom(sr.elems[k], sr.elemTy) +
-                  ", tgt=" + fmtHexAtom(tr.elems[k], tr.elemTy) + ")";
-            cex["mismatch_lane"] = std::move(cs);
+            cex["mismatch_lane"] =
+                formatMismatchLane(i, k, sr.shape, fmtHexAtom(sr.elems[k], sr.elemTy),
+                                   fmtHexAtom(tr.elems[k], tr.elemTy));
             break;
           }
         }
@@ -160,22 +152,12 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
   auto elapsed = [&]() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   };
-  auto srcFI = dyn_cast<FunctionOpInterface>(srcFunc);
-  auto tgtFI = dyn_cast<FunctionOpInterface>(tgtFunc);
-  if (!srcFI || !tgtFI || srcFI.isExternal() || tgtFI.isExternal())
+  std::string sigErr;
+  if (!checkFuncPairCompatible(srcFunc, tgtFunc, sigErr))
     return {};
+  auto srcFI = cast<FunctionOpInterface>(srcFunc);
+  auto tgtFI = cast<FunctionOpInterface>(tgtFunc);
   auto argTys = srcFI.getArgumentTypes();
-  auto tgtArgTys = tgtFI.getArgumentTypes();
-  auto srcResTys = srcFI.getResultTypes();
-  auto tgtResTys = tgtFI.getResultTypes();
-  if (argTys.size() != tgtArgTys.size() || srcResTys.size() != tgtResTys.size())
-    return {};
-  for (unsigned i = 0; i < argTys.size(); ++i)
-    if (!typesStructurallyCompatible(argTys[i], tgtArgTys[i]))
-      return {};
-  for (unsigned i = 0; i < srcResTys.size(); ++i)
-    if (!typesStructurallyCompatible(srcResTys[i], tgtResTys[i]))
-      return {};
 
   // Conservatively bail out if arg hint attributes constrain valid inputs.
   for (unsigned i = 0; i < argTys.size(); ++i) {

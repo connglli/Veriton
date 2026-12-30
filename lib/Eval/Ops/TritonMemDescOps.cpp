@@ -85,24 +85,12 @@ template <> struct OpEval<triton::AtomicRMWOp> {
     const auto &pt = std::get<CTensor>(ec.env[o.getPtr()]);
     const auto &vt = std::get<CTensor>(ec.env[o.getVal()]);
     const CTensor *mt = o.getMask() ? &std::get<CTensor>(ec.env[o.getMask()]) : nullptr;
-    if (getElemType(o.getType()) != vt.elemTy || getShapeVec(o.getType()) != vt.shape ||
-        pt.elems.size() != vt.elems.size() || (mt && mt->elems.size() != pt.elems.size())) {
-      ec.st.err = "Unsupported tt.atomic_rmw operand/result type mismatch";
+    std::optional<size_t> maskN = mt ? std::optional<size_t>(mt->elems.size()) : std::nullopt;
+    if (!validateAtomicRMWOp(*o, pt.elems.size(), vt.elems.size(), maskN, ec.st.err))
       return false;
-    }
     unsigned nb = mlirScalarByteWidth(vt.elemTy), bw = mlirScalarBitWidth(vt.elemTy);
     bool isFP = isa<FloatType>(vt.elemTy);
     auto rmwOp = o.getAtomicRmwOp();
-    if (rmwOp == triton::RMWOp::FADD && !isFP) {
-      ec.st.err = "Unsupported tt.atomic_rmw fadd on non-float type";
-      return false;
-    }
-    if (isFP && (rmwOp == triton::RMWOp::ADD || rmwOp == triton::RMWOp::AND ||
-                 rmwOp == triton::RMWOp::OR || rmwOp == triton::RMWOp::XOR ||
-                 rmwOp == triton::RMWOp::UMAX || rmwOp == triton::RMWOp::UMIN)) {
-      ec.st.err = "Unsupported integer tt.atomic_rmw op on float type";
-      return false;
-    }
     CTensor out{vt.shape, vt.elemTy, {}};
     for (size_t i = 0; i < pt.elems.size(); ++i) {
       bool m = true;
@@ -263,20 +251,6 @@ template <> struct OpEval<triton::MakeTensorDescOp> {
     return true;
   }
 };
-
-static bool isValidRankReducedDescShape(llvm::ArrayRef<int64_t> accessShape,
-                                        llvm::ArrayRef<int64_t> descBlockShape) {
-  if (accessShape.size() > descBlockShape.size())
-    return false;
-  size_t drop = descBlockShape.size() - accessShape.size();
-  for (size_t i = 0; i < drop; ++i)
-    if (descBlockShape[i] != 1)
-      return false;
-  for (size_t i = 0; i < accessShape.size(); ++i)
-    if (descBlockShape[drop + i] != accessShape[i])
-      return false;
-  return true;
-}
 
 template <> struct OpEval<triton::DescriptorLoadOp> {
   static bool eval(triton::DescriptorLoadOp o, EvalContext &ec) {

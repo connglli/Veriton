@@ -338,9 +338,7 @@ void checkConcreteArgHintsUB(const CTensor &tv, DictionaryAttr attrs, EvalState 
     return;
   }
   size_t rank = tv.shape.size();
-  llvm::SmallVector<size_t, 4> strides(rank, 1);
-  for (int d = static_cast<int>(rank) - 2; d >= 0; --d)
-    strides[d] = strides[d + 1] * static_cast<size_t>(tv.shape[d + 1]);
+  auto strides = computeRowMajorStrides(tv.shape);
   for (size_t d = 0; d < rank; ++d) {
     int64_t cont = (d < contVec.size() && contVec[d] > 0) ? contVec[d] : 1;
     int64_t div = (d < divVec.size()) ? divVec[d] : 1;
