@@ -15,7 +15,7 @@ type CreateFn = (options: Record<string, unknown>) => Promise<unknown>;
 let cached: Promise<{ create: CreateFn; module: WebAssembly.Module; wasmBytes: number }> | null =
   null;
 
-async function decompressGzip(bytes: Uint8Array): Promise<ArrayBuffer> {
+async function decompressGzip(bytes: ArrayBuffer): Promise<ArrayBuffer> {
   const stream = new Response(bytes).body?.pipeThrough(new DecompressionStream("gzip"));
   if (!stream) {
     throw new Error("Browser does not support DecompressionStream('gzip').");
@@ -34,7 +34,7 @@ async function loadRuntime() {
     throw new Error(`Failed to fetch ${VERITON_ASSETS.wasm}: HTTP ${wasmResp.status}`);
   }
 
-  const compressed = new Uint8Array(await wasmResp.arrayBuffer());
+  const compressed = await wasmResp.arrayBuffer();
   self.postMessage({
     type: "status",
     phase: "compiling",

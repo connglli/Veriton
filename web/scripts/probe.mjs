@@ -110,21 +110,21 @@ const cases = [
     args: ["veriton-tv", "-h"],
     files: {},
     expectExit: 0,
-    expectOut: "Veriton Options:",
+    expectOut: "--version",
   },
   {
     name: "exec-help",
     args: ["veriton-exec", "-h"],
     files: {},
     expectExit: 0,
-    expectOut: "Veriton-Exec Options:",
+    expectOut: "--version",
   },
   {
     name: "eval-help",
     args: ["veriton-eval", "-h"],
     files: {},
     expectExit: 0,
-    expectOut: "Veriton-Eval Options:",
+    expectOut: "--version",
   },
   {
     name: "tv-verified",
@@ -210,6 +210,21 @@ const cases = [
     expectExit: 1,
     expectOut: "CONFIRMED_VAL:",
   },
+  {
+    name: "tv-alloc-smem-pass",
+    args: ["veriton-tv", "--passes=allocate-shared-memory", "/work/input.mlir"],
+    files: { "/work/input.mlir": PASS_INPUT },
+    expectExit: 0,
+    expectOut: "Transformation seems to be correct!",
+  },
+  {
+    name: "tv-unknown-flag",
+    args: ["veriton-tv", "--definitely-unknown-flag", "/work/input.mlir"],
+    files: { "/work/input.mlir": PASS_INPUT },
+    expectExit: 1,
+    expectOut: "",
+    expectErr: "Unknown command line argument",
+  },
 ];
 
 const report = [];
@@ -217,7 +232,10 @@ let failed = 0;
 
 for (const c of cases) {
   const res = await invoke(createVeriton, { args: c.args, files: c.files }, module);
-  const ok = res.exit === c.expectExit && res.stdout.includes(c.expectOut);
+  const ok =
+    res.exit === c.expectExit &&
+    res.stdout.includes(c.expectOut) &&
+    (!c.expectErr || res.stderr.includes(c.expectErr));
   report.push({
     name: c.name,
     ok,
@@ -237,6 +255,33 @@ for (const c of cases) {
   }
 }
 
+// Verify single-use re-entry guard returns exit 2 cleanly on a second callMain().
+{
+  const errs = [];
+  const prevExitCode = process.exitCode;
+  try {
+    const inst = await createVeriton({
+      noInitialRun: true,
+      print: () => {},
+      printErr: (s) => errs.push(String(s)),
+      wasmBinary: wasmBytes,
+    });
+    const first = inst.callMain(["veriton-tv", "--version"]);
+    const second = inst.callMain(["veriton-tv", "--version"]);
+    const ok = first === 0 && second === 2 && errs.some((e) => e.includes("single-use"));
+    if (!ok) {
+      failed++;
+      console.error(
+        `FAIL single-use-guard: first=${first}, second=${second}, errs=${errs.join("; ")}`,
+      );
+    } else {
+      console.log("PASS single-use-guard");
+    }
+  } finally {
+    process.exitCode = prevExitCode;
+  }
+}
+
 await writeFile(
   join(webRoot, "build", "probe.json"),
   JSON.stringify({ wasmBytes: wasmBytes.byteLength, results: report }, null, 2) + "\n",
@@ -245,7 +290,10 @@ await writeFile(
 if (failed > 0) {
   process.exit(1);
 }
+if (process.exitCode && process.exitCode !== 0) {
+  console.error(`FAIL: invoke() leaked non-zero process.exitCode=${process.exitCode}`);
+  process.exit(1);
+}
 console.log(
   `All ${cases.length} WebAssembly probes passed (veriton.wasm = ${(wasmBytes.byteLength / 1048576).toFixed(2)} MiB).`,
 );
-process.exit(0);

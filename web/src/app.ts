@@ -73,6 +73,7 @@ const el = {
 let nextRunId = 0;
 let activeRun: ActiveRun | null = null;
 let wasmLoaded = false;
+let wasmReadyLabel = "WASM Ready";
 let worker: Worker | null = null;
 let timeoutTimer: number | null = null;
 let elapsedTimer: number | null = null;
@@ -122,7 +123,7 @@ function updateEditorHint() {
   }
 }
 
-function isInfoOnlyArgs(tokens: string[]): boolean {
+function isInfoOnlyArgs(tool: ToolName, tokens: string[]): boolean {
   return tokens.some(
     (t) =>
       t === "-h" ||
@@ -136,8 +137,22 @@ function isInfoOnlyArgs(tokens: string[]): boolean {
       t === "-help-list-hidden" ||
       t === "--version" ||
       t === "-version" ||
-      t === "--list-ops",
+      (tool !== "veriton-exec" && (t === "--list-ops" || t === "-list-ops")),
   );
+}
+
+function isEvalSingleArgs(tokens: string[]): boolean {
+  let enabled = false;
+  for (const t of tokens) {
+    if (t === "--eval" || t === "-eval") {
+      enabled = true;
+    } else if (t.startsWith("--eval=") || t.startsWith("-eval=")) {
+      const val = t.slice(t.indexOf("=") + 1).toLowerCase();
+      if (val === "true" || val === "1" || val === "") enabled = true;
+      else if (val === "false" || val === "0") enabled = false;
+    }
+  }
+  return enabled;
 }
 
 function buildInvocation(rawArgs: string): {
@@ -158,7 +173,7 @@ function buildInvocation(rawArgs: string): {
   const files: Record<string, string> = {};
   const fileArgs: string[] = [];
 
-  if (!isInfoOnlyArgs(tokens)) {
+  if (!isInfoOnlyArgs(tool, tokens)) {
     files["/work/input.mlir"] = el.editor.value;
     fileArgs.push("/work/input.mlir");
   }
@@ -205,7 +220,8 @@ function renderFormattedOutput(stdout: string, stderr: string): void {
       if (
         line.includes("Transformation seems to be correct!") ||
         line.includes("All checked AxisInfo facts are sound!") ||
-        line.includes("EVAL_OK") ||
+        line.startsWith("DISAGREE_EQUAL") ||
+        line.startsWith("Outcome: OK") ||
         line.includes("AXISINFO_CONCRETE_OK") ||
         line.startsWith("Status: UB-free")
       ) {
@@ -216,13 +232,18 @@ function renderFormattedOutput(stdout: string, stderr: string): void {
         line.startsWith("ERROR:") ||
         line.startsWith("VERITON_ERROR:") ||
         line.startsWith("EVAL_ERROR:") ||
+        line.startsWith("EVAL_UNSUPPORTED:") ||
         line.startsWith("CONFIRMED_") ||
-        line.startsWith("Status: Always UB")
+        line.startsWith("Status: Always UB") ||
+        line.startsWith("Outcome: UB")
       ) {
         return `<span class="out-fail">${safe}</span>`;
       }
       if (
         line.startsWith("UNKNOWN:") ||
+        line.startsWith("DISAGREE_SRC_UB:") ||
+        line.startsWith("EVAL_BOUND_HIT") ||
+        line.startsWith("EVAL_APPROX:") ||
         line.startsWith("Status: UB reachable") ||
         line.startsWith("Return poison: reachable")
       ) {
@@ -241,8 +262,11 @@ function renderFormattedOutput(stdout: string, stderr: string): void {
 }
 
 function classifyVerdict(tool: ToolName, tokens: string[], out: RunOutput): [VerdictKind, string] {
-  if (isInfoOnlyArgs(tokens)) {
+  if (isInfoOnlyArgs(tool, tokens)) {
     return out.exit === 0 ? ["ok", "OK"] : ["error", `EXIT ${out.exit}`];
+  }
+  if (out.exit === 1 && !out.stdout.trim() && out.stderr.trim()) {
+    return ["error", "ERROR"];
   }
   if (tool === "veriton-tv") {
     if (out.exit === 0) return ["verified", "VERIFIED"];
@@ -260,7 +284,7 @@ function classifyVerdict(tool: ToolName, tokens: string[], out: RunOutput): [Ver
   }
   if (out.exit === 0) return ["verified", "OK"];
   if (out.exit === 1) {
-    return tokens.includes("--eval") ? ["refuted", "UB"] : ["refuted", "MISMATCH"];
+    return isEvalSingleArgs(tokens) ? ["refuted", "UB"] : ["refuted", "MISMATCH"];
   }
   if (out.exit === 3) return ["unknown", "UB"];
   if (out.stdout.includes("EVAL_BOUND_HIT") || out.stdout.includes("EVAL_APPROX")) {
@@ -314,7 +338,8 @@ function ensureWorker(): Worker {
       } else if (msg.phase === "ready") {
         wasmLoaded = true;
         const mb = ((msg.downloadBytes ?? 0) / 1048576).toFixed(1);
-        setWasmBadge("ready", `WASM Ready (${mb} MB gz)`);
+        wasmReadyLabel = `WASM Ready (${mb} MB gz)`;
+        setWasmBadge("ready", wasmReadyLabel);
       } else if (msg.phase === "running") {
         setStatus("running", "RUNNING");
         const cur = activeRun;
@@ -339,6 +364,7 @@ function ensureWorker(): Worker {
     }
 
     if (msg.type === "result") {
+      if (wasmLoaded) setWasmBadge("ready", wasmReadyLabel);
       const out = msg as RunOutput;
       const [kind, label] = classifyVerdict(run.tool, run.tokens, out);
       setStatus(kind, label, `${formatDuration(out.runMs)} · exit ${out.exit}`);

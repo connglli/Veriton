@@ -31,10 +31,6 @@ export async function invoke(create, request, binary, started = performance.now(
     stdin: () => (offset < input.length ? input[offset++] : null),
     print: (line) => stdout.push(String(line)),
     printErr: (line) => stderr.push(String(line)),
-    // Prevent Emscripten's default Node quit handler from mutating process.exitCode.
-    quit: (_status, toThrow) => {
-      throw toThrow;
-    },
   };
 
   /** @type {((err: unknown) => void) | null} */
@@ -66,6 +62,8 @@ export async function invoke(create, request, binary, started = performance.now(
   }
 
   const ready = performance.now();
+  const proc = /** @type {{ exitCode?: number } | undefined} */ (globalThis.process);
+  const prevExitCode = proc ? proc.exitCode : undefined;
   let exit = 2;
   try {
     exit = tool.callMain([...request.args]);
@@ -76,6 +74,9 @@ export async function invoke(create, request, binary, started = performance.now(
       stderr.push(String(err));
       exit = 2;
     }
+  } finally {
+    // Emscripten's Node quit_ handler mutates process.exitCode; keep invoke() side-effect-free.
+    if (proc) proc.exitCode = prevExitCode;
   }
   const ended = performance.now();
 

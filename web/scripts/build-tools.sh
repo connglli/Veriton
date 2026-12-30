@@ -151,7 +151,18 @@ fi
 
 # 4. Native host TableGen tools (llvm-tblgen, mlir-tblgen, mlir-pdll, mlir-src-sharder)
 native_llvm_bin="${VERITON_WEB_NATIVE_LLVM_BIN:-}"
+if [[ -n "$native_llvm_bin" ]]; then
+  [[ -d "$native_llvm_bin" ]] || die "Invalid VERITON_WEB_NATIVE_LLVM_BIN: $native_llvm_bin"
+  native_llvm_bin="$(cd -- "$native_llvm_bin" && pwd)"
+fi
 native_build="$BUILD_ROOT/llvm-native"
+native_stamp="$native_build/.veriton-stamp"
+if [[ -f "$native_build/build.ninja" && ! -f "$native_stamp" ]]; then
+  printf '%s\n' "$llvm_pin" >"$native_stamp"
+fi
+if [[ -d "$native_build" && (! -f "$native_stamp" || "$(cat "$native_stamp")" != "$llvm_pin") ]]; then
+  rm -rf "$native_build"
+fi
 native_tools=(llvm-tblgen mlir-tblgen)
 if [[ -d "$llvm_src/mlir/tools/mlir-pdll" ]]; then
   native_tools+=(mlir-pdll)
@@ -190,6 +201,7 @@ if ((${#need_native[@]} > 0)); then
       "${native_cmake_extra[@]}"
   fi
   run cmake --build "$native_build" --parallel "$jobs" --target "${need_native[@]}"
+  printf '%s\n' "$llvm_pin" >"$native_stamp"
 fi
 
 # Collect a unified native tool directory so LLVM_NATIVE_TOOL_DIR resolves every host tool.
@@ -231,11 +243,18 @@ else
 fi
 
 z3_build="$BUILD_ROOT/z3-wasm"
+z3_build_stamp="$z3_build/.veriton-stamp"
 z3_install="$BUILD_ROOT/z3-install"
 z3_install_stamp="$z3_install/.veriton-stamp"
 z3_install_key="${Z3_PIN}:${EMSDK_VERSION}"
+if [[ -f "$z3_build/build.ninja" && ! -f "$z3_build_stamp" ]]; then
+  printf '%s\n' "$z3_install_key" >"$z3_build_stamp"
+fi
 if [[ -f "$z3_install/lib/libz3.a" && ! -f "$z3_install_stamp" && -f "$z3_build/build.ninja" ]]; then
   printf '%s\n' "$z3_install_key" >"$z3_install_stamp"
+fi
+if [[ -d "$z3_build" && (! -f "$z3_build_stamp" || "$(cat "$z3_build_stamp")" != "$z3_install_key") ]]; then
+  rm -rf "$z3_build" "$z3_install"
 fi
 if [[ ! -f "$z3_install/lib/libz3.a" || ! -f "$z3_install_stamp" || "$(cat "$z3_install_stamp")" != "$z3_install_key" ]]; then
   rm -rf "$z3_install"
@@ -252,11 +271,20 @@ if [[ ! -f "$z3_install/lib/libz3.a" || ! -f "$z3_install_stamp" || "$(cat "$z3_
     "-DCMAKE_INSTALL_PREFIX=$z3_install"
   run cmake --build "$z3_build" --parallel "$jobs" --target libz3
   run cmake --install "$z3_build"
+  printf '%s\n' "$z3_install_key" >"$z3_build_stamp"
   printf '%s\n' "$z3_install_key" >"$z3_install_stamp"
 fi
 
 # 6. Cross-compile only the LLVM + MLIR libraries needed by Triton & Veriton
 llvm_wasm="$BUILD_ROOT/llvm-wasm"
+llvm_wasm_stamp="$llvm_wasm/.veriton-stamp"
+llvm_wasm_key="${llvm_pin}:${EMSDK_VERSION}"
+if [[ -f "$llvm_wasm/build.ninja" && ! -f "$llvm_wasm_stamp" ]]; then
+  printf '%s\n' "$llvm_wasm_key" >"$llvm_wasm_stamp"
+fi
+if [[ -d "$llvm_wasm" && (! -f "$llvm_wasm_stamp" || "$(cat "$llvm_wasm_stamp")" != "$llvm_wasm_key") ]]; then
+  rm -rf "$llvm_wasm"
+fi
 if [[ ! -f "$llvm_wasm/build.ninja" ]]; then
   run "$emcmake" cmake -S "$llvm_src/llvm" -B "$llvm_wasm" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
@@ -324,9 +352,19 @@ mlir_targets=(
   MLIRUBToLLVM
 )
 run cmake --build "$llvm_wasm" --parallel "$jobs" --target "${mlir_targets[@]}"
+printf '%s\n' "$llvm_wasm_key" >"$llvm_wasm_stamp"
 
 # 7. Cross-compile Triton MLIR dialects & transforms (no Python module, no codegen backends)
 triton_wasm="$BUILD_ROOT/triton-wasm"
+triton_wasm_stamp="$triton_wasm/.veriton-stamp"
+triton_patch_hash="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$WEB_ROOT/patches/triton.patch")"
+triton_wasm_key="${TRITON_PIN}:${llvm_pin}:${EMSDK_VERSION}:${triton_patch_hash}"
+if [[ -f "$triton_wasm/build.ninja" && ! -f "$triton_wasm_stamp" ]]; then
+  printf '%s\n' "$triton_wasm_key" >"$triton_wasm_stamp"
+fi
+if [[ -d "$triton_wasm" && (! -f "$triton_wasm_stamp" || "$(cat "$triton_wasm_stamp")" != "$triton_wasm_key") ]]; then
+  rm -rf "$triton_wasm"
+fi
 triton_cache="$BUILD_ROOT/triton-cache"
 mkdir -p "$triton_cache"
 
@@ -385,6 +423,7 @@ triton_targets=(
   TritonAMDGPUTransforms
 )
 run cmake --build "$triton_wasm" --parallel "$jobs" --target "${triton_targets[@]}"
+printf '%s\n' "$triton_wasm_key" >"$triton_wasm_stamp"
 
 # 8. Cross-compile multicall Veriton WebAssembly binary (veriton-tv / veriton-exec / veriton-eval)
 veriton_wasm="$BUILD_ROOT/veriton-wasm"

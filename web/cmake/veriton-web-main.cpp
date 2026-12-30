@@ -31,6 +31,18 @@ llvm::cl::SubCommand &evalSubCommand() {
 
 } // namespace veriton_web
 
+static void attachVersionOption(llvm::cl::SubCommand &sub) {
+  auto &topOpts = llvm::cl::getRegisteredOptions(llvm::cl::SubCommand::getTopLevel());
+  auto it = topOpts.find("version");
+  if (it == topOpts.end())
+    return;
+  auto &subOpts = llvm::cl::getRegisteredOptions(sub);
+  if (!subOpts.count("version")) {
+    it->second->addSubCommand(sub);
+    subOpts["version"] = it->second;
+  }
+}
+
 static int dispatchTool(const std::string &tool, int argc, char **argv, int firstArg) {
   std::vector<std::string> storage;
   storage.reserve(static_cast<size_t>(argc - firstArg) + 2);
@@ -46,12 +58,18 @@ static int dispatchTool(const std::string &tool, int argc, char **argv, int firs
   ptrs.push_back(nullptr);
 
   int subArgc = static_cast<int>(storage.size());
-  if (tool == "veriton-tv")
+  if (tool == "veriton-tv") {
+    attachVersionOption(veriton_web::tvSubCommand());
     return veritonTvMain(subArgc, ptrs.data());
-  if (tool == "veriton-exec")
+  }
+  if (tool == "veriton-exec") {
+    attachVersionOption(veriton_web::execSubCommand());
     return veritonExecMain(subArgc, ptrs.data());
-  if (tool == "veriton-eval")
+  }
+  if (tool == "veriton-eval") {
+    attachVersionOption(veriton_web::evalSubCommand());
     return veritonEvalMain(subArgc, ptrs.data());
+  }
 
   llvm::errs() << "VERITON_ERROR: unknown tool '" << tool
                << "' (expected veriton-tv, veriton-exec, or veriton-eval)\n";
@@ -59,6 +77,13 @@ static int dispatchTool(const std::string &tool, int argc, char **argv, int firs
 }
 
 int main(int argc, char **argv) {
+  static bool alreadyInvoked = false;
+  if (alreadyInvoked) {
+    llvm::errs() << "VERITON_ERROR: veriton.wasm instance is single-use; instantiate a fresh "
+                    "module per callMain()\n";
+    return 2;
+  }
+  alreadyInvoked = true;
   if (argc >= 2) {
     const char *sub = argv[1];
     if (std::strcmp(sub, "veriton-tv") == 0 || std::strcmp(sub, "veriton-exec") == 0 ||

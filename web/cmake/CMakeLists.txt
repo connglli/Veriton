@@ -77,6 +77,7 @@ endforeach()
 # Bundle Triton objects into a static archive so wasm-ld dead-strips unused units cleanly.
 add_custom_command(
   OUTPUT "${CMAKE_BINARY_DIR}/libtriton_web.a"
+  COMMAND ${CMAKE_COMMAND} -E rm -f "${CMAKE_BINARY_DIR}/libtriton_web.a"
   COMMAND "${CMAKE_AR}" rcs "${CMAKE_BINARY_DIR}/libtriton_web.a" ${TRITON_WEB_OBJECTS}
   DEPENDS ${TRITON_WEB_OBJECTS}
   COMMENT "Archiving Emscripten Triton libraries"
@@ -178,5 +179,6 @@ target_link_options(veriton PRIVATE
   "-sALLOW_MEMORY_GROWTH=1"
   "-sSTACK_SIZE=8388608"
   "-sEXPORTED_RUNTIME_METHODS=['callMain','FS','HEAPU8']"
+  "-sINCOMING_MODULE_JS_API=['noInitialRun','stdin','print','printErr','instantiateWasm','wasmBinary']"
   "-sENVIRONMENT=web,worker,node"
 )

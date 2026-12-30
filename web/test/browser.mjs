@@ -2,8 +2,9 @@
 // End-to-end headless Chrome test against a local Python http.server serving web/dist/.
 
 import { spawn } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -115,25 +116,30 @@ async function waitForVerdict(cdp, expectedKinds, timeoutMs = 90000) {
   throw new Error(`Timed out waiting for verdict in ${expectedKinds.join("/")}`);
 }
 
-const server = spawn("python3", ["-m", "http.server", String(port), "--bind", "127.0.0.1", "--directory", distDir], {
-  stdio: "ignore",
-});
-
-const chrome = spawn(
-  chromeBin,
-  [
-    "--headless=new",
-    "--no-sandbox",
-    "--disable-gpu",
-    "--remote-debugging-port=0",
-    "--window-size=1440,900",
-    "about:blank",
-  ],
-  { stdio: ["ignore", "pipe", "pipe"] },
-);
-
+let server = null;
+let chrome = null;
 let cdp = null;
+let userDataDir = null;
 try {
+  userDataDir = await mkdtemp(join(tmpdir(), "veriton-chrome-"));
+  server = spawn("python3", ["-m", "http.server", String(port), "--bind", "127.0.0.1", "--directory", distDir], {
+    stdio: "ignore",
+  });
+
+  chrome = spawn(
+    chromeBin,
+    [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      `--user-data-dir=${userDataDir}`,
+      "--remote-debugging-port=0",
+      "--window-size=1440,900",
+      "about:blank",
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+
   await waitForHttp(url, server);
 
   const wsUrl = await new Promise((resolveWs, rejectWs) => {
@@ -256,9 +262,33 @@ try {
   }
   console.log("BROWSER PASS 5: veriton-eval concrete result 0x157");
 
-  console.log("All 5 browser end-to-end checks passed!");
+  // 6. Unknown CLI flag classifies as ERROR rather than REFUTED
+  await cdp.eval(`(() => {
+    const args = document.getElementById('args');
+    args.value = '--definitely-unknown-flag';
+    args.dispatchEvent(new Event('input'));
+    document.getElementById('run').click();
+  })()`);
+  const s6 = await waitForVerdict(cdp, ["error"]);
+  if (s6.verdict !== "ERROR") {
+    throw new Error(`Expected ERROR verdict for unknown flag, got ${s6.verdict}:\n${s6.output}`);
+  }
+  console.log("BROWSER PASS 6: unknown CLI flag classified as ERROR");
+
+  console.log("All 6 browser end-to-end checks passed!");
 } finally {
   if (cdp) cdp.close();
-  chrome.kill("SIGTERM");
-  server.kill("SIGTERM");
+  if (chrome) {
+    const exited =
+      chrome.exitCode !== null
+        ? Promise.resolve()
+        : new Promise((resolveExit) => chrome.once("exit", resolveExit));
+    chrome.kill("SIGTERM");
+    await Promise.race([exited, sleep(3000)]);
+    if (chrome.exitCode === null) chrome.kill("SIGKILL");
+  }
+  if (server) server.kill("SIGTERM");
+  if (userDataDir) {
+    await rm(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 }
