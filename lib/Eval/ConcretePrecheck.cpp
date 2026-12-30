@@ -1,8 +1,11 @@
 #include "EvalDetail.h"
 
+#include "mlir/IR/BuiltinOps.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
+#include <array>
 #include <chrono>
 #include <sstream>
 
@@ -43,10 +46,52 @@ static uint64_t seedBitsForType(Type ety, unsigned probeIdx, unsigned argIdx, si
   return maskU(mix, bw);
 }
 
+static std::array<bool, 3> collectUsedGridAxes(llvm::ArrayRef<Operation *> funcs) {
+  std::array<bool, 3> used = {false, false, false};
+  llvm::SmallPtrSet<Operation *, 16> visited;
+  std::vector<Operation *> worklist;
+  for (Operation *fn : funcs) {
+    if (fn && visited.insert(fn).second)
+      worklist.push_back(fn);
+  }
+  while (!worklist.empty()) {
+    Operation *fn = worklist.back();
+    worklist.pop_back();
+    auto mod = fn->getParentOfType<ModuleOp>();
+    fn->walk([&](Operation *op) {
+      if (auto pid = dyn_cast<triton::GetProgramIdOp>(op))
+        used[static_cast<unsigned>(pid.getAxis())] = true;
+      else if (auto np = dyn_cast<triton::GetNumProgramsOp>(op))
+        used[static_cast<unsigned>(np.getAxis())] = true;
+      else if (mod) {
+        StringRef calleeName = getDirectCalleeName(op);
+        if (!calleeName.empty()) {
+          if (auto callee = mod.lookupSymbol<FunctionOpInterface>(calleeName)) {
+            if (!callee.isExternal() && visited.insert(callee.getOperation()).second)
+              worklist.push_back(callee.getOperation());
+          }
+        }
+      }
+    });
+  }
+  return used;
+}
+
 static std::map<std::string, std::string>
-buildCexMap(MLIRContext *ctx, const std::vector<CVal> &args, const std::vector<CVal> &sRets,
+buildCexMap(MLIRContext *ctx, const EvalState &st, const std::array<bool, 3> &usedGrid,
+            const std::vector<CVal> &args, const std::vector<CVal> &sRets,
             const std::vector<CVal> &tRets, bool cexFull, bool includeMismatchLane) {
   std::map<std::string, std::string> cex;
+  static constexpr const char *kAxes[3] = {"x", "y", "z"};
+  Type i32Ty = IntegerType::get(ctx, 32);
+  for (int i = 0; i < 3; ++i) {
+    if (!usedGrid[i])
+      continue;
+    cex[std::string("program_id.") + kAxes[i]] =
+        fmtEvalElem(CElem{false, st.progId[i]}, i32Ty, EvalFormat::SmtHex);
+    cex[std::string("num_programs.") + kAxes[i]] =
+        fmtEvalElem(CElem{false, st.numProgs[i]}, i32Ty, EvalFormat::SmtHex);
+  }
   for (size_t i = 0; i < args.size(); ++i) {
     std::string s = fmtCVal(args[i], ctx, cexFull, EvalFormat::SmtHex);
     if (!s.empty())
@@ -106,6 +151,8 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
     }
   }
 
+  std::array<bool, 3> usedGrid = collectUsedGridAxes({srcFunc, tgtFunc});
+
   for (unsigned probe = 0; probe < 4; ++probe) {
     std::vector<CVal> args;
     args.reserve(argTys.size());
@@ -151,15 +198,15 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
     case ConcreteDiffKind::OOBReadUB:
     case ConcreteDiffKind::OOBWriteUB:
       return {true, "Source is more defined than target (target triggered UB)",
-              buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
+              buildCexMap(mctx, sSt, usedGrid, args, sRets, tRets, cexFull, false), elapsed()};
     case ConcreteDiffKind::ReturnPoison:
       return {true, "Target is more poisonous than source",
-              buildCexMap(mctx, args, sRets, tRets, cexFull, true), elapsed()};
+              buildCexMap(mctx, sSt, usedGrid, args, sRets, tRets, cexFull, true), elapsed()};
     case ConcreteDiffKind::ReturnVal:
-      return {true, "Value mismatch", buildCexMap(mctx, args, sRets, tRets, cexFull, true),
-              elapsed()};
+      return {true, "Value mismatch",
+              buildCexMap(mctx, sSt, usedGrid, args, sRets, tRets, cexFull, true), elapsed()};
     case ConcreteDiffKind::GlobalMem: {
-      auto cex = buildCexMap(mctx, args, sRets, tRets, cexFull, false);
+      auto cex = buildCexMap(mctx, sSt, usedGrid, args, sRets, tRets, cexFull, false);
       std::ostringstream oss;
       oss << "#x" << std::hex << diff.addr;
       cex["mem_probe_addr"] = oss.str();
@@ -167,7 +214,7 @@ ConcreteRefutation tryConcretePrecheck(Operation *srcFunc, Operation *tgtFunc, u
     }
     case ConcreteDiffKind::Volatile:
       return {true, "Volatile memory access mismatch",
-              buildCexMap(mctx, args, sRets, tRets, cexFull, false), elapsed()};
+              buildCexMap(mctx, sSt, usedGrid, args, sRets, tRets, cexFull, false), elapsed()};
     }
   }
   return {};

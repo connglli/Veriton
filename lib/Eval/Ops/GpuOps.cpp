@@ -475,60 +475,91 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
       if (tyA.isF32() || tyB.isF32())
         ec.st.approxHit = true;
       bool isFP = isa<FloatType>(mdD.elemTy), isU = o.getIsUnsigned(), useD = (ue.bits & 1) != 0;
+      if (isa<Float8E4M3FNType>(mdD.elemTy)) {
+        ec.st.err = "Unsupported tc_gen5_mma f8E4M3FN accumulator";
+        return false;
+      }
       if (isFP && (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) || !isSupportedEvalType(tyA) ||
                    !isSupportedEvalType(tyB))) {
         ec.st.err = "Unsupported tc_gen5_mma FP operand element type";
         return false;
       }
+      auto sameCElem = [](const CElem &x, const CElem &y) {
+        return x.poison == y.poison && x.bits == y.bits && x.anyZero == y.anyZero;
+      };
+      bool aUniformRows = true;
+      for (int64_t m = 1; m < M && aUniformRows; ++m)
+        for (int64_t k = 0; k < K; ++k)
+          if (!sameCElem(readSharedElem(bufA, ixA[m * K + k]), readSharedElem(bufA, ixA[k]))) {
+            aUniformRows = false;
+            break;
+          }
+      bool bUniformCols = true;
+      for (int64_t k = 0; k < K && bUniformCols; ++k)
+        for (int64_t n = 1; n < N; ++n)
+          if (!sameCElem(readSharedElem(bufB, ixB[k * N + n]), readSharedElem(bufB, ixB[k * N]))) {
+            bUniformCols = false;
+            break;
+          }
+      if (!(aUniformRows && bUniformCols) && M * N * K > 2048) {
+        ec.st.approxHit = true;
+        if (o.getToken())
+          ec.setVal(o.getToken(), CToken{});
+        return true;
+      }
       unsigned dbw = mlirScalarBitWidth(mdD.elemTy);
       unsigned abw = mlirScalarBitWidth(tyA), bbw = mlirScalarBitWidth(tyB);
+      auto computeDot = [&](int64_t m, int64_t n) -> CElem {
+        if (isFP) {
+          llvm::APFloat acc = llvm::APFloat::getZero(fpSem(mdD.elemTy));
+          bool p = false;
+          for (int64_t k = 0; k < K; ++k) {
+            CElem ea = readSharedElem(bufA, ixA[m * K + k]);
+            CElem eb = readSharedElem(bufB, ixB[k * N + n]);
+            if (ea.anyZero || eb.anyZero)
+              ec.st.approxHit = true;
+            if (ea.poison || eb.poison) {
+              p = true;
+              continue;
+            }
+            llvm::APFloat fa = toAPF(ea.bits, tyA), fb = toAPF(eb.bits, tyB);
+            bool l = false;
+            if (tyA != mdD.elemTy)
+              fa.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
+            if (tyB != mdD.elemTy)
+              fb.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
+            fa.multiply(fb, llvm::APFloat::rmNearestTiesToEven);
+            if (k == 0)
+              acc = fa;
+            else
+              acc.add(fa, llvm::APFloat::rmNearestTiesToEven);
+          }
+          return p ? CElem{true, 0} : CElem{false, fromAPFCanon(acc)};
+        }
+        uint64_t acc = 0;
+        bool p = false;
+        for (int64_t k = 0; k < K; ++k) {
+          CElem ea = readSharedElem(bufA, ixA[m * K + k]);
+          CElem eb = readSharedElem(bufB, ixB[k * N + n]);
+          if (ea.anyZero || eb.anyZero)
+            ec.st.approxHit = true;
+          if (ea.poison || eb.poison) {
+            p = true;
+            continue;
+          }
+          uint64_t va = isU ? maskU(ea.bits, abw) : static_cast<uint64_t>(toS(ea.bits, abw));
+          uint64_t vb = isU ? maskU(eb.bits, bbw) : static_cast<uint64_t>(toS(eb.bits, bbw));
+          acc = maskU(acc + va * vb, dbw);
+        }
+        return p ? CElem{true, 0} : CElem{false, acc};
+      };
+      std::optional<CElem> sharedProd;
+      if (aUniformRows && bUniformCols)
+        sharedProd = computeDot(0, 0);
       std::vector<CElem> outD(static_cast<size_t>(M * N));
       for (int64_t m = 0; m < M; ++m)
         for (int64_t n = 0; n < N; ++n) {
-          CElem prod{false, 0};
-          if (isFP) {
-            llvm::APFloat acc = llvm::APFloat::getZero(fpSem(mdD.elemTy));
-            bool p = false;
-            for (int64_t k = 0; k < K; ++k) {
-              CElem ea = readSharedElem(bufA, ixA[m * K + k]);
-              CElem eb = readSharedElem(bufB, ixB[k * N + n]);
-              if (ea.anyZero || eb.anyZero)
-                ec.st.approxHit = true;
-              if (ea.poison || eb.poison) {
-                p = true;
-                continue;
-              }
-              llvm::APFloat fa = toAPF(ea.bits, tyA), fb = toAPF(eb.bits, tyB);
-              bool l = false;
-              if (tyA != mdD.elemTy)
-                fa.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
-              if (tyB != mdD.elemTy)
-                fb.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
-              fa.multiply(fb, llvm::APFloat::rmNearestTiesToEven);
-              if (k == 0)
-                acc = fa;
-              else
-                acc.add(fa, llvm::APFloat::rmNearestTiesToEven);
-            }
-            prod = p ? CElem{true, 0} : CElem{false, fromAPFCanon(acc)};
-          } else {
-            uint64_t acc = 0;
-            bool p = false;
-            for (int64_t k = 0; k < K; ++k) {
-              CElem ea = readSharedElem(bufA, ixA[m * K + k]);
-              CElem eb = readSharedElem(bufB, ixB[k * N + n]);
-              if (ea.anyZero || eb.anyZero)
-                ec.st.approxHit = true;
-              if (ea.poison || eb.poison) {
-                p = true;
-                continue;
-              }
-              uint64_t va = isU ? maskU(ea.bits, abw) : static_cast<uint64_t>(toS(ea.bits, abw));
-              uint64_t vb = isU ? maskU(eb.bits, bbw) : static_cast<uint64_t>(toS(eb.bits, bbw));
-              acc = maskU(acc + va * vb, dbw);
-            }
-            prod = p ? CElem{true, 0} : CElem{false, acc};
-          }
+          CElem prod = sharedProd ? *sharedProd : computeDot(m, n);
           CElem ed = readSharedElem(bufD, ixD[m * N + n]);
           if (isFP && ed.anyZero)
             ec.st.approxHit = true;

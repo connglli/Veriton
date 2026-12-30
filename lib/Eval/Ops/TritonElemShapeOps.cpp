@@ -352,6 +352,15 @@ template <> struct OpEval<triton::ExternElementwiseOp> {
     mixStr(o.getLibname());
     mixStr(o.getLibpath());
     mixStr(o.getSymbol());
+    auto mixType = [&](Type t) {
+      std::string ts;
+      llvm::raw_string_ostream os(ts);
+      t.print(os);
+      mixStr(ts);
+    };
+    mixType(dstEt);
+    for (Value v : o.getSrcs())
+      mixType(getElemType(v.getType()));
     CTensor out{outShape, dstEt, {}};
     out.elems.reserve(n);
     for (size_t i = 0; i < n; ++i) {

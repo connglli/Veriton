@@ -205,8 +205,6 @@ template <> struct OpEval<arith::CmpFOp> {
     const auto &a = std::get<CTensor>(ec.env[o.getLhs()]);
     const auto &b = std::get<CTensor>(ec.env[o.getRhs()]);
     auto fmf = o.getFastmath();
-    if (hasApproxFMF(fmf))
-      ec.st.approxHit = true;
     CTensor out{a.shape, getElemType(o.getType()), {}};
     for (size_t i = 0; i < a.elems.size(); ++i) {
       if (a.elems[i].poison || b.elems[i].poison) {

@@ -50,13 +50,32 @@ bool ConcreteExec::execFunc(Operation *fn, const std::vector<CVal> &args, std::v
 
 bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env, std::vector<CVal> &rets,
                               std::vector<std::pair<Value, CVal>> *rec) {
-  Block *cur = &reg.front();
-  unsigned steps = 0;
+  Block *entry = &reg.front();
+  llvm::DenseMap<Block *, size_t> topoIdx;
+  if (regionUsesCFG(reg)) {
+    llvm::DenseMap<Block *, uint8_t> color;
+    std::vector<Block *> postOrder;
+    auto dfs = [&](auto &self, Block *u) -> void {
+      color[u] = 1;
+      if (!u->empty()) {
+        for (Block *v : u->back().getSuccessors()) {
+          if (color.lookup(v) == 0)
+            self(self, v);
+        }
+      }
+      color[u] = 2;
+      postOrder.push_back(u);
+    };
+    dfs(dfs, entry);
+    size_t n = postOrder.size();
+    for (size_t i = 0; i < n; ++i)
+      topoIdx[postOrder[n - 1 - i]] = i;
+  }
+
+  Block *cur = entry;
+  unsigned backedges = 0;
+  unsigned maxBackedges = st_.maxUnroll * 4 + 8;
   while (cur) {
-    if (++steps > st_.maxUnroll * 4 + 32) {
-      st_.boundHit = true;
-      return true;
-    }
     Block *nextBlk = nullptr;
     for (Operation &op : *cur) {
       if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp>(op)) {
@@ -86,6 +105,12 @@ bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env, std:
         return false;
       if (st_.ub || st_.boundHit)
         return true;
+    }
+    if (nextBlk && topoIdx.lookup(nextBlk) <= topoIdx.lookup(cur)) {
+      if (++backedges > maxBackedges) {
+        st_.boundHit = true;
+        return true;
+      }
     }
     cur = nextBlk;
   }

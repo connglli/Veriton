@@ -370,15 +370,18 @@ int main(int argc, char **argv) {
       fnOps.push_back(fn);
     if (!veriton::validateArgIndices(fnOps, cfg.argMap, err))
       return evalError(err);
-    int worstRc = 0;
+    bool anyFail = false;
+    bool anyErr = false;
     for (const auto &[nm, fn] : funcs) {
       int rc = evalSingleFunc(fn, nm, cfg);
-      if (rc == 2)
-        return 2;
-      if (rc != 0)
-        worstRc = rc;
+      if (rc == 1)
+        anyFail = true;
+      else if (rc == 2)
+        anyErr = true;
     }
-    return worstRc;
+    if (anyFail)
+      return 1;
+    return anyErr ? 2 : 0;
   }
 
   if (CheckAxisInfo) {

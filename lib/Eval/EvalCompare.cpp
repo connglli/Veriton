@@ -105,6 +105,8 @@ bool hasAnyPoison(const CVal &v) {
   } else if (std::holds_alternative<CBufferDesc>(v)) {
     const auto &bd = std::get<CBufferDesc>(v);
     return bd.base.poison || bd.numRecords.poison;
+  } else if (std::holds_alternative<CMemDesc>(v)) {
+    return std::get<CMemDesc>(v).poison;
   }
   return false;
 }
@@ -359,8 +361,11 @@ ConcreteAxisInfoOutcome runConcreteAxisInfoCheck(ModuleOp mod, llvm::StringRef f
     }
     targets.push_back(&op);
   }
-  if (targets.empty())
-    return {2, "EVAL_ERROR: No matching defined functions found", true};
+  if (targets.empty()) {
+    if (!funcFilter.empty())
+      return {2, "EVAL_ERROR: No matching defined functions found", true};
+    return {0, "AXISINFO_CONCRETE_OK", false};
+  }
 
   std::string idxErr;
   if (!validateArgIndices(targets, cfg.argMap, idxErr))
@@ -370,6 +375,8 @@ ConcreteAxisInfoOutcome runConcreteAxisInfoCheck(ModuleOp mod, llvm::StringRef f
   triton::ModuleAxisInfoAnalysis axisAnalysis(mod);
   argGuard.restore();
 
+  bool sawSrcUB = false;
+  std::string firstSrcUbMsg;
   for (Operation *fn : targets) {
     std::vector<CVal> args;
     std::string argErr;
@@ -392,8 +399,12 @@ ConcreteAxisInfoOutcome runConcreteAxisInfoCheck(ModuleOp mod, llvm::StringRef f
       return {2, "EVAL_BOUND_HIT: loop/recursion unroll bound reached", false};
     if (st.approxHit)
       return {2, "EVAL_APPROX: unmodeled approximation encountered", false};
-    if (st.ub)
-      return {3, "DISAGREE_SRC_UB: " + st.ubReason, false};
+    if (st.ub) {
+      sawSrcUB = true;
+      if (firstSrcUbMsg.empty())
+        firstSrcUbMsg = "DISAGREE_SRC_UB: " + st.ubReason;
+      continue;
+    }
 
     for (auto &[val, cv] : rec) {
       if (!std::holds_alternative<CTensor>(cv))
@@ -521,6 +532,8 @@ ConcreteAxisInfoOutcome runConcreteAxisInfoCheck(ModuleOp mod, llvm::StringRef f
       }
     }
   }
+  if (sawSrcUB)
+    return {3, firstSrcUbMsg, false};
   return {0, "AXISINFO_CONCRETE_OK", false};
 }
 

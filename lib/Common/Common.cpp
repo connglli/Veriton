@@ -293,6 +293,8 @@ std::optional<ParsedScalarAtom> parseScalarAtom(llvm::StringRef raw, Type elemTy
       return false;
     if (digits.getAsInteger(radix, outAP))
       return false;
+    if (outAP.getActiveBits() > bw)
+      return false;
     outAP = outAP.zextOrTrunc(bw);
     return true;
   };
@@ -306,13 +308,13 @@ std::optional<ParsedScalarAtom> parseScalarAtom(llvm::StringRef raw, Type elemTy
     };
     if (sr.starts_with("#x") || sr.starts_with("0x") || sr.starts_with("0X")) {
       uint64_t bits = 0;
-      if (!parseU64(sr.drop_front(2), bits, 16))
+      if (!parseU64(sr.drop_front(2), bits, 16) || (bw < 64 && bits >= (1ULL << bw)))
         return std::nullopt;
       return ParsedScalarAtom{false, true, llvm::APInt(bw, bits)};
     }
     if (sr.starts_with("#b") || sr.starts_with("0b") || sr.starts_with("0B")) {
       uint64_t bits = 0;
-      if (!parseU64(sr.drop_front(2), bits, 2))
+      if (!parseU64(sr.drop_front(2), bits, 2) || (bw < 64 && bits >= (1ULL << bw)))
         return std::nullopt;
       return ParsedScalarAtom{false, true, llvm::APInt(bw, bits)};
     }
@@ -334,8 +336,8 @@ std::optional<ParsedScalarAtom> parseScalarAtom(llvm::StringRef raw, Type elemTy
       return fromAPF(llvm::APFloat::getNaN(*sem), false);
     if (sr.starts_with("(fp ") && sr.ends_with(")")) {
       std::istringstream iss(sr.drop_front(4).drop_back(1).str());
-      std::string sg, ex, si;
-      if (!(iss >> sg >> ex >> si))
+      std::string sg, ex, si, extra;
+      if (!(iss >> sg >> ex >> si) || (iss >> extra))
         return std::nullopt;
       auto parseBitTok = [](llvm::StringRef t, unsigned &nbits, uint64_t &out) -> bool {
         if (t.starts_with("#x")) {
@@ -439,6 +441,11 @@ bool splitTensorArgTokens(llvm::StringRef raw, bool allowBracketList,
     if (tok.empty()) {
       if (errOut)
         *errOut = "Invalid tensor element value: " + cur;
+      return false;
+    }
+    if (hasEllipsis) {
+      if (errOut)
+        *errOut = "Ellipsis '...' is only allowed as the last element in tensor list: " + raw.str();
       return false;
     }
     if (tok == "...") {
