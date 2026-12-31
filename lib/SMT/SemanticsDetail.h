@@ -209,6 +209,8 @@ inline void decodeRoundingMode(Z3Ctx &ctx, std::optional<mlir::arith::RoundingMo
 }
 
 inline Z3Expr fpMinMaxExpr(Z3Ctx &ctx, const Z3Expr &a, const Z3Expr &b, bool isMin, bool propNaN) {
+  if (a.raw() == b.raw())
+    return a;
   Z3Sort s = a.sort();
   Z3Expr zRes = isMin ? a.fpIsZero().land(b.fpIsZero()).land(a.fpIsNeg().lor(b.fpIsNeg()))
                       : a.fpIsZero().land(b.fpIsZero()).land(a.fpIsPos().lor(b.fpIsPos()));

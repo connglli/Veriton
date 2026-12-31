@@ -330,9 +330,7 @@ public:
   Z3Expr fpInf(const Z3Sort &s, bool neg) const {
     return Z3Expr(ctx_, Z3_mk_fpa_inf(ctx_, s.raw(), neg));
   }
-  Z3Expr fpFromBV(const Z3Expr &bv, const Z3Sort &s) const {
-    return Z3Expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, bv.raw(), s.raw()));
-  }
+  Z3Expr fpFromBV(const Z3Expr &bv, const Z3Sort &s) const;
   Z3Expr fpAdd(const Z3Expr &rm, const Z3Expr &a, const Z3Expr &b) const {
     return Z3Expr(ctx_, Z3_mk_fpa_add(ctx_, rm.raw(), a.raw(), b.raw()));
   }
@@ -357,12 +355,8 @@ public:
   Z3Expr fpToFP(const Z3Expr &rm, const Z3Expr &a, const Z3Sort &dst) const {
     return Z3Expr(ctx_, Z3_mk_fpa_to_fp_float(ctx_, rm.raw(), a.raw(), dst.raw()));
   }
-  Z3Expr bvToFPSigned(const Z3Expr &rm, const Z3Expr &bv, const Z3Sort &dst) const {
-    return Z3Expr(ctx_, Z3_mk_fpa_to_fp_signed(ctx_, rm.raw(), bv.raw(), dst.raw()));
-  }
-  Z3Expr bvToFPUnsigned(const Z3Expr &rm, const Z3Expr &bv, const Z3Sort &dst) const {
-    return Z3Expr(ctx_, Z3_mk_fpa_to_fp_unsigned(ctx_, rm.raw(), bv.raw(), dst.raw()));
-  }
+  Z3Expr bvToFPSigned(const Z3Expr &rm, const Z3Expr &bv, const Z3Sort &dst) const;
+  Z3Expr bvToFPUnsigned(const Z3Expr &rm, const Z3Expr &bv, const Z3Sort &dst) const;
   Z3Expr fpToSBV(const Z3Expr &rm, const Z3Expr &fp, unsigned bits) const {
     return Z3Expr(ctx_, Z3_mk_fpa_to_sbv(ctx_, rm.raw(), fp.raw(), bits));
   }

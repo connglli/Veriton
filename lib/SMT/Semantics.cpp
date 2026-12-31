@@ -28,8 +28,10 @@ TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const Tenso
 
 SharedEnv::SharedEnv(Z3Ctx &c, const GlobalMemConfig &memCfg) : ctx(c), mem(c, memCfg) {
   for (int i = 0; i < 3; ++i) {
-    progId[i] = ctx.constVar("pid_" + std::to_string(i), ctx.bvSort(32));
-    numProgs[i] = ctx.constVar("nprog_" + std::to_string(i), ctx.bvSort(32));
+    // Grid coordinates and sizes are strictly non-negative signed 32-bit integers ([0, 2^31 - 1]).
+    // Encoding as zext(bv31, 1) exposes known-zero bit 31 so sext(pid, 32) == zext(pid, 32).
+    progId[i] = ctx.constVar("pid_" + std::to_string(i), ctx.bvSort(31)).zext(1);
+    numProgs[i] = ctx.constVar("nprog_" + std::to_string(i), ctx.bvSort(31)).zext(1);
   }
 }
 

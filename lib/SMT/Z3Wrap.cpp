@@ -140,6 +140,30 @@ Z3Expr Z3Expr::eq(const Z3Expr &o) const {
       computeKnownBits(ctx_, o.ast_, bw, zB, oB);
       if ((zA & oB) != 0 || (oA & zB) != 0)
         return Z3Expr(ctx_, Z3_mk_false(ctx_));
+      // Peel zext(x, k) == numeral(c) -> x == c (if upper k bits of c are 0, else false).
+      auto peelZextEqConst = [&](Z3_ast lhs, uint64_t c) -> std::optional<Z3Expr> {
+        if (Z3_get_ast_kind(ctx_, lhs) != Z3_APP_AST)
+          return std::nullopt;
+        Z3_app app = Z3_to_app(ctx_, lhs);
+        if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) != Z3_OP_ZERO_EXT ||
+            Z3_get_app_num_args(ctx_, app) != 1)
+          return std::nullopt;
+        Z3Expr inner(ctx_, Z3_get_app_arg(ctx_, app, 0));
+        unsigned wIn = inner.bvSize();
+        if (wIn > 0 && wIn < 64) {
+          if ((c >> wIn) != 0)
+            return Z3Expr(ctx_, Z3_mk_false(ctx_));
+          return inner.eq(mkBV(c, wIn));
+        }
+        return std::nullopt;
+      };
+      if (o.isBVNumeral(b)) {
+        if (auto r = peelZextEqConst(ast_, b))
+          return *r;
+      } else if (isBVNumeral(a)) {
+        if (auto r = peelZextEqConst(o.ast_, a))
+          return *r;
+      }
     }
   }
   return Z3Expr(ctx_, Z3_mk_eq(ctx_, ast_, o.ast_));
@@ -180,6 +204,32 @@ Z3Expr Z3Expr::bvadd(const Z3Expr &o) const {
     return false;
   };
   if (bw <= 64) {
+    // Fold concat(hi, lo_const) + c -> concat(hi, lo_const + c) when no carry escapes low bits.
+    auto foldConcatAdd = [&](Z3_ast x, uint64_t c) -> std::optional<Z3Expr> {
+      if (Z3_get_ast_kind(ctx_, x) != Z3_APP_AST)
+        return std::nullopt;
+      Z3_app app = Z3_to_app(ctx_, x);
+      if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) != Z3_OP_CONCAT ||
+          Z3_get_app_num_args(ctx_, app) != 2)
+        return std::nullopt;
+      Z3Expr hiPart(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      Z3Expr loPart(ctx_, Z3_get_app_arg(ctx_, app, 1));
+      unsigned wLo = loPart.bvSize();
+      uint64_t vLo = 0;
+      if (wLo > 0 && wLo < 64 && loPart.isBVNumeral(vLo)) {
+        uint64_t limit = 1ULL << wLo;
+        if (c < limit && vLo < limit && vLo + c < limit)
+          return hiPart.concat(mkBV(vLo + c, wLo));
+      }
+      return std::nullopt;
+    };
+    if (cb) {
+      if (auto folded = foldConcatAdd(ast_, b))
+        return *folded;
+    } else if (ca) {
+      if (auto folded = foldConcatAdd(o.ast_, a))
+        return *folded;
+    }
     Z3Expr baseA, baseB;
     uint64_t c1 = 0, c2 = 0;
     if (cb && splitAddConst(ast_, baseA, c1))
@@ -220,6 +270,33 @@ Z3Expr Z3Expr::bvmul(const Z3Expr &o) const {
     return o;
   if (ca && cb && bw <= 64)
     return mkBV(maskBW(a * b, bw), bw);
+  if (bw <= 64 && (ca || cb)) {
+    auto splitMulConst = [&](Z3_ast n, Z3Expr &base, uint64_t &cOut) -> bool {
+      if (Z3_get_ast_kind(ctx_, n) != Z3_APP_AST)
+        return false;
+      Z3_app app = Z3_to_app(ctx_, n);
+      if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) != Z3_OP_BMUL ||
+          Z3_get_app_num_args(ctx_, app) != 2)
+        return false;
+      Z3Expr lhs(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      Z3Expr rhs(ctx_, Z3_get_app_arg(ctx_, app, 1));
+      if (rhs.isBVNumeral(cOut)) {
+        base = lhs;
+        return true;
+      }
+      if (lhs.isBVNumeral(cOut)) {
+        base = rhs;
+        return true;
+      }
+      return false;
+    };
+    Z3Expr base;
+    uint64_t c1 = 0;
+    if (cb && splitMulConst(ast_, base, c1))
+      return base.bvmul(mkBV(maskBW(c1 * b, bw), bw));
+    if (ca && splitMulConst(o.ast_, base, c1))
+      return base.bvmul(mkBV(maskBW(a * c1, bw), bw));
+  }
   return Z3Expr(ctx_, Z3_mk_bvmul(ctx_, ast_, o.ast_));
 }
 
@@ -289,16 +366,45 @@ Z3Expr Z3Expr::bvor(const Z3Expr &o) const {
         return mkBV(ones, bw);
       if (ca && cb)
         return mkBV(a | b, bw);
+      auto foldConcatOr = [&](Z3_ast x, uint64_t c) -> std::optional<Z3Expr> {
+        if (Z3_get_ast_kind(ctx_, x) != Z3_APP_AST)
+          return std::nullopt;
+        Z3_app app = Z3_to_app(ctx_, x);
+        if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) != Z3_OP_CONCAT ||
+            Z3_get_app_num_args(ctx_, app) != 2)
+          return std::nullopt;
+        Z3Expr hiPart(ctx_, Z3_get_app_arg(ctx_, app, 0));
+        Z3Expr loPart(ctx_, Z3_get_app_arg(ctx_, app, 1));
+        unsigned wLo = loPart.bvSize();
+        uint64_t vLo = 0;
+        if (wLo > 0 && wLo < 64 && loPart.isBVNumeral(vLo) && (c >> wLo) == 0)
+          return hiPart.concat(mkBV(vLo | c, wLo));
+        return std::nullopt;
+      };
       if (cb) {
+        if (auto folded = foldConcatOr(ast_, b))
+          return *folded;
         uint64_t zA = 0, oA = 0;
         computeKnownBits(ctx_, ast_, bw, zA, oA);
         if ((oA & b) == b)
           return *this;
+        if (zA == ones)
+          return o;
+        unsigned tz = static_cast<unsigned>(std::countr_zero(~zA));
+        if (tz > 0 && tz < 64 && b < (1ULL << tz))
+          return bvadd(o);
       } else if (ca) {
+        if (auto folded = foldConcatOr(o.ast_, a))
+          return *folded;
         uint64_t zB = 0, oB = 0;
         computeKnownBits(ctx_, o.ast_, bw, zB, oB);
         if ((oB & a) == a)
           return o;
+        if (zB == ones)
+          return *this;
+        unsigned tz = static_cast<unsigned>(std::countr_zero(~zB));
+        if (tz > 0 && tz < 64 && a < (1ULL << tz))
+          return o.bvadd(*this);
       }
     }
   }
@@ -594,6 +700,14 @@ Z3Expr Z3Expr::zext(unsigned extra) const {
   unsigned bw = bvSize();
   if (bw + extra <= 64 && isBVNumeral(a))
     return mkBV(a, bw + extra);
+  if (Z3_get_ast_kind(ctx_, ast_) == Z3_APP_AST) {
+    Z3_app app = Z3_to_app(ctx_, ast_);
+    if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) == Z3_OP_ZERO_EXT &&
+        Z3_get_app_num_args(ctx_, app) == 1) {
+      Z3Expr inner(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      return inner.zext((bw - inner.bvSize()) + extra);
+    }
+  }
   return Z3Expr(ctx_, Z3_mk_zero_ext(ctx_, extra, ast_));
 }
 
@@ -604,6 +718,20 @@ Z3Expr Z3Expr::sext(unsigned extra) const {
   unsigned bw = bvSize();
   if (bw + extra <= 64 && isBVNumeral(a))
     return mkBV(maskBW(static_cast<uint64_t>(sextBW(a, bw)), bw + extra), bw + extra);
+  if (bw <= 64) {
+    uint64_t z = 0, o = 0;
+    computeKnownBits(ctx_, ast_, bw, z, o);
+    if ((z >> (bw - 1)) & 1ULL)
+      return zext(extra);
+  }
+  if (Z3_get_ast_kind(ctx_, ast_) == Z3_APP_AST) {
+    Z3_app app = Z3_to_app(ctx_, ast_);
+    if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) == Z3_OP_SIGN_EXT &&
+        Z3_get_app_num_args(ctx_, app) == 1) {
+      Z3Expr inner(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      return inner.sext((bw - inner.bvSize()) + extra);
+    }
+  }
   return Z3Expr(ctx_, Z3_mk_sign_ext(ctx_, extra, ast_));
 }
 
@@ -721,6 +849,87 @@ Z3Expr Z3Expr::concat(const Z3Expr &lo) const {
 //===----------------------------------------------------------------------===//
 // Z3Ctx Aggregate Constructors
 //===----------------------------------------------------------------------===//
+
+Z3Expr Z3Ctx::bvToFPSigned(const Z3Expr &rm, const Z3Expr &bv, const Z3Sort &dst) const {
+  Z3_ast a = bv.raw();
+  if (Z3_get_ast_kind(ctx_, a) == Z3_APP_AST) {
+    Z3_app app = Z3_to_app(ctx_, a);
+    if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) == Z3_OP_SIGN_EXT &&
+        Z3_get_app_num_args(ctx_, app) == 1) {
+      Z3Expr inner(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      if (inner.bvSize() >= 2)
+        return Z3Expr(ctx_, Z3_mk_fpa_to_fp_signed(ctx_, rm.raw(), inner.raw(), dst.raw()));
+    }
+  }
+  return Z3Expr(ctx_, Z3_mk_fpa_to_fp_signed(ctx_, rm.raw(), a, dst.raw()));
+}
+
+Z3Expr Z3Ctx::bvToFPUnsigned(const Z3Expr &rm, const Z3Expr &bv, const Z3Sort &dst) const {
+  Z3_ast a = bv.raw();
+  if (Z3_get_ast_kind(ctx_, a) == Z3_APP_AST) {
+    Z3_app app = Z3_to_app(ctx_, a);
+    if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app)) == Z3_OP_ZERO_EXT &&
+        Z3_get_app_num_args(ctx_, app) == 1) {
+      Z3Expr inner(ctx_, Z3_get_app_arg(ctx_, app, 0));
+      if (inner.bvSize() >= 1)
+        return Z3Expr(ctx_, Z3_mk_fpa_to_fp_unsigned(ctx_, rm.raw(), inner.raw(), dst.raw()));
+    }
+  }
+  return Z3Expr(ctx_, Z3_mk_fpa_to_fp_unsigned(ctx_, rm.raw(), a, dst.raw()));
+}
+
+Z3Expr Z3Ctx::fpFromBV(const Z3Expr &bv, const Z3Sort &s) const {
+  Z3_ast a = bv.raw();
+  if (Z3_get_ast_kind(ctx_, a) == Z3_APP_AST) {
+    Z3_app app = Z3_to_app(ctx_, a);
+    Z3_decl_kind dk = Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, app));
+    if (dk == Z3_OP_BXOR && Z3_get_app_num_args(ctx_, app) == 2) {
+      unsigned eb = s.fpEBits(), sb = s.fpSBits(), bw = eb + sb;
+      if (bw >= 4 && bw <= 64) {
+        uint64_t signBit = 1ULL << (bw - 1);
+        Z3Expr lhs(ctx_, Z3_get_app_arg(ctx_, app, 0));
+        Z3Expr rhs(ctx_, Z3_get_app_arg(ctx_, app, 1));
+        uint64_t cv = 0;
+        if (rhs.isBVNumeral(cv) && cv == signBit)
+          return fpFromBV(lhs, s).fpNeg();
+        if (lhs.isBVNumeral(cv) && cv == signBit)
+          return fpFromBV(rhs, s).fpNeg();
+      }
+    }
+    if (dk == Z3_OP_FPA_TO_IEEE_BV && Z3_get_app_num_args(ctx_, app) == 1) {
+      Z3_ast x = Z3_get_app_arg(ctx_, app, 0);
+      if (Z3_get_sort_id(ctx_, Z3_get_sort(ctx_, x)) == Z3_get_sort_id(ctx_, s.raw()))
+        return Z3Expr(ctx_, x);
+    }
+    if (dk == Z3_OP_ITE && Z3_get_app_num_args(ctx_, app) == 3) {
+      Z3_ast g = Z3_get_app_arg(ctx_, app, 0);
+      Z3_ast t = Z3_get_app_arg(ctx_, app, 1);
+      Z3_ast f = Z3_get_app_arg(ctx_, app, 2);
+      if (Z3_get_ast_kind(ctx_, g) == Z3_APP_AST && Z3_get_ast_kind(ctx_, f) == Z3_APP_AST) {
+        Z3_app gApp = Z3_to_app(ctx_, g);
+        Z3_app fApp = Z3_to_app(ctx_, f);
+        if (Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, gApp)) == Z3_OP_FPA_IS_NAN &&
+            Z3_get_app_num_args(ctx_, gApp) == 1 &&
+            Z3_get_decl_kind(ctx_, Z3_get_app_decl(ctx_, fApp)) == Z3_OP_FPA_TO_IEEE_BV &&
+            Z3_get_app_num_args(ctx_, fApp) == 1 &&
+            Z3_get_app_arg(ctx_, gApp, 0) == Z3_get_app_arg(ctx_, fApp, 0)) {
+          Z3_ast x = Z3_get_app_arg(ctx_, fApp, 0);
+          uint64_t qBits = 0;
+          Z3Expr tExpr(ctx_, t);
+          unsigned eb = s.fpEBits(), sb = s.fpSBits(), mb = sb - 1;
+          if (Z3_get_sort_id(ctx_, Z3_get_sort(ctx_, x)) == Z3_get_sort_id(ctx_, s.raw()) &&
+              eb + sb <= 64 && tExpr.isBVNumeral(qBits)) {
+            uint64_t expMask = ((1ULL << eb) - 1ULL) << mb;
+            uint64_t mantMask = (1ULL << mb) - 1ULL;
+            if ((qBits & expMask) == expMask && (qBits & mantMask) != 0)
+              return Z3Expr(ctx_, x);
+          }
+        }
+      }
+    }
+  }
+  return Z3Expr(ctx_, Z3_mk_fpa_to_fp_bv(ctx_, a, s.raw()));
+}
 
 Z3Expr Z3Ctx::ite(const Z3Expr &c, const Z3Expr &t, const Z3Expr &f) const {
   if (c.isTrue())
