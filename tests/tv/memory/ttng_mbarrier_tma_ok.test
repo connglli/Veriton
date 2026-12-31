@@ -1,0 +1,377 @@
+// Verifies valid Hopper mbarrier, TMA global<->SMEM copy, and cp.async mbarrier
+// pipelines across veriton-tv (SMT), veriton-exec, and veriton-eval (concrete).
+// RUN: %python -c "import pathlib; s=pathlib.Path('%s').read_text(); parts=s.split('\n//---CASE---\n')[1:]; [pathlib.Path(f'%t.{i}.mlir').write_text(p) for i,p in enumerate(parts)]"
+// RUN: %veriton-tv %t.0.mlir | grep -q "Transformation seems to be correct"
+// RUN: %veriton-eval --arg=0=0x10000 --arg=1=0 --arg=2=0 %t.0.mlir | grep -q "DISAGREE_EQUAL"
+// RUN: %veriton-tv %t.1.mlir | grep -q "Transformation seems to be correct"
+// RUN: %veriton-eval --arg=0=0x10000 --arg=1=0 --arg=2=0 %t.1.mlir | grep -q "DISAGREE_EQUAL"
+// RUN: %veriton-tv --unroll=4 %t.2.mlir | grep -q "Transformation seems to be correct"
+// RUN: %veriton-eval --unroll=4 --arg=0=0x10000 %t.2.mlir | grep -q "DISAGREE_EQUAL"
+// RUN: %veriton-tv %t.3.mlir | grep -q "Transformation seems to be correct"
+// RUN: %veriton-eval --arg=0=0x10000 %t.3.mlir | grep -q "DISAGREE_EQUAL"
+// RUN: %veriton-tv %t.4.mlir | grep -q "Transformation seems to be correct"
+// RUN: %veriton-eval --arg=0=0x10000 %t.4.mlir | grep -q "DISAGREE_EQUAL"
+// RUN: %veriton-tv %t.5.mlir | grep -q "Transformation seems to be correct"
+// RUN: %veriton-eval --arg=0=0x10000 %t.5.mlir | grep -q "DISAGREE_EQUAL"
+// RUN: %veriton-tv %t.6.mlir | grep -q "Transformation seems to be correct"
+// RUN: %veriton-eval --arg=0=0x10000 --arg=1=1 --arg=2=0 --arg=3=0 %t.6.mlir | grep -q "DISAGREE_EQUAL"
+// RUN: %veriton-tv %t.7.mlir | grep -q "Transformation seems to be correct"
+// RUN: %veriton-eval --arg=0=0x10000 --arg=1=2 --arg=2=0 --arg=3=0 %t.7.mlir | grep -q "DISAGREE_EQUAL"
+// RUN: %veriton-exec --check-ub --func=mbarrier_reinit_ok %t.8.mlir | grep -q "Status: UB-free"
+// RUN: %veriton-eval --eval --func=mbarrier_reinit_ok %t.8.mlir | grep -q "Outcome: OK"
+// RUN: %veriton-exec --check-ub --func=cluster_fence_only %t.9.mlir | grep -q "Status: UB-free"
+// RUN: %veriton-eval --eval --func=cluster_fence_only %t.9.mlir | grep -q "Outcome: OK"
+// RUN: not %veriton-tv %t.10.mlir | grep -q "nvidia_async_multi_cta"
+// RUN: not %veriton-eval --eval --func=src %t.10.mlir 2>&1 | grep -q "EVAL_APPROX"
+
+//---CASE---
+// Case 0: Standard TMA load pipeline == tt.descriptor_load
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#shared2 = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 32}>
+#smem = #ttg.shared_memory
+!desc = !tt.tensordesc<2x4xi32, #shared2>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src(%base: !tt.ptr<i32>, %r: i32, %c: i32) -> tensor<2x4xi32, #blocked2> {
+    %c0 = arith.constant 0 : i32
+    %c4 = arith.constant 4 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %true = arith.constant true
+    %desc = tt.make_tensor_descriptor %base, [%c4, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.barrier_expect %bar, 32, %true : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %desc[%r, %c] %buf, %bar, %true : !desc, !ttg.memdesc<1xi64, #shared1, #smem, mutable> -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %v = ttg.local_load %buf : !ttg.memdesc<2x4xi32, #shared2, #smem, mutable> -> tensor<2x4xi32, #blocked2>
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttg.local_dealloc %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttg.local_dealloc %buf : !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    tt.return %v : tensor<2x4xi32, #blocked2>
+  }
+  tt.func public @tgt(%base: !tt.ptr<i32>, %r: i32, %c: i32) -> tensor<2x4xi32, #blocked2> {
+    %c4 = arith.constant 4 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c4, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %v = tt.descriptor_load %desc[%r, %c] : !desc -> tensor<2x4xi32, #blocked2>
+    tt.return %v : tensor<2x4xi32, #blocked2>
+  }
+}
+
+//---CASE---
+// Case 1: Reverse issue order (async_tma_copy_global_to_local BEFORE barrier_expect)
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#shared2 = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 32}>
+#smem = #ttg.shared_memory
+!desc = !tt.tensordesc<2x4xi32, #shared2>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src(%base: !tt.ptr<i32>, %r: i32, %c: i32) -> tensor<2x4xi32, #blocked2> {
+    %c0 = arith.constant 0 : i32
+    %c4 = arith.constant 4 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %true = arith.constant true
+    %desc = tt.make_tensor_descriptor %base, [%c4, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %desc[%r, %c] %buf, %bar, %true : !desc, !ttg.memdesc<1xi64, #shared1, #smem, mutable> -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    ttng.barrier_expect %bar, 32, %true : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %v = ttg.local_load %buf : !ttg.memdesc<2x4xi32, #shared2, #smem, mutable> -> tensor<2x4xi32, #blocked2>
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    tt.return %v : tensor<2x4xi32, #blocked2>
+  }
+  tt.func public @tgt(%base: !tt.ptr<i32>, %r: i32, %c: i32) -> tensor<2x4xi32, #blocked2> {
+    %c4 = arith.constant 4 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c4, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %v = tt.descriptor_load %desc[%r, %c] : !desc -> tensor<2x4xi32, #blocked2>
+    tt.return %v : tensor<2x4xi32, #blocked2>
+  }
+}
+
+//---CASE---
+// Case 2: Double-buffered 2-stage dynamic memdesc_index mbarrier pipeline in scf.for
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#shared2 = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 32}>
+#smem = #ttg.shared_memory
+!desc = !tt.tensordesc<2x4xi32, #shared2>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src(%base: !tt.ptr<i32>) -> tensor<2x4xi32, #blocked2> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c4 = arith.constant 4 : i32
+    %c8 = arith.constant 8 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %true = arith.constant true
+    %z = arith.constant dense<0> : tensor<2x4xi32, #blocked2>
+    %desc = tt.make_tensor_descriptor %base, [%c8, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %bufs = ttg.local_alloc : () -> !ttg.memdesc<2x2x4xi32, #shared2, #smem, mutable>
+    %bars = ttg.local_alloc : () -> !ttg.memdesc<2x1xi64, #shared1, #smem, mutable>
+    %b0 = ttg.memdesc_index %bars[%c0] : !ttg.memdesc<2x1xi64, #shared1, #smem, mutable> -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %b1 = ttg.memdesc_index %bars[%c1] : !ttg.memdesc<2x1xi64, #shared1, #smem, mutable> -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %b0, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %b1, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %res:2 = scf.for %i = %c0 to %c4 step %c1 iter_args(%acc = %z, %phase = %c0) -> (tensor<2x4xi32, #blocked2>, i32) : i32 {
+      %stage = arith.andi %i, %c1 : i32
+      %cur_buf = ttg.memdesc_index %bufs[%stage] : !ttg.memdesc<2x2x4xi32, #shared2, #smem, mutable> -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+      %cur_bar = ttg.memdesc_index %bars[%stage] : !ttg.memdesc<2x1xi64, #shared1, #smem, mutable> -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+      %row = arith.muli %i, %c2 : i32
+      ttng.barrier_expect %cur_bar, 32, %true : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+      ttng.async_tma_copy_global_to_local %desc[%row, %c0] %cur_buf, %cur_bar, %true : !desc, !ttg.memdesc<1xi64, #shared1, #smem, mutable> -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+      ttng.wait_barrier %cur_bar, %phase : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+      %tile = ttg.local_load %cur_buf : !ttg.memdesc<2x4xi32, #shared2, #smem, mutable> -> tensor<2x4xi32, #blocked2>
+      %next_acc = arith.addi %acc, %tile : tensor<2x4xi32, #blocked2>
+      %wrap = arith.cmpi eq, %stage, %c1 : i32
+      %flipped = arith.xori %phase, %c1 : i32
+      %next_phase = arith.select %wrap, %flipped, %phase : i32
+      scf.yield %next_acc, %next_phase : tensor<2x4xi32, #blocked2>, i32
+    }
+    ttng.inval_barrier %b0 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.inval_barrier %b1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    tt.return %res#0 : tensor<2x4xi32, #blocked2>
+  }
+  tt.func public @tgt(%base: !tt.ptr<i32>) -> tensor<2x4xi32, #blocked2> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c4 = arith.constant 4 : i32
+    %c8 = arith.constant 8 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %z = arith.constant dense<0> : tensor<2x4xi32, #blocked2>
+    %desc = tt.make_tensor_descriptor %base, [%c8, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %res = scf.for %i = %c0 to %c4 step %c1 iter_args(%acc = %z) -> (tensor<2x4xi32, #blocked2>) : i32 {
+      %row = arith.muli %i, %c2 : i32
+      %tile = tt.descriptor_load %desc[%row, %c0] : !desc -> tensor<2x4xi32, #blocked2>
+      %next_acc = arith.addi %acc, %tile : tensor<2x4xi32, #blocked2>
+      scf.yield %next_acc : tensor<2x4xi32, #blocked2>
+    }
+    tt.return %res : tensor<2x4xi32, #blocked2>
+  }
+}
+
+//---CASE---
+// Case 3: cp.async + async_copy_mbarrier_arrive (default mode) == async_commit_group + async_wait
+#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src(%p: !tt.ptr<i32>) -> tensor<4xi32, #blocked1> {
+    %c0 = arith.constant 0 : i32
+    %off = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32, #blocked1>
+    %pb = tt.splat %p : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>, #blocked1>
+    %ptrs = tt.addptr %pb, %off : tensor<4x!tt.ptr<i32>, #blocked1>, tensor<4xi32, #blocked1>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<4xi32, #shared1, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %t0 = ttg.async_copy_global_to_local %ptrs, %buf : tensor<4x!tt.ptr<i32>, #blocked1> -> <4xi32, #shared1, #smem, mutable>
+    ttng.async_copy_mbarrier_arrive %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %v = ttg.local_load %buf : !ttg.memdesc<4xi32, #shared1, #smem, mutable> -> tensor<4xi32, #blocked1>
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    tt.return %v : tensor<4xi32, #blocked1>
+  }
+  tt.func public @tgt(%p: !tt.ptr<i32>) -> tensor<4xi32, #blocked1> {
+    %off = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32, #blocked1>
+    %pb = tt.splat %p : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>, #blocked1>
+    %ptrs = tt.addptr %pb, %off : tensor<4x!tt.ptr<i32>, #blocked1>, tensor<4xi32, #blocked1>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<4xi32, #shared1, #smem, mutable>
+    %t0 = ttg.async_copy_global_to_local %ptrs, %buf : tensor<4x!tt.ptr<i32>, #blocked1> -> <4xi32, #shared1, #smem, mutable>
+    %t1 = ttg.async_commit_group
+    %t2 = ttg.async_wait %t1 {num = 0 : i32}
+    %v = ttg.local_load %buf : !ttg.memdesc<4xi32, #shared1, #smem, mutable> -> tensor<4xi32, #blocked1>
+    tt.return %v : tensor<4xi32, #blocked1>
+  }
+}
+
+//---CASE---
+// Case 4: cp.async + async_copy_mbarrier_arrive {noIncrement} (4 warps * 32 = 128 arrivals)
+#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src(%p: !tt.ptr<i32>) -> tensor<4xi32, #blocked1> {
+    %c0 = arith.constant 0 : i32
+    %off = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32, #blocked1>
+    %pb = tt.splat %p : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>, #blocked1>
+    %ptrs = tt.addptr %pb, %off : tensor<4x!tt.ptr<i32>, #blocked1>, tensor<4xi32, #blocked1>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<4xi32, #shared1, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %bar, 128 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %t0 = ttg.async_copy_global_to_local %ptrs, %buf : tensor<4x!tt.ptr<i32>, #blocked1> -> <4xi32, #shared1, #smem, mutable>
+    ttng.async_copy_mbarrier_arrive %bar {noIncrement} : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %v = ttg.local_load %buf : !ttg.memdesc<4xi32, #shared1, #smem, mutable> -> tensor<4xi32, #blocked1>
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    tt.return %v : tensor<4xi32, #blocked1>
+  }
+  tt.func public @tgt(%p: !tt.ptr<i32>) -> tensor<4xi32, #blocked1> {
+    %off = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32, #blocked1>
+    %pb = tt.splat %p : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>, #blocked1>
+    %ptrs = tt.addptr %pb, %off : tensor<4x!tt.ptr<i32>, #blocked1>, tensor<4xi32, #blocked1>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<4xi32, #shared1, #smem, mutable>
+    %t0 = ttg.async_copy_global_to_local %ptrs, %buf : tensor<4x!tt.ptr<i32>, #blocked1> -> <4xi32, #shared1, #smem, mutable>
+    %t1 = ttg.async_commit_group
+    %t2 = ttg.async_wait %t1 {num = 0 : i32}
+    %v = ttg.local_load %buf : !ttg.memdesc<4xi32, #shared1, #smem, mutable> -> tensor<4xi32, #blocked1>
+    tt.return %v : tensor<4xi32, #blocked1>
+  }
+}
+
+//---CASE---
+// Case 5: cp.async committed group + async_copy_mbarrier_arrive tracks prior committed copy
+#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src(%p: !tt.ptr<i32>) -> tensor<4xi32, #blocked1> {
+    %c0 = arith.constant 0 : i32
+    %off = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32, #blocked1>
+    %pb = tt.splat %p : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>, #blocked1>
+    %ptrs = tt.addptr %pb, %off : tensor<4x!tt.ptr<i32>, #blocked1>, tensor<4xi32, #blocked1>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<4xi32, #shared1, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %t0 = ttg.async_copy_global_to_local %ptrs, %buf : tensor<4x!tt.ptr<i32>, #blocked1> -> <4xi32, #shared1, #smem, mutable>
+    %t1 = ttg.async_commit_group
+    ttng.async_copy_mbarrier_arrive %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %v = ttg.local_load %buf : !ttg.memdesc<4xi32, #shared1, #smem, mutable> -> tensor<4xi32, #blocked1>
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    tt.return %v : tensor<4xi32, #blocked1>
+  }
+  tt.func public @tgt(%p: !tt.ptr<i32>) -> tensor<4xi32, #blocked1> {
+    %off = tt.make_range {start = 0 : i32, end = 4 : i32} : tensor<4xi32, #blocked1>
+    %pb = tt.splat %p : !tt.ptr<i32> -> tensor<4x!tt.ptr<i32>, #blocked1>
+    %ptrs = tt.addptr %pb, %off : tensor<4x!tt.ptr<i32>, #blocked1>, tensor<4xi32, #blocked1>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<4xi32, #shared1, #smem, mutable>
+    %t0 = ttg.async_copy_global_to_local %ptrs, %buf : tensor<4x!tt.ptr<i32>, #blocked1> -> <4xi32, #shared1, #smem, mutable>
+    %t1 = ttg.async_commit_group
+    %t2 = ttg.async_wait %t1 {num = 0 : i32}
+    %v = ttg.local_load %buf : !ttg.memdesc<4xi32, #shared1, #smem, mutable> -> tensor<4xi32, #blocked1>
+    tt.return %v : tensor<4xi32, #blocked1>
+  }
+}
+
+//---CASE---
+// Case 6: TMA store + full wait == tt.descriptor_store
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared2 = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 32}>
+#smem = #ttg.shared_memory
+!desc = !tt.tensordesc<2x4xi32, #shared2>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src(%base: !tt.ptr<i32>, %val: i32, %r: i32, %c: i32) {
+    %c4 = arith.constant 4 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c4, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %t = tt.splat %val : i32 -> tensor<2x4xi32, #blocked2>
+    %buf = ttg.local_alloc %t : (tensor<2x4xi32, #blocked2>) -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    ttng.fence_async_shared {bCluster = false}
+    ttng.async_tma_copy_local_to_global %desc[%r, %c] %buf : !desc, !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    ttng.async_tma_store_wait {pendings = 0 : i32}
+    ttg.local_dealloc %buf : !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    tt.return
+  }
+  tt.func public @tgt(%base: !tt.ptr<i32>, %val: i32, %r: i32, %c: i32) {
+    %c4 = arith.constant 4 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c4, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %t = tt.splat %val : i32 -> tensor<2x4xi32, #blocked2>
+    tt.descriptor_store %desc[%r, %c], %t : !desc, tensor<2x4xi32, #blocked2>
+    tt.return
+  }
+}
+
+//---CASE---
+// Case 7: TMA store + read_only wait (SMEM reuse) + exit drain == tt.descriptor_store
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared2 = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 32}>
+#smem = #ttg.shared_memory
+!desc = !tt.tensordesc<2x4xi32, #shared2>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src(%base: !tt.ptr<i32>, %val: i32, %r: i32, %c: i32) {
+    %c4 = arith.constant 4 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %c99 = arith.constant dense<99> : tensor<2x4xi32, #blocked2>
+    %desc = tt.make_tensor_descriptor %base, [%c4, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %t = tt.splat %val : i32 -> tensor<2x4xi32, #blocked2>
+    %buf = ttg.local_alloc %t : (tensor<2x4xi32, #blocked2>) -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    ttng.fence_async_shared {bCluster = false}
+    ttng.async_tma_copy_local_to_global %desc[%r, %c] %buf : !desc, !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
+    ttg.local_store %c99, %buf : tensor<2x4xi32, #blocked2> -> !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    ttg.local_dealloc %buf : !ttg.memdesc<2x4xi32, #shared2, #smem, mutable>
+    tt.return
+  }
+  tt.func public @tgt(%base: !tt.ptr<i32>, %val: i32, %r: i32, %c: i32) {
+    %c4 = arith.constant 4 : i32
+    %c4_64 = arith.constant 4 : i64
+    %c1_64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c4, %c4], [%c4_64, %c1_64] : <i32>, !desc
+    %t = tt.splat %val : i32 -> tensor<2x4xi32, #blocked2>
+    tt.descriptor_store %desc[%r, %c], %t : !desc, tensor<2x4xi32, #blocked2>
+    tt.return
+  }
+}
+
+//---CASE---
+// Case 8: MBarrier inval + re-init + per_warp arrive + dealloc
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @mbarrier_reinit_ok() -> i32 {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.init_barrier %bar, 4 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.arrive_barrier %bar, 4 {per_warp} : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttg.local_dealloc %bar : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    tt.return %c1 : i32
+  }
+}
+
+//---CASE---
+// Case 9: Cluster mbarrier init release fence (requires num-ctas > 1)
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @cluster_fence_only() -> i32 {
+    %c1 = arith.constant 1 : i32
+    ttng.fence_mbarrier_init_release_cluster
+    tt.return %c1 : i32
+  }
+}
+
+//---CASE---
+// Case 10: Multi-CTA replicated barrier conservatively reports UNKNOWN / EVAL_APPROX
+#shared_cga = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @src() {
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared_cga, #smem, mutable>
+    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared_cga, #smem, mutable>
+    tt.return
+  }
+  tt.func public @tgt() {
+    tt.return
+  }
+}
