@@ -5,7 +5,7 @@
 A **memory model** is the formal set of rules defining:
 1. **What memory looks like** (what address spaces exist and how bytes or elements are organized),
 2. **What a pointer or descriptor is** (an integer byte address, a logical buffer view, or a bounds-checked descriptor), and
-3. **What memory operations mean** (`tt.load`, `tt.store`, `tt.addptr`, `tt.atomic_*`, `tt.descriptor_*`, `ttg.local_*`, `ttg.async_*`, `ttng.tmem_*`, `amdg.buffer_*`)—including when they return a value, yield `poison`, or trigger **Undefined Behavior (UB)**.
+3. **What memory operations mean** (`tt.load`, `tt.store`, `tt.addptr`, `tt.atomic_*`, `tt.descriptor_*`, `ttg.local_*`, `ttg.async_*`, `ttng.tmem_*`, `ttng.*_barrier`, `ttng.async_tma_*`, `ttng.warp_group_dot*`, `ttng.tc_gen5_*`, `amdg.buffer_*`)—including when they return a value, yield `poison`, or trigger **Undefined Behavior (UB)**.
 
 ### Why Neither a Single Flat Array Nor a CPU Heap Model Fits Triton
 
@@ -36,12 +36,16 @@ A CPU heap model like LLVM's (built around `alloca`/`malloc` blocks and pointer 
 
 ## 2. Core Ideas of Veriton's Memory Model
 
-Veriton models Triton under **single-CTA, single-warp sequential semantics** built on four core ideas:
+Veriton models Triton under **single-CTA sequential semantics with intra-CTA asynchronous execution** built on four core ideas:
 
-1. **Multi-space memory (Global + Disjoint Local SMEM/TMEM + Async Copy Queue)**:
+1. **Multi-space memory (Global + Disjoint Local SMEM/TMEM + Intra-CTA Async Queues)**:
    - **Global memory** is a flat, little-endian, byte-addressed space shared across `src` and `tgt`, tracking per-slot poison and separate read/write permissions.
    - **Local buffers (SMEM and TMEM)** are kernel-private logical buffers allocated via `ttg.local_alloc` or `ttng.tmem_alloc`. They never alias global memory or one another, start uninitialized (`poison`) unless seeded from a tensor, carry explicit liveness (catching use-after-free and double-free on `ttg.local_dealloc`), and are accessed solely through typed `!ttg.memdesc` views.
-   - **Asynchronous copies (`cp.async`)** pass through a two-stage FIFO (an uncommitted group and a queue of committed groups) controlled by `ttg.async_copy_global_to_local`, `ttg.async_commit_group`, and `ttg.async_wait {num = N}`. Accessing or freeing an SMEM slice overlapping an uncommitted or unwaited copy triggers immediate UB.
+   - **Intra-CTA asynchronous engines (`cp.async`, `mbarrier`, Hopper TMA & WGMMA, Blackwell async TCGen5)**:
+     - `cp.async` copies pass through a two-stage FIFO (`ttg.async_copy_global_to_local`, `async_commit_group`, `async_wait {num = N}`) and can also bind to logical mbarriers via `ttng.async_copy_mbarrier_arrive`.
+     - Logical mbarriers (`ttng.init_barrier`, `inval_barrier`, `barrier_expect`, `arrive_barrier`, `wait_barrier`) track arrival counts, transaction byte counts, phase parity, and pending async reads/writes (TMA global-to-SMEM loads, `cp.async`, and Blackwell async `tc_gen5_mma` / `tc_gen5_commit`).
+     - Async TMA stores (`ttng.async_tma_copy_local_to_global`, `async_tma_store_wait {pendings, read_only}`) track SMEM WAR hazards and pending global writes independently, draining remaining writes at top-level kernel exit.
+     - Async WGMMA (`ttng.warp_group_dot`, `warp_group_dot_wait {pendings, warpGroupLocal}`) tracks both SMEM input WAR hazards (released by `ttg.barrier local` when `num-warps > 4`) and unwaited register-accumulator reads.
    - **Volatile reads & hardware descriptors** layer on top of global memory: volatile reads (`isVolatile = true`) cannot be CSE'd or forwarded and must match in active order, address, and width; `!tt.tensordesc` (TMA-style block/gather/scatter) and `!amdg.buffer_desc` (AMDGPU raw buffer) enforce hardware bounds checks with padding/zero-fill on out-of-bounds loads and drop-store semantics on out-of-bounds stores.
 2. **Flat global pointers & parameter hints vs. typed local views**:
    - Global pointers (`!tt.ptr<T>`) are plain byte addresses without provenance tags: `tt.addptr`, `tt.bitcast`, `tt.ptr_to_int`, and `tt.int_to_ptr` operate directly on the address integer, and distinct pointer arguments may alias arbitrarily unless constrained by parameter attributes:
@@ -105,8 +109,11 @@ Global slot index (K - s b):  addr[ptrBits - 1 : granShift]   (where s = granShi
 | `mem_` / `memNp_` | `Array(slotSort, slotValSort)` / `Array(slotSort, Bool)` | Snapshotted | Current global memory contents and per-slot non-poison flags (`memNpAllTrue_` skips `memNp_` when all slots are known non-poison). |
 | `recentStores_` / `memHistoryComplete_` | `vector<SlotStoreEntry>` (cap 64) / `bool` | Snapshotted | Recent slot stores tagged with `(baseAst, constOff)` for syntactic store-to-load forwarding and pure-BV Check 3 replay. |
 | `smem_` | `map<int, SharedBuffer>` | Snapshotted | Kernel-private SMEM and TMEM logical buffers keyed by `bufId`. |
-| `curAsyncGroup_` / `pendingAsyncGroups_` | `vector<PendingAsyncCopy>` / FIFO of groups | Snapshotted | Uncommitted async copies and FIFO queue of committed copy groups awaiting `ttg.async_wait`. |
-| `nextBufId_` | `int` | Accumulative | Monotonic allocator ID so sibling branches never allocate colliding `bufId`s. |
+| `curAsyncGroup_` / `pendingAsyncGroups_` | `vector<PendingAsyncCopy>` / FIFO of groups | Snapshotted | Uncommitted `cp.async` copies and FIFO queue of committed copy groups awaiting `ttg.async_wait` (each carrying a monotonic `opId` shared with mbarrier tracking). |
+| `mbarriers_` / `barrierPendingWrites_` / `barrierPendingReads_` | `map<MBarrierKey, MBarrierState>` / pending write & read logs | Snapshotted | Logical mbarrier state `(valid, initCount, arriveCount, expectedTx, issuedTx, phase, completedPhases)` and in-flight TMA / `cp.async` / TCGen5 operations attached to barriers. |
+| `uncommittedTcGen5_` / `tcGen5Commits_` | pending TCGen5 op & FIFO commit cutoff logs | Snapshotted | Uncommitted Blackwell async `tc_gen5_mma` writes/SMEM reads and sequential FIFO commit cutoff records per barrier. |
+| `pendingTmaStoreGroups_` / `pendingWgmmaGroups_` | back-aligned FIFO queues | Snapshotted | In-flight async TMA bulk stores (`readPending`, `writePending`) and async WGMMA ops (`smemReadPending`, `resultPending`). |
+| `nextBufId_` / `nextAsyncOpId_` / `nextWgmmaId_` | `int` / `uint32_t` | Accumulative | Monotonic IDs so sibling branches never allocate colliding buffers or async op IDs. |
 | `writtenAddrs_` | `vector<WrittenRange>` | Accumulative | Union of branch-guarded `(baseSlot, nSlots, active)` writes bounding Check 3. |
 | `volatileEvents_` / `activeVolCount_` | `vector<VolatileEvent>` / `bv(32)` | Accumulative | Branch-guarded volatile load log `(active, addr, nbytes)` and symbolic active read count. |
 | `hasReadInitMem_` | `bool` | Accumulative | Tracks whether any path read `init_mem` directly without forwarding. |
@@ -187,16 +194,34 @@ In Triton IR, only `tt.load` and `ttg.async_copy_global_to_local` carry `isVolat
     - Same `baseShape` → exact per-dimension interval intersection (`memDescViewsMayOverlap`, handling 64-bit modular wraparound via `symIntervalInBounds`).
     - Reshaped views (`baseShape` differs after `memdesc_reshape`) → `reshapedViewsOverlapExpr`: maximal static-interval compression when one side is static, direct pairwise equality when `M * N <= 256`, or an `O(M + N)` compact `Array(bv(idxBits), Bool)` bitset for large dynamic reshaped views.
 
-### 4.5 Control-Flow Snapshots and Merges (`MemoryState::mergeFromIf`, `lib/SMT/CFGExecutor.cpp`)
+### 4.5 Hopper & Blackwell Intra-CTA Async: MBarriers, TMA, WGMMA, and Async TCGen5 (`lib/SMT/NvidiaAsyncMemory.cpp`, `lib/SMT/Ops/NvidiaAsyncOps.cpp`)
 
-At `scf.if` and multi-block CFG join points, only the snapshotted fields of `MemoryState` (§3.3) are rolled back and merged; accumulative fields (`nextBufId_`, `writtenAddrs_`, `volatileEvents_`, `hasReadInitMem_`) persist across sibling branches:
+- **Logical mbarriers (`ttng.init_barrier`, `inval_barrier`, `barrier_expect`, `arrive_barrier`, `wait_barrier`, `async_copy_mbarrier_arrive`)**:
+  - Keyed by `(bufId, slot)` across static single barriers and dynamic `memdesc_index` arrays up to 16 slots. Accessing a live (non-invalidated) mbarrier slot with generic SMEM reads, writes, async copies, or `local_dealloc` is UB.
+  - Double initialization, zero arrival count, operating on an uninitialized/invalidated barrier, invalidating a barrier with pending ops, arrival-count underflow, tx-count overflow, and tx-count over-delivery (`issuedTx > expectedTx` when `arriveCount == 0`) all trigger immediate UB.
+  - `ttng.barrier_expect` both adds `expectedTx += size` and decrements `arriveCount` (by `num-warps` if `per_warp`, else `1`); `ttng.arrive_barrier` decrements `arriveCount` by `count` (checking `count % num-warps == 0` when `per_warp`); `ttng.async_copy_mbarrier_arrive` attaches all prior `cp.async` ops (committed and uncommitted) without detaching them from `cp.async` wait groups, decrementing `arriveCount` by `num-warps * threads-per-warp` when `noIncrement` is set.
+  - A phase completes when `arriveCount == 0 && issuedTx == expectedTx`, flipping `phase ^= 1`, incrementing `completedPhases`, and resetting counters. `ttng.wait_barrier` requires `reqPhase ∈ {0, 1}`, triggers UB if `completedPhases == 0` (matching PTX ISA & VeriPTX) or `reqPhase == phase` (single-CTA deadlock), and otherwise commits only ops with `issuePhase < completedPhases` in strictly ascending `opId` order.
+- **Async TMA loads & stores (`ttng.async_tma_copy_global_to_local`, `async_tma_copy_local_to_global`, `async_tma_store_wait`, `fence_async_shared`)**:
+  - TMA loads read bounds-checked global lanes via shared descriptor helpers, record pending global read ranges (catching global WAR races against overlapping stores issued before `wait_barrier`), stage SMEM writes onto the target mbarrier, and add `numel * sizeof(T)` to `issuedTx` (supporting both `barrier_expect`-before-TMA and TMA-before-`barrier_expect` orderings).
+  - TMA stores read SMEM, eagerly check global `validWrite`, global WAW hazards (against other pending TMA stores), and global WAR hazards (against pending TMA loads), and enqueue onto the back-aligned `pendingTmaStoreGroups_` FIFO. `ttng.async_tma_store_wait {pendings = N, read_only}` releases SMEM read hazards (`readPending = false`) while keeping `writePending = true` (catching overlapping global loads/stores until a non-`read_only` wait or top-level kernel exit `drainAllTmaStores()`).
+- **Async WGMMA (`ttng.warp_group_dot`, `warp_group_dot_wait`, `ttg.barrier`)**:
+  - Applies optional `useC` at `k = 0` so absent `useC`, `useC = true`, and `tt.dot` share the exact same left-associated IEEE-754 reduction tree.
+  - Async WGMMA records SMEM input WAR hazards and tags the returned `TensorVal` with its `wgmmaId`. Reading an unwaited WGMMA register tensor is UB—except when passed to `warp_group_dot_wait`, chained as accumulator operand `C` of another (sync or async) `warp_group_dot`, passed through a same-type no-op layout cast / `tt.annotate`, or forwarded through control flow. Synchronous `warp_group_dot` drains prior pending WGMMA groups (`wgmma.wait_group 0`).
+  - When `warpGroupLocal` is set on `num-warps > 4`, `warp_group_dot_wait` clears `resultPending` while keeping `smemReadPending` active until a subsequent `ttg.barrier` synchronizing `local` memory releases completed WGMMA SMEM reads.
+- **Blackwell async TCGen5 (`ttng.tc_gen5_mma {is_async}`, `tc_gen5_commit`, `tc_gen5_fence`)**:
+  - Pipelined async `tc_gen5_mma` ops targeting the same TMEM accumulator read the latest in-flight shadow values in strictly ascending `opId` order (`readBufferForPipelinedTcGen5`, filtering OOB sentinels and accelerating strided double-buffered views in $O(Q + W)$), while still checking TMEM WAR hazards, operand/accumulator self-aliasing, and SMEM input hazards.
+  - Inline `barriers`/`barrier_preds` and `ttng.tc_gen5_commit` record sequential FIFO `TcGen5CommitRecord` cutoffs (even for empty commit groups), so waiting on any later commit completes all earlier TCGen5 ops in issue order without double-applying or overwriting TMEM with stale values.
+
+### 4.6 Control-Flow Snapshots and Merges (`MemoryState::mergeFromIf`, `lib/SMT/CFGExecutor.cpp`)
+
+At `scf.if` and multi-block CFG join points, only the snapshotted fields of `MemoryState` (§3.3) are rolled back and merged; accumulative fields (`nextBufId_`, `nextAsyncOpId_`, `nextWgmmaId_`, `writtenAddrs_`, `volatileEvents_`, `hasReadInitMem_`) persist across sibling branches:
 
 - **Global memory**: `mem_ = ite(cond, tSnap.mem, fSnap.mem)` (and `memNp_`, preserving `memNpAllTrue_` when both branches stay poison-free). If neither branch modified global memory (`tSnap.mem == fSnap.mem && tSnap.memNp == fSnap.memNp`), `recentStores_` and `memHistoryComplete_` are preserved across pure control flow.
 - **Shared buffers**: Buffers live in both snapshots merge elementwise when neither promoted to `Array`, or promote both to `Array` for an `O(1)` array ITE merge (`mergeSharedBuffer`). A buffer allocated in only one branch keeps `alive = cond && tb.alive` (or `!cond && fb.alive`).
-- **Async copy queues**: `curAsyncGroup_` concatenates both branches with guarded `pathCond`s. `pendingAsyncGroups_` aligns the two FIFOs from the **back** so a post-join `ttg.async_wait {num = N}` always retains the `N` newest committed groups despite mismatched commit depths between branches.
+- **Async queues & mbarriers**: Mbarrier states merge field-wise via `ite`. Pending `cp.async`, barrier write/read, TCGen5, TMA store, and WGMMA queues deduplicate matching pre-branch entries by monotonic `opId` / `wgmmaId` (collapsing `(cond && p) || (!cond && p)` to `p` so unrolled loops avoid exponential duplication), while FIFO wait queues align from the **back** so post-join `wait(N)` retains the `N` newest groups.
 - **CFG multi-edge joins & `!ttg.memdesc` values**: `execCFG()` folds incoming edges sequentially via `mergeFromIf()`, and `iteSymVal()` merges `!ttg.memdesc` SSA values across branches when they refer to the same `bufId`, `shape`, `baseShape`, `perm`, and compatible prefix/subview ranks (merging index expressions with `ite`).
 
-### 4.6 Memory & Volatile Refinement (`lib/SMT/Verifier.cpp`, `lib/SMT/Memory.cpp`, `lib/Eval/EvalCompare.cpp`)
+### 4.7 Memory & Volatile Refinement (`lib/SMT/Verifier.cpp`, `lib/SMT/Memory.cpp`, `lib/Eval/EvalCompare.cpp`)
 
 `verifyFunctions()` checks refinement under `preconds && !src.hitUnrollBound && !tgt.hitUnrollBound && !src.ub` across four checks (with a syntactic fast-path when all queries simplify to `false` and a vacuous-unroll check returning `UNKNOWN` if every defined execution hits `--unroll`):
 
@@ -211,12 +236,12 @@ At `scf.if` and multi-block CFG join points, only the snapshotted fields of `Mem
    - In general (e.g., branch-divergent or masked volatile loads whose events accumulated across branches), compacts active events in `O(N)` pure BV against a fresh symbolic `vol_probe_idx`: checks `sCnt == tCnt` and matching `(addr, nbytes)` for every `vol_probe_idx < sCnt`. Eliminating a provably dead/masked-off volatile load is therefore soundly allowed.
 4. **Concrete precheck & `veriton-eval` parity**: `veriton-eval` mirrors global memory with a sparse byte map (`std::map<uint64_t, pair<bool, uint8_t>>`) seeded deterministically by `initByte(addr)`, disjoint `CSharedBuf` SMEM/TMEM buffers, async queues, and volatile logs. `compareConcreteRuns()` checks the same return, global-byte, and volatile refinement rules and checks `tgt.readAddrs ⊆ src.readAddrs` and `tgt.writeAddrs ⊆ src.writeAddrs` **independently** (mirroring `valid_read` vs. `valid_write`).
 
-### 4.7 Model Scope & Limitations
+### 4.8 Model Scope & Limitations
 
-- **Concurrency & ordering**: Single-CTA, single-warp sequential execution only; atomic `sem`/`scope` memory orderings, concurrent inter-warp/inter-CTA data races, and barrier synchronization (`ttg.barrier`, `ttng.tmem_wait`, `ttng.init_barrier`/`wait_barrier`/`arrive_barrier`, `ttg.warp_specialize`) are not modeled.
+- **Concurrency & ordering**: Single-CTA execution with intra-CTA async modeling (`cp.async`, mbarriers, TMA, WGMMA, async TCGen5); atomic `sem`/`scope` memory orderings, concurrent inter-CTA / multi-warp data races, `ttg.warp_specialize`, and cluster-scoped multi-CTA barriers (`ttg.num-ctas > 1`, `multicast`, `fromCTA`, `relaxed` mbarrier semantics) are not modeled (conservatively reported as `UNKNOWN` or unsupported).
 - **No global pointer provenance**: Global pointers carry no object IDs or allocation bounds, so distinct pointer arguments may alias arbitrarily unless constrained by IR parameter attributes.
 - **Bounded unrolling**: Loops and recursion are bounded by `--unroll` (gated by `!hitUnrollBound`), so counterexamples requiring deeper iterations are not explored.
-- **Unsupported memory ops**: Asynchronous TMA copies (`ttng.async_tma_*`), `tt.descriptor_reduce`, `ttg.memdesc_reinterpret`, `ttg.global_scratch_alloc`, `!ttg.memdesc`/`!amdg.buffer_desc` function parameters, and `ttg.memdesc_index`/`ttg.memdesc_reshape` on already-transposed or subsliced views return an explicit unsupported error.
+- **Unsupported memory ops**: `ttng.async_tma_gather`/`scatter`/`reduce`, TMA `im2col`/`reportValidity`/`isVolatile`/packed FP4-FP6 encodings, `tt.descriptor_reduce`, `ttg.memdesc_reinterpret`, `ttg.global_scratch_alloc`, `!ttg.memdesc`/`!amdg.buffer_desc` function parameters, and `ttg.memdesc_index`/`ttg.memdesc_reshape` on already-transposed or subsliced views return `UNKNOWN` or an explicit unsupported error.
 
 ---
 
@@ -233,6 +258,6 @@ At `scf.if` and multi-block CFG join points, only the snapshotted fields of `Mem
 | Branch/CFG memory & `MemDescVal` merging | `lib/SMT/ControlFlow.cpp` (`iteSymVal`), `lib/SMT/CFGExecutor.cpp` (`execCFG`) |
 | Global memory, pointer arithmetic & atomic op semantics | `lib/SMT/Ops/TritonMemOps.cpp`, `lib/SMT/Ops/TritonElemOps.cpp` (`AddPtrOp`, `IntToPtrOp`, `PtrToIntOp`) |
 | TMA `!tt.tensordesc` & AMDGPU `!amdg.buffer_desc` semantics | `lib/SMT/Ops/TritonDescOps.cpp` |
-| SMEM/TMEM/async op semantics (`ttg.*`, `ttng.*`) | `lib/SMT/Ops/GpuOps.cpp` |
+| SMEM/TMEM/async op semantics (`ttg.*`, `ttng.*`) | `lib/SMT/Ops/GpuOps.cpp`, `lib/SMT/NvidiaAsyncMemory.cpp`, `lib/SMT/Ops/NvidiaAsyncOps.cpp` |
 | Top-level refinement checks & `FPAbstractor` fast path | `lib/SMT/Verifier.cpp` (`verifyFunctions`), `lib/SMT/Solver.cpp` |
-| Zero-Z3 concrete memory mirror & independent read/write OOB check (`veriton-eval`) | `lib/Eval/EvalState.cpp` (`loadBytes`, `storeBytes`, `resolveMD`), `lib/Eval/EvalCompare.cpp` (`checkConcreteOOB`, `compareConcreteRuns`) |
+| Zero-Z3 concrete memory & async mirror (`veriton-eval`) | `lib/Eval/EvalState.cpp`, `lib/Eval/NvidiaAsyncState.cpp`, `lib/Eval/Ops/NvidiaAsyncOps.cpp`, `lib/Eval/EvalCompare.cpp` |
