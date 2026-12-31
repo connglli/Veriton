@@ -68,6 +68,7 @@ void registerTritonReduceDotSMTOps(SMTOpRegistry &reg);
 void registerTritonMemSMTOps(SMTOpRegistry &reg);
 void registerTritonDescSMTOps(SMTOpRegistry &reg);
 void registerGpuSMTOps(SMTOpRegistry &reg);
+void registerNvidiaAsyncSMTOps(SMTOpRegistry &reg);
 void registerControlFlowSMTOps(SMTOpRegistry &reg);
 
 } // namespace veriton

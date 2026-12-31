@@ -33,6 +33,7 @@ struct CTensor {
   llvm::SmallVector<int64_t, 4> shape;
   mlir::Type elemTy;
   std::vector<CElem> elems;
+  uint32_t pendingWgmmaId = 0; // non-zero if produced by unwaited async warp_group_dot
 };
 
 struct CMemDesc {
@@ -69,10 +70,99 @@ struct CSharedBuf {
   bool alive = true;
 };
 
+struct CPendingGlobalRange {
+  uint64_t addr = 0;
+  unsigned nbytes = 0;
+};
+
 struct CPendingAsync {
+  uint32_t opId = 0;
   int bufId = -1;
   std::vector<int64_t> idxs;
   std::vector<CElem> vals;
+  std::vector<CPendingGlobalRange> globalReads;
+};
+
+struct CMBarrierKey {
+  int bufId = -1;
+  int64_t slot = 0;
+  auto operator<=>(const CMBarrierKey &) const = default;
+};
+
+struct CMBarrierState {
+  bool valid = false;
+  uint32_t initCount = 0;
+  uint32_t arriveCount = 0;
+  uint32_t expectedTx = 0;
+  uint32_t issuedTx = 0;
+  uint32_t phase = 0;
+  uint32_t completedPhases = 0;
+};
+
+struct CPendingMemRead {
+  int bufId = -1;
+  std::vector<int64_t> idxs;
+};
+
+struct CBarrierPendingWrite {
+  uint32_t opId = 0;
+  CMBarrierKey bar;
+  uint32_t issuePhase = 0;
+  int dstBufId = -1;
+  std::vector<int64_t> idxs;
+  std::vector<CElem> vals;
+  std::vector<CPendingGlobalRange> globalReads;
+  bool isTcGen5 = false;
+};
+
+struct CBarrierPendingRead {
+  uint32_t opId = 0;
+  CMBarrierKey bar;
+  uint32_t issuePhase = 0;
+  int srcBufId = -1;
+  std::vector<int64_t> idxs;
+};
+
+struct CTcGen5CommitRecord {
+  CMBarrierKey bar;
+  uint32_t issuePhase = 0;
+  uint32_t cutoffOpId = 0;
+  uint32_t commitSeq = 0;
+};
+
+struct CCpAsyncBarrierArriveRecord {
+  CMBarrierKey bar;
+  uint32_t issuePhase = 0;
+};
+
+struct CPendingTcGen5 {
+  uint32_t opId = 0;
+  int dBufId = -1;
+  std::vector<int64_t> dIdxs;
+  std::vector<CElem> dVals;
+  std::vector<CPendingMemRead> smemReads;
+};
+
+struct CPendingGlobalWrite {
+  uint64_t addr = 0;
+  CElem val;
+  mlir::Type elemTy;
+};
+
+struct CPendingTmaStore {
+  uint32_t opId = 0;
+  int srcBufId = -1;
+  std::vector<int64_t> srcIdxs;
+  std::vector<CPendingGlobalWrite> globalWrites;
+  bool readPending = true;
+  bool writePending = true;
+};
+
+struct CPendingWgmma {
+  uint32_t wgmmaId = 0;
+  std::vector<CPendingMemRead> smemReads;
+  bool smemReadPending = true;
+  bool resultPending = true;
 };
 
 struct CVolEvent {
@@ -98,6 +188,17 @@ struct EvalState {
   int nextBuf = 0;
   std::vector<CPendingAsync> curAsync;
   std::vector<std::vector<CPendingAsync>> pendingAsync;
+  std::map<CMBarrierKey, CMBarrierState> mbarriers;
+  std::vector<CBarrierPendingWrite> barrierPendingWrites;
+  std::vector<CBarrierPendingRead> barrierPendingReads;
+  std::vector<CPendingTcGen5> uncommittedTcGen5;
+  std::vector<CTcGen5CommitRecord> tcGen5Commits;
+  std::vector<CCpAsyncBarrierArriveRecord> cpAsyncArrives;
+  std::vector<CPendingTmaStore> pendingTmaStores;
+  std::vector<CPendingWgmma> pendingWgmma;
+  uint32_t nextAsyncOpId = 1;
+  uint32_t nextTcGen5CommitSeq = 1;
+  uint32_t nextWgmmaId = 1;
   uint32_t progId[3] = {0, 0, 0};
   uint32_t numProgs[3] = {1, 1, 1};
 
@@ -105,9 +206,42 @@ struct EvalState {
   void setUB(const std::string &why);
   CElem loadBytes(uint64_t addr, unsigned nb, mlir::Type ety);
   CElem loadVolatileBytes(uint64_t addr, unsigned nb, mlir::Type ety);
-  void storeBytes(uint64_t addr, const CElem &e, mlir::Type ety);
-  bool hasPendingWrite(int bid) const;
-  bool hasPendingWrite(int bid, llvm::ArrayRef<int64_t> idxs) const;
+  void storeBytes(uint64_t addr, const CElem &e, mlir::Type ety, uint32_t skipTmaOpId = 0);
+  void checkPendingGlobalWriteHazard(uint64_t addr, unsigned nb, uint32_t skipTmaOpId = 0);
+  void checkPendingGlobalReadHazard(uint64_t addr, unsigned nb);
+  bool hasPendingWrite(int bid, bool ignoreTcGen5 = false) const;
+  bool hasPendingWrite(int bid, llvm::ArrayRef<int64_t> idxs, bool ignoreTcGen5 = false) const;
+  bool hasPendingRead(int bid) const;
+  bool hasPendingRead(int bid, llvm::ArrayRef<int64_t> idxs) const;
+  bool hasPendingBarrierOpsForBuf(int bid) const;
+  bool hasPendingBarrierOps(CMBarrierKey key) const;
+  bool hasActiveMBarrier(int bid) const;
+  bool hasActiveMBarrier(int bid, llvm::ArrayRef<int64_t> idxs) const;
+  void waitAsyncGroups(int32_t keepNum);
+  bool resolveBarrierSlot(const CMemDesc &barMd, CMBarrierKey &keyOut, const char *tag);
+  void maybeCompleteBarrierPhase(CMBarrierState &bs, const char *tag);
+  bool initBarrier(const CMemDesc &barMd, uint32_t count);
+  bool invalBarrier(const CMemDesc &barMd);
+  bool barrierExpect(const CMemDesc &barMd, uint32_t txBytes, uint32_t arriveDec);
+  bool arriveBarrier(const CMemDesc &barMd, uint32_t count);
+  bool waitBarrier(const CMemDesc &barMd, uint32_t reqPhase);
+  bool asyncCopyMbarrierArrive(const CMemDesc &barMd, uint32_t arriveDec, uint32_t peakInc);
+  bool enqueueTmaLoad(const CMemDesc &dstMd, std::vector<int64_t> idxs, std::vector<CElem> vals,
+                      std::vector<CPendingGlobalRange> globalReads, uint32_t txBytes,
+                      const CMemDesc &barMd);
+  void enqueueTmaStore(int srcBufId, std::vector<int64_t> srcIdxs,
+                       std::vector<CPendingGlobalWrite> globalWrites);
+  void waitTmaStores(int32_t keepNum, bool readOnly);
+  void drainAllTmaStores();
+  uint32_t enqueueWgmma(std::vector<CPendingMemRead> smemReads);
+  void waitWgmma(int32_t keepNum, bool releaseSmemReads);
+  void releaseCompletedWgmmaSmemReads();
+  bool isWgmmaResultPending(uint32_t wgmmaId) const;
+  std::vector<CElem> readBufferForPipelinedTcGen5(int bufId, llvm::ArrayRef<int64_t> idxs);
+  uint32_t enqueueTcGen5Async(int dBufId, std::vector<int64_t> dIdxs, std::vector<CElem> dVals,
+                              std::vector<CPendingMemRead> smemReads);
+  bool commitTcGen5ToBarriers(llvm::ArrayRef<CMemDesc> bars);
+  void drainAllTcGen5();
 };
 
 enum class EvalFormat { Human, SmtHex };

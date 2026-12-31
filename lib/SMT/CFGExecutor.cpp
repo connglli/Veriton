@@ -285,6 +285,18 @@ bool SymbolicExecutor::execCFG(Block *entry, llvm::DenseMap<Value, SymVal> initE
       bool terminated = false;
       for (Operation &op : *blk) {
         if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp>(op)) {
+          if (isa<triton::ReturnOp, func::ReturnOp>(op)) {
+            Z3Expr retLive = st_.guardActive(reachCond);
+            if (!retLive.isFalse()) {
+              for (Value v : op.getOperands()) {
+                auto it = env.find(v);
+                if (it != env.end() && std::holds_alternative<TensorVal>(it->second)) {
+                  for (const auto &[wid, g] : std::get<TensorVal>(it->second).pendingWgmma)
+                    st_.addUB(st_.mem.isWgmmaResultPending(wid, retLive.land(g)));
+                }
+              }
+            }
+          }
           mergeBlockStatus();
           Z3Expr exitCond = blockExitCond();
           if (!exitCond.isFalse() && !exitCond.simplify().isFalse()) {

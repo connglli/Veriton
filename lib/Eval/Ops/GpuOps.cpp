@@ -43,7 +43,8 @@ static MDCheck resolveAndCheckMemDesc(EvalContext &ec, const CMemDesc &md, bool 
     ec.st.err = ("Invalid " + tag + " view rank").str();
     return MDCheck::Error;
   }
-  if (!ec.st.smem[md.bufId].alive || (checkPending && ec.st.hasPendingWrite(md.bufId, *idxs))) {
+  if (!ec.st.smem[md.bufId].alive || ec.st.hasActiveMBarrier(md.bufId, *idxs) ||
+      (checkPending && ec.st.hasPendingWrite(md.bufId, *idxs))) {
     ec.st.setUB((tag + (checkPending ? " race or UAF" : " UAF")).str());
     return MDCheck::UB;
   }
@@ -111,8 +112,10 @@ template <> struct OpEval<triton::gpu::LocalDeallocOp> {
       ec.st.setUB("local_dealloc poison memdesc");
       return true;
     }
-    if (ec.st.hasPendingWrite(md.bufId) || !ec.st.smem[md.bufId].alive) {
-      ec.st.setUB("local_dealloc race or double-free");
+    if (ec.st.hasPendingWrite(md.bufId) || ec.st.hasPendingRead(md.bufId) ||
+        ec.st.hasPendingBarrierOpsForBuf(md.bufId) || ec.st.hasActiveMBarrier(md.bufId) ||
+        !ec.st.smem[md.bufId].alive) {
+      ec.st.setUB("local_dealloc race, live mbarrier, or double-free");
       return true;
     }
     ec.st.smem[md.bufId].alive = false;
@@ -121,7 +124,11 @@ template <> struct OpEval<triton::gpu::LocalDeallocOp> {
 };
 
 template <> struct OpEval<triton::gpu::BarrierOp> {
-  static bool eval(triton::gpu::BarrierOp, EvalContext &) { return true; }
+  static bool eval(triton::gpu::BarrierOp o, EvalContext &ec) {
+    if (triton::gpu::bitEnumContainsAny(o.getAddrSpace(), triton::gpu::AddrSpace::Local))
+      ec.st.releaseCompletedWgmmaSmemReads();
+    return true;
+  }
 };
 template <> struct OpEval<triton::nvidia_gpu::TMEMWaitOp> {
   static bool eval(triton::nvidia_gpu::TMEMWaitOp, EvalContext &) { return true; }
@@ -147,6 +154,10 @@ template <> struct OpEval<triton::gpu::LocalStoreOp> {
     MDCheck st = resolveAndCheckMemDesc(ec, md, /*checkPending=*/true, "local_store", idxs);
     if (st != MDCheck::Ok)
       return st == MDCheck::UB;
+    if (ec.st.hasPendingRead(md.bufId, idxs)) {
+      ec.st.setUB("local_store WAR race");
+      return true;
+    }
     writeMemDescElems(ec.st.smem[md.bufId], idxs, vt.elems);
     return true;
   }
@@ -254,6 +265,7 @@ template <> struct OpEval<triton::gpu::AsyncCopyGlobalToLocalOp> {
     const CTensor *ot = o.getOther() ? &std::get<CTensor>(ec.env[o.getOther()]) : nullptr;
     unsigned nb = mlirScalarByteWidth(md.elemTy);
     std::vector<CElem> vals;
+    std::vector<CPendingGlobalRange> globalReads;
     for (size_t i = 0; i < pt.elems.size(); ++i) {
       bool m = true;
       if (mt) {
@@ -270,6 +282,7 @@ template <> struct OpEval<triton::gpu::AsyncCopyGlobalToLocalOp> {
         }
         vals.push_back(o.getIsVolatile() ? ec.st.loadVolatileBytes(pt.elems[i].bits, nb, md.elemTy)
                                          : ec.st.loadBytes(pt.elems[i].bits, nb, md.elemTy));
+        globalReads.push_back(CPendingGlobalRange{pt.elems[i].bits, nb});
       } else {
         vals.push_back(ot ? ot->elems[i] : CElem{false, 0});
       }
@@ -279,11 +292,14 @@ template <> struct OpEval<triton::gpu::AsyncCopyGlobalToLocalOp> {
       ec.st.err = "Invalid async_copy memdesc view rank";
       return false;
     }
-    if (ec.st.hasPendingWrite(md.bufId, *idxs)) {
-      ec.st.setUB("async_copy WAW race");
+    if (ec.st.hasPendingWrite(md.bufId, *idxs) || ec.st.hasPendingRead(md.bufId, *idxs) ||
+        ec.st.hasActiveMBarrier(md.bufId, *idxs)) {
+      ec.st.setUB("async_copy WAW/WAR/mbarrier race");
       return true;
     }
-    ec.st.curAsync.push_back({md.bufId, std::move(*idxs), std::move(vals)});
+    uint32_t opId = ec.st.nextAsyncOpId++;
+    ec.st.curAsync.push_back(
+        {opId, md.bufId, std::move(*idxs), std::move(vals), std::move(globalReads)});
     ec.setR(*o, 0, CToken{});
     return true;
   }
@@ -306,12 +322,7 @@ template <> struct OpEval<triton::gpu::AsyncWaitOp> {
       ec.st.err = "Unsupported negative ttg.async_wait num";
       return false;
     }
-    while (!ec.st.pendingAsync.empty() && static_cast<int32_t>(ec.st.pendingAsync.size()) > num) {
-      auto grp = std::move(ec.st.pendingAsync.front());
-      ec.st.pendingAsync.erase(ec.st.pendingAsync.begin());
-      for (const auto &c : grp)
-        writeMemDescElems(ec.st.smem[c.bufId], c.idxs, c.vals);
-    }
+    ec.st.waitAsyncGroups(num);
     if (o->getNumResults() > 0)
       ec.setR(*o, 0, CToken{});
     return true;
@@ -348,7 +359,7 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMLoadOp> {
   static bool eval(triton::nvidia_gpu::TMEMLoadOp o, EvalContext &ec) {
     const auto &md = std::get<CMemDesc>(ec.env[o.getSrc()]);
     std::vector<int64_t> idxs;
-    MDCheck st = resolveAndCheckMemDesc(ec, md, /*checkPending=*/false, "tmem_load", idxs);
+    MDCheck st = resolveAndCheckMemDesc(ec, md, /*checkPending=*/true, "tmem_load", idxs);
     if (st != MDCheck::Ok)
       return st == MDCheck::UB;
     CTensor out = readMemDescTensor(ec.st.smem[md.bufId], idxs, o.getResult().getType(), md.elemTy);
@@ -419,9 +430,13 @@ template <> struct OpEval<triton::nvidia_gpu::TMEMStoreOp> {
     }
     if (pe.bits & 1) {
       std::vector<int64_t> idxs;
-      MDCheck st = resolveAndCheckMemDesc(ec, md, /*checkPending=*/false, "tmem_store", idxs);
+      MDCheck st = resolveAndCheckMemDesc(ec, md, /*checkPending=*/true, "tmem_store", idxs);
       if (st != MDCheck::Ok)
         return st == MDCheck::UB;
+      if (ec.st.hasPendingRead(md.bufId, idxs)) {
+        ec.st.setUB("tmem_store WAR race");
+        return true;
+      }
       writeMemDescElems(ec.st.smem[md.bufId], idxs, vt.elems);
     }
     if (o.getToken())
@@ -442,6 +457,12 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
       return true;
     }
     if (pe.bits & 1) {
+      if (mdA.shape.size() != 2 || mdB.shape.size() != 2 || mdD.shape.size() != 2 ||
+          mdA.shape[1] != mdB.shape[0] || mdA.shape[0] != mdD.shape[0] ||
+          mdB.shape[1] != mdD.shape[1]) {
+        ec.st.err = "Invalid ttng.tc_gen5_mma dimensions";
+        return false;
+      }
       if (mdA.poison || mdB.poison || mdD.poison) {
         ec.st.setUB("tc_gen5_mma poison memdesc");
         return true;
@@ -458,13 +479,39 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
         ec.st.err = "Invalid tc_gen5_mma view rank";
         return false;
       }
-      if (ec.st.hasPendingWrite(mdA.bufId, *ixAOpt) || ec.st.hasPendingWrite(mdB.bufId, *ixBOpt)) {
-        ec.st.setUB("tc_gen5_mma async_copy hazard");
+      bool isAsync = o.getIsAsync() || !o.getBarriers().empty();
+      if (o.getTwoCtas() || o.getMulticast())
+        ec.st.approxHit = true;
+      if (isAsync) {
+        if (auto mod = o->getParentOfType<ModuleOp>()) {
+          if (auto attr = mod->getAttrOfType<IntegerAttr>("ttg.num-ctas");
+              attr && attr.getInt() > 1) {
+            ec.st.approxHit = true;
+            if (o.getToken())
+              ec.setVal(o.getToken(), CToken{});
+            return true;
+          }
+        }
+      }
+      const auto &ixA = *ixAOpt, &ixB = *ixBOpt, &ixD = *ixDOpt;
+      if (ec.st.hasPendingWrite(mdA.bufId, ixA) || ec.st.hasPendingWrite(mdB.bufId, ixB) ||
+          ec.st.hasActiveMBarrier(mdA.bufId, ixA) || ec.st.hasActiveMBarrier(mdB.bufId, ixB)) {
+        ec.st.setUB("tc_gen5_mma async_copy or mbarrier hazard");
         return true;
       }
-      if (o.getTwoCtas() || o.getMulticast() || o.getIsAsync() || !o.getBarriers().empty())
-        ec.st.approxHit = true;
-      const auto &ixA = *ixAOpt, &ixB = *ixBOpt, &ixD = *ixDOpt;
+      if (ec.st.hasPendingRead(mdD.bufId, ixD) || ec.st.hasActiveMBarrier(mdD.bufId, ixD)) {
+        ec.st.setUB("tc_gen5_mma TMEM async hazard");
+        return true;
+      }
+      if ((mdA.bufId == mdD.bufId && sortedInt64Overlap(ixA, ixD)) ||
+          (mdB.bufId == mdD.bufId && sortedInt64Overlap(ixB, ixD))) {
+        ec.st.setUB("tc_gen5_mma self-aliasing operand and accumulator");
+        return true;
+      }
+      // Both sync and async tc_gen5_mma pipeline onto prior pending tc_gen5_mma writes to D.
+      std::vector<CElem> prevD = ec.st.readBufferForPipelinedTcGen5(mdD.bufId, ixD);
+      if (ec.st.ub)
+        return true;
       int64_t M = mdA.shape[0], K = mdA.shape[1], N = mdB.shape[1];
       Type tyA = o.getAElementType();
       Type tyB = o.getBElementType();
@@ -474,18 +521,31 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
         tyB = mdB.elemTy;
       if (tyA.isF32() || tyB.isF32())
         ec.st.approxHit = true;
-      bool isFP = isa<FloatType>(mdD.elemTy), isU = o.getIsUnsigned(), useD = (ue.bits & 1) != 0;
+      bool isFP = isa<FloatType>(mdD.elemTy), isU = o.getIsUnsigned();
+      bool useD = !ue.poison && ((ue.bits & 1) != 0);
       if (isa<Float8E4M3FNType>(mdD.elemTy)) {
         ec.st.err = "Unsupported tc_gen5_mma f8E4M3FN accumulator";
         return false;
       }
-      if (isFP && (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) || !isSupportedEvalType(tyA) ||
-                   !isSupportedEvalType(tyB))) {
-        ec.st.err = "Unsupported tc_gen5_mma FP operand element type";
-        return false;
+      if (isFP) {
+        if (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) || !isSupportedEvalType(tyA) ||
+            !isSupportedEvalType(tyB)) {
+          ec.st.err = "Unsupported tc_gen5_mma FP operand element type";
+          return false;
+        }
+      } else {
+        if (!isa<IntegerType>(tyA) || !isa<IntegerType>(tyB) || !isa<IntegerType>(mdD.elemTy) ||
+            mlirScalarBitWidth(tyA) > mlirScalarBitWidth(mdD.elemTy) ||
+            mlirScalarBitWidth(tyB) > mlirScalarBitWidth(mdD.elemTy)) {
+          ec.st.err = "Unsupported tc_gen5_mma integer operand element type";
+          return false;
+        }
       }
       auto sameCElem = [](const CElem &x, const CElem &y) {
         return x.poison == y.poison && x.bits == y.bits && x.anyZero == y.anyZero;
+      };
+      auto getInitD = [&](int64_t m, int64_t n) -> CElem {
+        return prevD[static_cast<size_t>(m * N + n)];
       };
       bool aUniformRows = true;
       for (int64_t m = 1; m < M && aUniformRows; ++m)
@@ -501,7 +561,16 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
             bUniformCols = false;
             break;
           }
-      if (!(aUniformRows && bUniformCols) && M * N * K > 2048) {
+      bool dUniform = true;
+      CElem d0 = getInitD(0, 0);
+      for (int64_t m = 0; m < M && dUniform; ++m)
+        for (int64_t n = 0; n < N; ++n)
+          if (!sameCElem(getInitD(m, n), d0)) {
+            dUniform = false;
+            break;
+          }
+      bool canUniformShortcut = aUniformRows && bUniformCols && (!useD || dUniform);
+      if (!canUniformShortcut && M * N * K > 2048) {
         ec.st.approxHit = true;
         if (o.getToken())
           ec.setVal(o.getToken(), CToken{});
@@ -509,10 +578,13 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
       }
       unsigned dbw = mlirScalarBitWidth(mdD.elemTy);
       unsigned abw = mlirScalarBitWidth(tyA), bbw = mlirScalarBitWidth(tyB);
-      auto computeDot = [&](int64_t m, int64_t n) -> CElem {
+      // Apply useD at k == 0 so tc_gen5_mma matches tt.dot and warp_group_dot IEEE-754 order.
+      auto computeDot = [&](int64_t m, int64_t n, const CElem &initD) -> CElem {
         if (isFP) {
+          if (useD && initD.anyZero)
+            ec.st.approxHit = true;
           llvm::APFloat acc = llvm::APFloat::getZero(fpSem(mdD.elemTy));
-          bool p = false;
+          bool p = ue.poison || (useD && initD.poison);
           for (int64_t k = 0; k < K; ++k) {
             CElem ea = readSharedElem(bufA, ixA[m * K + k]);
             CElem eb = readSharedElem(bufB, ixB[k * N + n]);
@@ -529,20 +601,24 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
             if (tyB != mdD.elemTy)
               fb.convert(fpSem(mdD.elemTy), llvm::APFloat::rmNearestTiesToEven, &l);
             fa.multiply(fb, llvm::APFloat::rmNearestTiesToEven);
-            if (k == 0)
-              acc = fa;
-            else
+            if (k == 0) {
+              if (useD && !initD.poison) {
+                acc = toAPF(initD.bits, mdD.elemTy);
+                acc.add(fa, llvm::APFloat::rmNearestTiesToEven);
+              } else {
+                acc = fa;
+              }
+            } else {
               acc.add(fa, llvm::APFloat::rmNearestTiesToEven);
+            }
           }
           return p ? CElem{true, 0} : CElem{false, fromAPFCanon(acc)};
         }
-        uint64_t acc = 0;
-        bool p = false;
+        uint64_t acc = useD ? initD.bits : 0;
+        bool p = ue.poison || (useD && initD.poison);
         for (int64_t k = 0; k < K; ++k) {
           CElem ea = readSharedElem(bufA, ixA[m * K + k]);
           CElem eb = readSharedElem(bufB, ixB[k * N + n]);
-          if (ea.anyZero || eb.anyZero)
-            ec.st.approxHit = true;
           if (ea.poison || eb.poison) {
             p = true;
             continue;
@@ -553,33 +629,56 @@ template <> struct OpEval<triton::nvidia_gpu::TCGen5MMAOp> {
         }
         return p ? CElem{true, 0} : CElem{false, acc};
       };
-      std::optional<CElem> sharedProd;
-      if (aUniformRows && bUniformCols)
-        sharedProd = computeDot(0, 0);
-      std::vector<CElem> outD(static_cast<size_t>(M * N));
-      for (int64_t m = 0; m < M; ++m)
-        for (int64_t n = 0; n < N; ++n) {
-          CElem prod = sharedProd ? *sharedProd : computeDot(m, n);
-          CElem ed = readSharedElem(bufD, ixD[m * N + n]);
-          if (isFP && ed.anyZero)
-            ec.st.approxHit = true;
-          CElem res = prod;
-          if (ue.poison) {
-            res = {true, 0};
-          } else if (useD) {
-            if (ed.poison || prod.poison)
-              res = {true, 0};
-            else if (isFP) {
-              auto fd = toAPF(ed.bits, mdD.elemTy);
-              fd.add(toAPF(prod.bits, mdD.elemTy), llvm::APFloat::rmNearestTiesToEven);
-              res = {false, fromAPFCanon(fd)};
-            } else {
-              res = {false, maskU(ed.bits + prod.bits, dbw)};
-            }
-          }
-          outD[static_cast<size_t>(m * N + n)] = res;
+      std::vector<CElem> outD;
+      if (canUniformShortcut) {
+        CElem e0 = computeDot(0, 0, d0);
+        outD.assign(static_cast<size_t>(M * N), e0);
+      } else {
+        outD.reserve(static_cast<size_t>(M * N));
+        for (int64_t m = 0; m < M; ++m)
+          for (int64_t n = 0; n < N; ++n)
+            outD.push_back(computeDot(m, n, getInitD(m, n)));
+      }
+      if (!isAsync) {
+        ec.st.drainAllTcGen5();
+        writeMemDescElems(bufD, ixD, outD);
+      } else {
+        std::vector<CPendingMemRead> smemReads;
+        smemReads.push_back(CPendingMemRead{mdA.bufId, ixA});
+        smemReads.push_back(CPendingMemRead{mdB.bufId, ixB});
+        ec.st.enqueueTcGen5Async(mdD.bufId, ixD, std::move(outD), std::move(smemReads));
+        auto barriers = o.getBarriers();
+        auto bPreds = o.getBarrierPreds();
+        if (barriers.size() != bPreds.size()) {
+          ec.st.err = "tc_gen5_mma barriers and barrier_preds count mismatch";
+          return false;
         }
-      writeMemDescElems(bufD, ixD, outD);
+        if (!barriers.empty()) {
+          std::vector<CMemDesc> activeBars;
+          bool multiCtaBar = false;
+          for (size_t bi = 0; bi < barriers.size(); ++bi) {
+            CElem bpE = std::get<CTensor>(ec.env[bPreds[bi]]).elems[0];
+            if (bpE.poison) {
+              ec.st.setUB("tc_gen5_mma poison barrier_pred");
+              continue;
+            }
+            if ((bpE.bits & 1) == 0)
+              continue;
+            const auto &barMd = std::get<CMemDesc>(ec.env[barriers[bi]]);
+            if (numelFromShape(barMd.shape) != 1) {
+              multiCtaBar = true;
+              continue;
+            }
+            activeBars.push_back(barMd);
+          }
+          if (multiCtaBar) {
+            ec.st.approxHit = true;
+          } else if (!ec.st.ub && !activeBars.empty() &&
+                     !ec.st.commitTcGen5ToBarriers(activeBars)) {
+            return false;
+          }
+        }
+      }
     }
     if (o.getToken())
       ec.setVal(o.getToken(), CToken{});

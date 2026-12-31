@@ -42,9 +42,14 @@ bool SymbolicExecutor::execFunction(Operation *funcOp, const std::vector<SymVal>
     if (recorded)
       recorded->push_back(RecordedVal{entry.getArgument(i), argVals[i], entryTrue});
   }
-  if (!regionUsesCFG(body))
-    return execBlockOps(entry, env, entryTrue, outRets, recorded);
-  return execCFG(&entry, std::move(env), entryTrue, outRets, recorded);
+  bool ok = regionUsesCFG(body) ? execCFG(&entry, std::move(env), entryTrue, outRets, recorded)
+                                : execBlockOps(entry, env, entryTrue, outRets, recorded);
+  if (ok) {
+    Z3Expr drainUb = st_.ctx().boolVal(false);
+    st_.mem.drainAllTmaStores(st_.guardActive(entryTrue), drainUb);
+    st_.addUB(drainUb);
+  }
+  return ok;
 }
 
 bool SymbolicExecutor::execBlockOps(Block &blk, llvm::DenseMap<Value, SymVal> &env,
@@ -53,6 +58,18 @@ bool SymbolicExecutor::execBlockOps(Block &blk, llvm::DenseMap<Value, SymVal> &e
   for (Operation &op : blk) {
     if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp, scf::ConditionOp,
             triton::ReduceReturnOp, triton::ScanReturnOp>(op)) {
+      if (isa<triton::ReturnOp, func::ReturnOp>(op)) {
+        Z3Expr retLive = st_.guardActive(pathCond);
+        if (!retLive.isFalse()) {
+          for (Value v : op.getOperands()) {
+            auto it = env.find(v);
+            if (it != env.end() && std::holds_alternative<TensorVal>(it->second)) {
+              for (const auto &[wid, g] : std::get<TensorVal>(it->second).pendingWgmma)
+                st_.addUB(st_.mem.isWgmmaResultPending(wid, retLive.land(g)));
+            }
+          }
+        }
+      }
       yielded.clear();
       for (Value v : op.getOperands())
         yielded.push_back(env[v]);

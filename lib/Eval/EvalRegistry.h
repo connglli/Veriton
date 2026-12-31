@@ -61,6 +61,7 @@ void registerTritonElemShapeEvalOps(EvalOpRegistry &reg);
 void registerTritonReduceDotEvalOps(EvalOpRegistry &reg);
 void registerTritonMemDescEvalOps(EvalOpRegistry &reg);
 void registerGpuEvalOps(EvalOpRegistry &reg);
+void registerNvidiaAsyncEvalOps(EvalOpRegistry &reg);
 void registerControlFlowEvalOps(EvalOpRegistry &reg);
 
 } // namespace veriton

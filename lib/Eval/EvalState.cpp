@@ -131,6 +131,7 @@ void EvalState::setUB(const std::string &why) {
 }
 
 CElem EvalState::loadBytes(uint64_t addr, unsigned nb, Type ety) {
+  checkPendingGlobalWriteHazard(addr, nb);
   uint64_t raw = 0;
   bool anyPoison = false;
   for (unsigned k = 0; k < nb; ++k) {
@@ -148,6 +149,7 @@ CElem EvalState::loadBytes(uint64_t addr, unsigned nb, Type ety) {
 }
 
 CElem EvalState::loadVolatileBytes(uint64_t addr, unsigned nb, Type ety) {
+  checkPendingGlobalWriteHazard(addr, nb);
   for (unsigned k = 0; k < nb; ++k)
     readAddrs.insert(addr + k);
   size_t seqIdx = volEvents.size();
@@ -156,10 +158,12 @@ CElem EvalState::loadVolatileBytes(uint64_t addr, unsigned nb, Type ety) {
   return CElem{false, maskU(h, mlirScalarBitWidth(ety))};
 }
 
-void EvalState::storeBytes(uint64_t addr, const CElem &e, Type ety) {
+void EvalState::storeBytes(uint64_t addr, const CElem &e, Type ety, uint32_t skipTmaOpId) {
   if (e.anyZero)
     approxHit = true;
   unsigned nb = mlirScalarByteWidth(ety);
+  checkPendingGlobalWriteHazard(addr, nb, skipTmaOpId);
+  checkPendingGlobalReadHazard(addr, nb);
   uint64_t raw = maskU(e.bits, mlirScalarBitWidth(ety));
   for (unsigned k = 0; k < nb; ++k) {
     uint64_t a = addr + k;
@@ -168,7 +172,7 @@ void EvalState::storeBytes(uint64_t addr, const CElem &e, Type ety) {
   }
 }
 
-bool EvalState::hasPendingWrite(int bid) const {
+bool EvalState::hasPendingWrite(int bid, bool ignoreTcGen5) const {
   for (const auto &c : curAsync)
     if (c.bufId == bid)
       return true;
@@ -176,10 +180,18 @@ bool EvalState::hasPendingWrite(int bid) const {
     for (const auto &c : g)
       if (c.bufId == bid)
         return true;
+  for (const auto &bw : barrierPendingWrites)
+    if (bw.dstBufId == bid && (!ignoreTcGen5 || !bw.isTcGen5))
+      return true;
+  if (!ignoreTcGen5) {
+    for (const auto &tc : uncommittedTcGen5)
+      if (tc.dBufId == bid)
+        return true;
+  }
   return false;
 }
 
-bool EvalState::hasPendingWrite(int bid, llvm::ArrayRef<int64_t> idxs) const {
+bool EvalState::hasPendingWrite(int bid, llvm::ArrayRef<int64_t> idxs, bool ignoreTcGen5) const {
   for (const auto &c : curAsync)
     if (c.bufId == bid && sortedInt64Overlap(c.idxs, idxs))
       return true;
@@ -187,6 +199,14 @@ bool EvalState::hasPendingWrite(int bid, llvm::ArrayRef<int64_t> idxs) const {
     for (const auto &c : g)
       if (c.bufId == bid && sortedInt64Overlap(c.idxs, idxs))
         return true;
+  for (const auto &bw : barrierPendingWrites)
+    if (bw.dstBufId == bid && (!ignoreTcGen5 || !bw.isTcGen5) && sortedInt64Overlap(bw.idxs, idxs))
+      return true;
+  if (!ignoreTcGen5) {
+    for (const auto &tc : uncommittedTcGen5)
+      if (tc.dBufId == bid && sortedInt64Overlap(tc.dIdxs, idxs))
+        return true;
+  }
   return false;
 }
 
@@ -236,6 +256,7 @@ EvalOpRegistry::EvalOpRegistry() {
   registerTritonReduceDotEvalOps(*this);
   registerTritonMemDescEvalOps(*this);
   registerGpuEvalOps(*this);
+  registerNvidiaAsyncEvalOps(*this);
   registerControlFlowEvalOps(*this);
 }
 

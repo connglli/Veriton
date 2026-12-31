@@ -49,7 +49,7 @@ static bool passThroughLayoutToSMT(Operation &op, ExecContext &ec) {
   const auto &in = ec.env[op.getOperand(0)];
   if (std::holds_alternative<TensorVal>(in)) {
     const auto &a = std::get<TensorVal>(in);
-    ec.setRes(op, 0, TensorVal{getShapeVec(outTy), getElemType(outTy), a.elems});
+    ec.setRes(op, 0, TensorVal{getShapeVec(outTy), getElemType(outTy), a.elems, a.pendingWgmma});
   } else {
     ec.setRes(op, 0, in);
   }
@@ -89,7 +89,12 @@ template <> struct OpSMT<triton::gpu::LocalDeallocOp> {
 };
 
 template <> struct OpSMT<triton::gpu::BarrierOp> {
-  static bool toSMT(triton::gpu::BarrierOp, ExecContext &) { return true; }
+  static bool toSMT(triton::gpu::BarrierOp o, ExecContext &ec) {
+    if (!ec.pathCond.isFalse() &&
+        triton::gpu::bitEnumContainsAny(o.getAddrSpace(), triton::gpu::AddrSpace::Local))
+      ec.st.mem.releaseCompletedWgmmaSmemReads(ec.pathCond);
+    return true;
+  }
 };
 
 template <> struct OpSMT<triton::nvidia_gpu::TMEMWaitOp> {
@@ -220,6 +225,7 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
       return false;
     unsigned nbytes = mlirScalarByteWidth(md.elemType);
     std::vector<Elem> vals;
+    std::vector<PendingGlobalRange> globalReads;
     vals.reserve(ptrT.numel());
     for (size_t i = 0; i < ptrT.numel(); ++i) {
       const Elem &ep = ptrT.elems[i];
@@ -227,6 +233,8 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
       Z3Expr active = evalMaskedPtrLane(ec, ep, maskT, i, m);
       Elem loaded = o.getIsVolatile() ? ec.st.loadVolatileBytes(ep.val, nbytes, md.elemType, active)
                                       : ec.st.loadBytes(ep.val, nbytes, md.elemType, active);
+      if (!active.isFalse())
+        globalReads.push_back(PendingGlobalRange{ep.val, nbytes, active});
       if (maskT) {
         Elem fb = otherT ? otherT->elems[i]
                          : Elem{defaultScalarVal(ctx, md.elemType, ec.st.mem.ptrBits()),
@@ -236,7 +244,8 @@ template <> struct OpSMT<triton::gpu::AsyncCopyGlobalToLocalOp> {
         vals.push_back(loaded);
       }
     }
-    ec.st.mem.enqueueAsyncCopy(md, std::move(*idxs), std::move(vals), ec.pathCond, ec.st.ub);
+    ec.st.mem.enqueueAsyncCopy(md, std::move(*idxs), std::move(vals), std::move(globalReads),
+                               ec.pathCond, ec.st.ub);
     ec.setRes(*o, 0, AsyncTokenVal{});
     return true;
   }
@@ -301,7 +310,7 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMLoadOp> {
     auto idxs = resolveMemDesc(ec, md, ec.pathCond);
     if (!idxs)
       return false;
-    auto elems = ec.st.mem.readBuffer(md.bufId, *idxs, ec.pathCond, ec.st.ub, nullptr);
+    auto elems = ec.st.mem.readBuffer(md.bufId, *idxs, ec.pathCond, ec.st.ub, &md);
     TensorVal out{getShapeVec(o.getResult().getType()), md.elemType, std::move(elems)};
     if (o.getRed()) {
       int64_t M = out.shape[0], N = out.shape[1];
@@ -374,11 +383,11 @@ template <> struct OpSMT<triton::nvidia_gpu::TMEMStoreOp> {
     const auto &md = std::get<MemDescVal>(ec.env[o.getDst()]);
     const Elem &pe = std::get<TensorVal>(ec.env[o.getPred()]).elems[0];
     ec.st.addUB(ec.pathCond.land(pe.np.lnot()));
-    Z3Expr active = ec.pathCond.land(pe.val.eq(ctx.bvVal(1, 1)));
+    Z3Expr active = ec.pathCond.land(pe.np).land(pe.val.eq(ctx.bvVal(1, 1)));
     auto idxs = resolveMemDesc(ec, md, active);
     if (!idxs)
       return false;
-    ec.st.mem.writeBuffer(md.bufId, *idxs, valT.elems, active, ec.st.ub, nullptr);
+    ec.st.mem.writeBuffer(md.bufId, *idxs, valT.elems, active, ec.st.ub, &md);
     if (o.getToken())
       ec.setVal(o.getToken(), AsyncTokenVal{});
     return true;
@@ -394,8 +403,20 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     const Elem &predE = std::get<TensorVal>(ec.env[o.getPred()]).elems[0];
     const Elem &useDE = std::get<TensorVal>(ec.env[o.getUseD()]).elems[0];
     ec.st.addUB(ec.pathCond.land(predE.np.lnot()));
-    Z3Expr active = ec.pathCond.land(predE.val.eq(ctx.bvVal(1, 1)));
+    Z3Expr active = ec.pathCond.land(predE.np).land(predE.val.eq(ctx.bvVal(1, 1)));
+    if (active.isFalse()) {
+      if (o.getToken())
+        ec.setVal(o.getToken(), AsyncTokenVal{});
+      return true;
+    }
     Z3Expr useDBool = useDE.val.eq(ctx.bvVal(1, 1));
+
+    if (mdA.shape.size() != 2 || mdB.shape.size() != 2 || mdD.shape.size() != 2 ||
+        mdA.shape[1] != mdB.shape[0] || mdA.shape[0] != mdD.shape[0] ||
+        mdB.shape[1] != mdD.shape[1]) {
+      ec.st.errorMsg = "Invalid ttng.tc_gen5_mma dimensions";
+      return false;
+    }
 
     auto idxA = resolveMemDesc(ec, mdA, active);
     auto idxB = resolveMemDesc(ec, mdB, active);
@@ -403,18 +424,36 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
     if (!idxA || !idxB || !idxD)
       return false;
 
+    bool isAsync = o.getIsAsync() || !o.getBarriers().empty();
     if (!active.isFalse()) {
       if (o.getTwoCtas())
         ec.st.addApprox("tc_gen5_mma_two_ctas");
       if (o.getMulticast())
         ec.st.addApprox("tc_gen5_mma_multicast");
-      if (o.getIsAsync() || !o.getBarriers().empty())
-        ec.st.addApprox("tc_gen5_mma_async");
+      if (isAsync) {
+        if (auto mod = o->getParentOfType<ModuleOp>()) {
+          if (auto attr = mod->getAttrOfType<IntegerAttr>("ttg.num-ctas");
+              attr && attr.getInt() > 1) {
+            ec.st.addApprox("nvidia_async_multi_cta");
+            if (o.getToken())
+              ec.setVal(o.getToken(), AsyncTokenVal{});
+            return true;
+          }
+        }
+      }
     }
+
+    // Both sync and async tc_gen5_mma check TMEM WAR hazards and operand/accumulator aliasing,
+    // and pipeline onto prior in-flight tc_gen5_mma writes to D (sync lowers to async + wait).
+    ec.st.addUB(ec.st.mem.hasPendingReadFrom(mdD, active, &(*idxD)));
+    if (mdA.bufId == mdD.bufId)
+      ec.st.addUB(active.land(ec.st.mem.viewsMayOverlap(mdA.bufId, mdA, *idxA, mdD, &(*idxD))));
+    if (mdB.bufId == mdD.bufId)
+      ec.st.addUB(active.land(ec.st.mem.viewsMayOverlap(mdB.bufId, mdB, *idxB, mdD, &(*idxD))));
 
     auto elemsA = ec.st.mem.readBuffer(mdA.bufId, *idxA, active, ec.st.ub, &mdA);
     auto elemsB = ec.st.mem.readBuffer(mdB.bufId, *idxB, active, ec.st.ub, &mdB);
-    auto elemsD = ec.st.mem.readBuffer(mdD.bufId, *idxD, active, ec.st.ub, nullptr);
+    auto elemsD = ec.st.mem.readBufferForPipelinedTcGen5(mdD.bufId, mdD, *idxD, active, ec.st.ub);
 
     int64_t M = mdA.shape[0], K = mdA.shape[1], N = mdB.shape[1];
     Type tyA = o.getAElementType();
@@ -431,12 +470,22 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
       return false;
     }
     if (isFP) {
-      noteAnyZeroApprox(ec, elemsA);
-      noteAnyZeroApprox(ec, elemsB);
-      noteAnyZeroApprox(ec, elemsD);
+      if (!active.isFalse()) {
+        noteAnyZeroApprox(ec, elemsA);
+        noteAnyZeroApprox(ec, elemsB);
+        if (!useDBool.isFalse() && !useDE.np.isFalse())
+          noteAnyZeroApprox(ec, elemsD);
+      }
       if (!isa<FloatType>(tyA) || !isa<FloatType>(tyB) || !mlirScalarToZ3Sort(ctx, tyA) ||
           !mlirScalarToZ3Sort(ctx, tyB)) {
         ec.st.errorMsg = "Unsupported tc_gen5_mma FP operand element type";
+        return false;
+      }
+    } else {
+      if (!isa<IntegerType>(tyA) || !isa<IntegerType>(tyB) || !isa<IntegerType>(mdD.elemType) ||
+          mlirScalarBitWidth(tyA) > mlirScalarBitWidth(mdD.elemType) ||
+          mlirScalarBitWidth(tyB) > mlirScalarBitWidth(mdD.elemType)) {
+        ec.st.errorMsg = "Unsupported tc_gen5_mma integer operand element type";
         return false;
       }
     }
@@ -458,8 +507,16 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
           bUniformCols = false;
           break;
         }
+    bool dUniform = true;
+    for (size_t i = 1; i < elemsD.size(); ++i)
+      if (!sameElem(elemsD[i], elemsD[0])) {
+        dUniform = false;
+        break;
+      }
+    bool canUniformShortcut =
+        aUniformRows && bUniformCols && (useDBool.isFalse() || useDE.np.isFalse() || dUniform);
 
-    if (!(aUniformRows && bUniformCols) && M * N * K > 2048) {
+    if (!canUniformShortcut && M * N * K > 2048) {
       if (!active.isFalse())
         ec.st.addApprox("tc_gen5_mma_large");
       if (o.getToken())
@@ -467,7 +524,8 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
       return true;
     }
 
-    auto computeDot = [&](int64_t m, int64_t n) -> Elem {
+    // Apply useD at k == 0 so tc_gen5_mma matches tt.dot and warp_group_dot IEEE-754 order.
+    auto computeDot = [&](int64_t m, int64_t n, const Elem &initD) -> Elem {
       if (isFP) {
         Z3Sort s = elemsD[0].val.sort();
         Elem acc{ctx.fpZero(s, false), ctx.boolVal(true)};
@@ -477,11 +535,20 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
           Z3Expr va = castFPToSort(ctx, ea, tyA, s);
           Z3Expr vb = castFPToSort(ctx, eb, tyB, s);
           Z3Expr prod = ctx.fpMul(ctx.rne(), va, vb);
-          acc = (k == 0)
-                    ? Elem{prod, ea.np.land(eb.np)}
-                    : Elem{ctx.fpAdd(ctx.rne(), acc.val, prod), acc.np.land(ea.np).land(eb.np)};
+          Z3Expr prodNp = ea.np.land(eb.np);
+          if (k == 0) {
+            Elem prodE{prod, prodNp};
+            if (useDBool.isFalse()) {
+              acc = prodE;
+            } else {
+              Elem withD{ctx.fpAdd(ctx.rne(), initD.val, prod), initD.np.land(prodNp)};
+              acc = useDBool.isTrue() ? withD : iteElem(ctx, useDBool, withD, prodE);
+            }
+          } else {
+            acc = Elem{ctx.fpAdd(ctx.rne(), acc.val, prod), acc.np.land(prodNp)};
+          }
         }
-        return acc;
+        return Elem{acc.val, acc.np.land(useDE.np)};
       }
       unsigned bw = elemsD[0].val.bvSize();
       Elem acc{ctx.bvVal(0, bw), ctx.boolVal(true)};
@@ -490,29 +557,73 @@ template <> struct OpSMT<triton::nvidia_gpu::TCGen5MMAOp> {
         const Elem &eb = elemsB[static_cast<size_t>(k * N + n)];
         Z3Expr va = widenIntBV(ea.val, bw, isUnsigned);
         Z3Expr vb = widenIntBV(eb.val, bw, isUnsigned);
-        acc = Elem{acc.val.bvadd(va.bvmul(vb)), acc.np.land(ea.np).land(eb.np)};
+        Z3Expr prod = va.bvmul(vb);
+        Z3Expr prodNp = ea.np.land(eb.np);
+        if (k == 0) {
+          Elem prodE{prod, prodNp};
+          if (useDBool.isFalse()) {
+            acc = prodE;
+          } else {
+            Elem withD{initD.val.bvadd(prod), initD.np.land(prodNp)};
+            acc = useDBool.isTrue() ? withD : iteElem(ctx, useDBool, withD, prodE);
+          }
+        } else {
+          acc = Elem{acc.val.bvadd(prod), acc.np.land(prodNp)};
+        }
       }
-      return acc;
+      return Elem{acc.val, acc.np.land(useDE.np)};
     };
 
-    std::optional<Elem> sharedProd;
-    if (aUniformRows && bUniformCols)
-      sharedProd = computeDot(0, 0);
-
     std::vector<Elem> newElems;
-    newElems.reserve(static_cast<size_t>(M * N));
-    for (int64_t m = 0; m < M; ++m) {
-      for (int64_t n = 0; n < N; ++n) {
-        size_t flat = static_cast<size_t>(m * N + n);
-        Elem prod = sharedProd ? *sharedProd : computeDot(m, n);
-        const Elem &ed = elemsD[flat];
-        Elem withD = isFP ? Elem{ctx.fpAdd(ctx.rne(), ed.val, prod.val), ed.np.land(prod.np)}
-                          : Elem{ed.val.bvadd(prod.val), ed.np.land(prod.np)};
-        Elem chosen = iteElem(ctx, useDBool, withD, prod);
-        newElems.push_back(Elem{chosen.val, chosen.np.land(useDE.np)});
+    if (canUniformShortcut) {
+      Elem e0 = computeDot(0, 0, elemsD[0]);
+      newElems.assign(static_cast<size_t>(M * N), e0);
+    } else {
+      newElems.reserve(static_cast<size_t>(M * N));
+      for (int64_t m = 0; m < M; ++m)
+        for (int64_t n = 0; n < N; ++n)
+          newElems.push_back(computeDot(m, n, elemsD[static_cast<size_t>(m * N + n)]));
+    }
+    if (!isAsync) {
+      // Sync tc_gen5_mma lowers to async tc_gen5_mma + commit + wait, draining all prior
+      // pending tc_gen5_mma ops in FIFO order before writing its own accumulator result.
+      ec.st.mem.drainAllTcGen5(active);
+      ec.st.mem.applyBufferWrite(mdD.bufId, *idxD, newElems, active);
+    } else {
+      std::vector<PendingMemRead> smemReads;
+      smemReads.push_back(PendingMemRead{mdA.bufId, mdA, std::move(*idxA)});
+      smemReads.push_back(PendingMemRead{mdB.bufId, mdB, std::move(*idxB)});
+      ec.st.mem.enqueueTcGen5Async(mdD, std::move(*idxD), std::move(newElems), std::move(smemReads),
+                                   active);
+      auto barriers = o.getBarriers();
+      auto bPreds = o.getBarrierPreds();
+      if (barriers.size() != bPreds.size()) {
+        ec.st.errorMsg = "tc_gen5_mma barriers and barrier_preds count mismatch";
+        return false;
+      }
+      if (!barriers.empty()) {
+        std::vector<std::pair<MemDescVal, Z3Expr>> barPairs;
+        barPairs.reserve(barriers.size());
+        bool multiCtaBar = false;
+        for (size_t bi = 0; bi < barriers.size(); ++bi) {
+          const auto &barMd = std::get<MemDescVal>(ec.env[barriers[bi]]);
+          const Elem &bpE = std::get<TensorVal>(ec.env[bPreds[bi]]).elems[0];
+          ec.st.addUB(active.land(bpE.np.lnot()));
+          Z3Expr bAct = active.land(bpE.np).land(bpE.val.eq(ctx.bvVal(1, 1)));
+          if (numelFromShape(barMd.shape) != 1) {
+            if (!bAct.isFalse())
+              multiCtaBar = true;
+            continue;
+          }
+          barPairs.emplace_back(barMd, bAct);
+        }
+        if (multiCtaBar) {
+          ec.st.addApprox("mbarrier_multi_cta");
+        } else if (!ec.st.mem.commitTcGen5ToBarriers(barPairs, ec.st.ub, ec.st.errorMsg)) {
+          return false;
+        }
       }
     }
-    ec.st.mem.writeBuffer(mdD.bufId, *idxD, newElems, active, ec.st.ub, nullptr);
     if (o.getToken())
       ec.setVal(o.getToken(), AsyncTokenVal{});
     return true;

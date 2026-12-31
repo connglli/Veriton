@@ -11,6 +11,7 @@
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallPtrSet.h"
 
@@ -235,6 +236,12 @@ static void analyzeFuncOps(Operation *fn, unsigned maxUnroll, MemAnalysisState &
       st.noteMemAccess(getElemType(o.getType()), true, false, true);
     } else if (auto o = dyn_cast<triton::DescriptorScatterOp>(op)) {
       st.noteMemAccess(getElemType(o.getSrc().getType()), false, true, true);
+    } else if (auto o = dyn_cast<triton::nvidia_gpu::AsyncTMACopyGlobalToLocalOp>(op)) {
+      auto mdTy = cast<triton::gpu::MemDescType>(o.getResult().getType());
+      st.noteMemAccess(mdTy.getElementType(), true, false, true);
+    } else if (auto o = dyn_cast<triton::nvidia_gpu::AsyncTMACopyLocalToGlobalOp>(op)) {
+      auto mdTy = cast<triton::gpu::MemDescType>(o.getSrc().getType());
+      st.noteMemAccess(mdTy.getElementType(), false, true, true);
     } else if (auto o = dyn_cast<triton::amdgpu::BufferLoadOp>(op)) {
       st.noteMemAccess(getElemType(o.getType()), true, false, true);
     } else if (auto o = dyn_cast<triton::amdgpu::BufferStoreOp>(op)) {

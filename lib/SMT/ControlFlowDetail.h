@@ -16,8 +16,13 @@ inline bool sameSymVal(const SymVal &a, const SymVal &b) {
   if (std::holds_alternative<TensorVal>(a)) {
     const auto &ta = std::get<TensorVal>(a);
     const auto &tb = std::get<TensorVal>(b);
-    if (ta.numel() != tb.numel() || ta.shape != tb.shape)
+    if (ta.numel() != tb.numel() || ta.shape != tb.shape ||
+        ta.pendingWgmma.size() != tb.pendingWgmma.size())
       return false;
+    for (size_t i = 0; i < ta.pendingWgmma.size(); ++i)
+      if (ta.pendingWgmma[i].first != tb.pendingWgmma[i].first ||
+          ta.pendingWgmma[i].second.raw() != tb.pendingWgmma[i].second.raw())
+        return false;
     for (size_t i = 0; i < ta.numel(); ++i)
       if (!sameElem(ta.elems[i], tb.elems[i]))
         return false;

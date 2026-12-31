@@ -8,6 +8,7 @@
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
 using namespace mlir;
 
@@ -45,7 +46,10 @@ bool ConcreteExec::execFunc(Operation *fn, const std::vector<CVal> &args, std::v
   llvm::DenseMap<Value, CVal> env;
   for (size_t i = 0; i < entry.getNumArguments() && i < args.size(); ++i)
     bindVal(env, rec, entry.getArgument(i), args[i]);
-  return execRegion(body, std::move(env), rets, rec);
+  bool ok = execRegion(body, std::move(env), rets, rec);
+  if (ok && !st_.ub && !st_.boundHit)
+    st_.drainAllTmaStores();
+  return ok;
 }
 
 bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env, std::vector<CVal> &rets,
@@ -79,6 +83,18 @@ bool ConcreteExec::execRegion(Region &reg, llvm::DenseMap<Value, CVal> env, std:
     Block *nextBlk = nullptr;
     for (Operation &op : *cur) {
       if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp>(op)) {
+        if (isa<triton::ReturnOp, func::ReturnOp>(op)) {
+          for (Value v : op.getOperands()) {
+            auto it = env.find(v);
+            if (it != env.end() && std::holds_alternative<CTensor>(it->second)) {
+              uint32_t wid = std::get<CTensor>(it->second).pendingWgmmaId;
+              if (wid != 0 && st_.isWgmmaResultPending(wid)) {
+                st_.setUB("return of unwaited async warp_group_dot result");
+                return true;
+              }
+            }
+          }
+        }
         rets.clear();
         for (Value v : op.getOperands())
           rets.push_back(env[v]);
@@ -122,6 +138,18 @@ bool ConcreteExec::execBlock(Block &blk, llvm::DenseMap<Value, CVal> &env,
   for (Operation &op : blk) {
     if (isa<triton::ReturnOp, func::ReturnOp, scf::YieldOp, scf::ConditionOp,
             triton::ReduceReturnOp, triton::ScanReturnOp>(op)) {
+      if (isa<triton::ReturnOp, func::ReturnOp>(op)) {
+        for (Value v : op.getOperands()) {
+          auto it = env.find(v);
+          if (it != env.end() && std::holds_alternative<CTensor>(it->second)) {
+            uint32_t wid = std::get<CTensor>(it->second).pendingWgmmaId;
+            if (wid != 0 && st_.isWgmmaResultPending(wid)) {
+              st_.setUB("return of unwaited async warp_group_dot result");
+              return true;
+            }
+          }
+        }
+      }
       yielded.clear();
       for (Value v : op.getOperands())
         yielded.push_back(env[v]);
@@ -294,6 +322,34 @@ bool ConcreteExec::execOp(Operation &op, llvm::DenseMap<Value, CVal> &env,
   for (Type oty : op.getOperandTypes())
     if (!checkOpTy(oty))
       return false;
+
+  // Reading a register tensor produced by an unwaited async warp_group_dot is UB,
+  // except when passed to warp_group_dot_wait, chained as accumulator (operand C) of
+  // another warp_group_dot, no-op layout-cast/annotate, or forwarded through control flow.
+  bool isNoopLayoutCast = (isa<triton::gpu::ConvertLayoutOp>(op) ||
+                           op.getName().getStringRef() == "gluon.convert_layout") &&
+                          op.getNumOperands() == 1 && op.getNumResults() == 1 &&
+                          op.getOperand(0).getType() == op.getResult(0).getType();
+  if (!isNoopLayoutCast &&
+      !isa<triton::nvidia_gpu::WarpGroupDotWaitOp, triton::AnnotateOp, UnrealizedConversionCastOp,
+           scf::ForOp, scf::IfOp, scf::WhileOp, scf::YieldOp, scf::ConditionOp, cf::BranchOp,
+           cf::CondBranchOp>(op)) {
+    auto wgmmaOp = dyn_cast<triton::nvidia_gpu::WarpGroupDotOp>(op);
+    unsigned wgmmaCOpIdx = wgmmaOp ? wgmmaOp.getCMutable().getOperandNumber() : ~0u;
+    for (unsigned oi = 0; oi < op.getNumOperands(); ++oi) {
+      if (wgmmaOp && oi == wgmmaCOpIdx)
+        continue;
+      auto it = env.find(op.getOperand(oi));
+      if (it == env.end() || !std::holds_alternative<CTensor>(it->second))
+        continue;
+      uint32_t wid = std::get<CTensor>(it->second).pendingWgmmaId;
+      if (wid != 0 && st_.isWgmmaResultPending(wid)) {
+        st_.setUB("read of unwaited async warp_group_dot result");
+        return true;
+      }
+    }
+  }
+
   EvalContext ec{*this, st_, env, rec};
   if (auto res = EvalOpRegistry::instance().dispatch(op, ec))
     return *res;

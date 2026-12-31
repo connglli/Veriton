@@ -173,8 +173,12 @@ int MemoryState::allocBuffer(llvm::ArrayRef<int64_t> shape, Type elemTy,
 
 void MemoryState::deallocBuffer(int bufId, const Z3Expr &active, Z3Expr &ubOut,
                                 bool checkAsyncHazard) {
-  if (checkAsyncHazard)
+  if (checkAsyncHazard) {
     recordUB(ctx(), ubOut, hasPendingWriteTo(bufId, active));
+    recordUB(ctx(), ubOut, hasPendingReadFrom(bufId, active));
+    recordUB(ctx(), ubOut, hasPendingBarrierOpsForBuf(bufId, active));
+    recordUB(ctx(), ubOut, hasActiveMBarrierIn(bufId, active));
+  }
   auto &buf = smem_.at(bufId);
   recordUB(ctx(), ubOut, active.land(buf.alive.lnot()));
   buf.alive = ctx().ite(active, ctx().boolVal(false), buf.alive);
@@ -284,6 +288,7 @@ std::vector<Elem> MemoryState::readBuffer(int bufId, const std::vector<SymIdx> &
                                           const MemDescVal *asyncHazardView) const {
   if (asyncHazardView)
     recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active, &flatIdxs));
+  recordUB(ctx(), ubOut, hasActiveMBarrierIn(bufId, flatIdxs, active));
   auto &buf = smem_.at(bufId);
   recordUB(ctx(), ubOut, active.land(buf.alive.lnot()));
 
@@ -358,8 +363,11 @@ static void writeSharedBufferElems(Z3Ctx &ctx, SharedBuffer &buf,
 void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
                               const std::vector<Elem> &vals, const Z3Expr &active, Z3Expr &ubOut,
                               const MemDescVal *asyncHazardView) {
-  if (asyncHazardView)
+  if (asyncHazardView) {
     recordUB(ctx(), ubOut, hasPendingWriteTo(*asyncHazardView, active, &flatIdxs));
+    recordUB(ctx(), ubOut, hasPendingReadFrom(*asyncHazardView, active, &flatIdxs));
+  }
+  recordUB(ctx(), ubOut, hasActiveMBarrierIn(bufId, flatIdxs, active));
   auto &buf = smem_.at(bufId);
   recordUB(ctx(), ubOut, active.land(buf.alive.lnot()));
   if (active.isFalse())
@@ -367,16 +375,30 @@ void MemoryState::writeBuffer(int bufId, const std::vector<SymIdx> &flatIdxs,
   writeSharedBufferElems(ctx(), buf, flatIdxs, vals, active, env_.ptrBits, env_.trackFPRawBits);
 }
 
+void MemoryState::applyBufferWrite(int bufId, const std::vector<SymIdx> &flatIdxs,
+                                   const std::vector<Elem> &vals, const Z3Expr &active) {
+  auto it = smem_.find(bufId);
+  if (it == smem_.end() || active.isFalse())
+    return;
+  writeSharedBufferElems(ctx(), it->second, flatIdxs, vals, active, env_.ptrBits,
+                         env_.trackFPRawBits);
+}
+
 //===----------------------------------------------------------------------===//
 // Asynchronous Global-to-SMEM Copy Queue
 //===----------------------------------------------------------------------===//
 
 void MemoryState::enqueueAsyncCopy(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,
-                                   std::vector<Elem> vals, const Z3Expr &pathCond, Z3Expr &ubOut) {
+                                   std::vector<Elem> vals,
+                                   std::vector<PendingGlobalRange> globalReads,
+                                   const Z3Expr &pathCond, Z3Expr &ubOut) {
   recordUB(ctx(), ubOut, hasPendingWriteTo(dstView, pathCond, &flatIdxs));
+  recordUB(ctx(), ubOut, hasPendingReadFrom(dstView, pathCond, &flatIdxs));
+  recordUB(ctx(), ubOut, hasActiveMBarrierIn(dstView.bufId, flatIdxs, pathCond));
   recordUB(ctx(), ubOut, pathCond.land(smem_.at(dstView.bufId).alive.lnot()));
-  curAsyncGroup_.push_back(
-      PendingAsyncCopy{dstView.bufId, dstView, std::move(flatIdxs), std::move(vals), pathCond});
+  uint32_t opId = nextAsyncOpId_++;
+  curAsyncGroup_.push_back(PendingAsyncCopy{opId, dstView.bufId, dstView, std::move(flatIdxs),
+                                            std::move(vals), std::move(globalReads), pathCond});
 }
 
 void MemoryState::commitAsyncGroup() {
@@ -387,12 +409,27 @@ void MemoryState::commitAsyncGroup() {
 void MemoryState::waitAsyncGroups(int32_t keepNum) {
   if (keepNum < 0)
     keepNum = 0;
+  bool anyClearedBarrier = false;
   while (!pendingAsyncGroups_.empty() &&
          static_cast<int32_t>(pendingAsyncGroups_.size()) > keepNum) {
     auto grp = std::move(pendingAsyncGroups_.front());
     pendingAsyncGroups_.erase(pendingAsyncGroups_.begin());
-    for (const auto &copy : grp)
+    for (const auto &copy : grp) {
       applyAsyncCopy(copy);
+      if (copy.opId != 0 && !copy.pathCond.isFalse() && !barrierPendingWrites_.empty()) {
+        Z3Expr notDone = copy.pathCond.lnot();
+        for (auto &bw : barrierPendingWrites_) {
+          if (bw.opId == copy.opId) {
+            bw.pathCond = bw.pathCond.land(notDone);
+            anyClearedBarrier = true;
+          }
+        }
+      }
+    }
+  }
+  if (anyClearedBarrier) {
+    std::erase_if(barrierPendingWrites_,
+                  [](const BarrierPendingWrite &w) { return w.pathCond.isFalse(); });
   }
 }
 
@@ -691,7 +728,38 @@ static Z3Expr reshapedViewsOverlapExpr(Z3Ctx &ctx, const std::vector<SymIdx> &co
   return ctx.mkOr(hits);
 }
 
-Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
+Z3Expr MemoryState::viewsMayOverlap(int bufId, const MemDescVal &aView,
+                                    const std::vector<SymIdx> &aIdxs, const MemDescVal &bView,
+                                    const std::vector<SymIdx> *bIdxs) const {
+  if (bufId != bView.bufId)
+    return ctx().boolVal(false);
+  auto bufIt = smem_.find(bufId);
+  int64_t bufNumElems = (bufIt != smem_.end()) ? static_cast<int64_t>(bufIt->second.numElems) : 0;
+  bool bStatic = bIdxs && allStaticFlatIdxs(*bIdxs);
+  std::vector<int64_t> bInBounds;
+  if (bStatic) {
+    bInBounds = collectStaticInBounds(*bIdxs, bufNumElems);
+    if (bInBounds.empty())
+      return ctx().boolVal(false);
+  }
+  bool aStatic = allStaticFlatIdxs(aIdxs);
+  if (aStatic) {
+    auto aInBounds = collectStaticInBounds(aIdxs, bufNumElems);
+    if (aInBounds.empty())
+      return ctx().boolVal(false);
+    if (bStatic)
+      return ctx().boolVal(sortedInt64Overlap(aInBounds, bInBounds));
+  }
+  return (bIdxs && aView.baseShape != bView.baseShape)
+             ? reshapedViewsOverlapExpr(ctx(), aIdxs, aStatic, *bIdxs, bStatic, bInBounds,
+                                        bufNumElems)
+             : memDescViewsMayOverlap(ctx(), aView, bView);
+}
+
+Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond,
+                                      bool ignoreTcGen5Writes) const {
+  if (pathCond.isFalse())
+    return ctx().boolVal(false);
   std::vector<Z3Expr> conds;
   for (const auto &c : curAsyncGroup_)
     if (c.bufId == bufId)
@@ -700,48 +768,43 @@ Z3Expr MemoryState::hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const {
     for (const auto &c : g)
       if (c.bufId == bufId)
         conds.push_back(pathCond.land(c.pathCond));
+  for (const auto &bw : barrierPendingWrites_)
+    if (bw.dstBufId == bufId && (!ignoreTcGen5Writes || !bw.isTcGen5))
+      conds.push_back(pathCond.land(bw.pathCond));
+  if (!ignoreTcGen5Writes) {
+    for (const auto &tc : uncommittedTcGen5_)
+      if (tc.dBufId == bufId)
+        conds.push_back(pathCond.land(tc.pathCond));
+  }
   return ctx().mkOr(conds);
 }
 
 Z3Expr MemoryState::hasPendingWriteTo(const MemDescVal &md, const Z3Expr &pathCond,
-                                      const std::vector<SymIdx> *accessFlatIdxs) const {
-  auto bufIt = smem_.find(md.bufId);
-  int64_t bufNumElems = (bufIt != smem_.end()) ? static_cast<int64_t>(bufIt->second.numElems) : 0;
-  bool accessStatic = accessFlatIdxs && allStaticFlatIdxs(*accessFlatIdxs);
-  std::vector<int64_t> accessInBounds;
-  if (accessStatic) {
-    accessInBounds = collectStaticInBounds(*accessFlatIdxs, bufNumElems);
-    if (accessInBounds.empty())
-      return ctx().boolVal(false);
-  }
-
+                                      const std::vector<SymIdx> *accessFlatIdxs,
+                                      bool ignoreTcGen5Writes) const {
+  if (pathCond.isFalse())
+    return ctx().boolVal(false);
   std::vector<Z3Expr> conds;
-  auto checkEntry = [&](const PendingAsyncCopy &c) {
-    if (c.bufId != md.bufId)
+  auto checkWrite = [&](int wBufId, const MemDescVal &wView, const std::vector<SymIdx> &wIdxs,
+                        const Z3Expr &wCond) {
+    if (wBufId != md.bufId || wCond.isFalse())
       return;
-    bool copyStatic = allStaticFlatIdxs(c.flatIndices);
-    if (copyStatic) {
-      auto copyInBounds = collectStaticInBounds(c.flatIndices, bufNumElems);
-      if (copyInBounds.empty())
-        return;
-      if (accessStatic) {
-        if (sortedInt64Overlap(copyInBounds, accessInBounds))
-          conds.push_back(pathCond.land(c.pathCond));
-        return;
-      }
-    }
-    Z3Expr ov = (accessFlatIdxs && c.dstView.baseShape != md.baseShape)
-                    ? reshapedViewsOverlapExpr(ctx(), c.flatIndices, copyStatic, *accessFlatIdxs,
-                                               accessStatic, accessInBounds, bufNumElems)
-                    : memDescViewsMayOverlap(ctx(), c.dstView, md);
+    Z3Expr ov = viewsMayOverlap(wBufId, wView, wIdxs, md, accessFlatIdxs);
     if (!ov.isFalse())
-      conds.push_back(pathCond.land(c.pathCond).land(ov));
+      conds.push_back(pathCond.land(wCond).land(ov));
   };
   for (const auto &c : curAsyncGroup_)
-    checkEntry(c);
+    checkWrite(c.bufId, c.dstView, c.flatIndices, c.pathCond);
   for (const auto &g : pendingAsyncGroups_)
     for (const auto &c : g)
-      checkEntry(c);
+      checkWrite(c.bufId, c.dstView, c.flatIndices, c.pathCond);
+  for (const auto &bw : barrierPendingWrites_)
+    if (!ignoreTcGen5Writes || !bw.isTcGen5)
+      checkWrite(bw.dstBufId, bw.dstView, bw.flatIndices, bw.pathCond);
+  if (!ignoreTcGen5Writes) {
+    for (const auto &tc : uncommittedTcGen5_)
+      checkWrite(tc.dBufId, tc.dView, tc.dIndices, tc.pathCond);
+  }
   return ctx().mkOr(conds);
 }
 

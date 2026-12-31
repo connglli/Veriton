@@ -18,9 +18,19 @@ static bool isMemoryFreeRegion(Region &r) {
     if (isa<triton::StoreOp, triton::AtomicStoreOp, triton::AtomicRMWOp, triton::AtomicCASOp,
             triton::DescriptorStoreOp, triton::DescriptorScatterOp, triton::amdgpu::BufferStoreOp,
             triton::gpu::LocalAllocOp, triton::gpu::LocalDeallocOp, triton::gpu::LocalStoreOp,
-            triton::gpu::AsyncCopyGlobalToLocalOp, triton::gpu::AsyncCommitGroupOp,
-            triton::gpu::AsyncWaitOp, triton::nvidia_gpu::TMEMAllocOp,
-            triton::nvidia_gpu::TMEMStoreOp, triton::nvidia_gpu::TCGen5MMAOp, triton::CallOp,
+            triton::gpu::BarrierOp, triton::gpu::AsyncCopyGlobalToLocalOp,
+            triton::gpu::AsyncCommitGroupOp, triton::gpu::AsyncWaitOp,
+            triton::nvidia_gpu::TMEMAllocOp, triton::nvidia_gpu::TMEMStoreOp,
+            triton::nvidia_gpu::TCGen5MMAOp, triton::nvidia_gpu::InitBarrierOp,
+            triton::nvidia_gpu::InvalBarrierOp, triton::nvidia_gpu::BarrierExpectOp,
+            triton::nvidia_gpu::ArriveBarrierOp, triton::nvidia_gpu::WaitBarrierOp,
+            triton::nvidia_gpu::AsyncCopyMbarrierArriveOp,
+            triton::nvidia_gpu::AsyncTMACopyGlobalToLocalOp,
+            triton::nvidia_gpu::AsyncTMACopyLocalToGlobalOp, triton::nvidia_gpu::TMAStoreWaitOp,
+            triton::nvidia_gpu::FenceAsyncSharedOp,
+            triton::nvidia_gpu::FenceMBarrierInitReleaseClusterOp,
+            triton::nvidia_gpu::WarpGroupDotOp, triton::nvidia_gpu::WarpGroupDotWaitOp,
+            triton::nvidia_gpu::TCGen5CommitOp, triton::nvidia_gpu::TCGen5FenceOp, triton::CallOp,
             func::CallOp>(op))
       pure = false;
     if (auto lo = dyn_cast<triton::LoadOp>(op); lo && lo.getIsVolatile())

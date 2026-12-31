@@ -1,8 +1,11 @@
 #include "OpRegistry.h"
 
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
 #include <algorithm>
 #include <cassert>
@@ -23,6 +26,34 @@ TensorVal iteTensor(Z3Ctx &ctx, const Z3Expr &c, const TensorVal &a, const Tenso
   out.elems.reserve(a.numel());
   for (size_t i = 0; i < a.numel(); ++i)
     out.elems.push_back(iteElem(ctx, c, a.elems[i], b.elems[i]));
+  Z3Expr notC = c.lnot();
+  std::vector<bool> bUsed(b.pendingWgmma.size(), false);
+  for (const auto &[wid, ga] : a.pendingWgmma) {
+    bool matched = false;
+    for (size_t bi = 0; bi < b.pendingWgmma.size(); ++bi) {
+      if (!bUsed[bi] && b.pendingWgmma[bi].first == wid) {
+        bUsed[bi] = true;
+        const Z3Expr &gb = b.pendingWgmma[bi].second;
+        Z3Expr mg = (ga.raw() == gb.raw()) ? ga : c.land(ga).lor(notC.land(gb));
+        if (!mg.isFalse())
+          out.pendingWgmma.emplace_back(wid, mg);
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      Z3Expr mg = c.land(ga);
+      if (!mg.isFalse())
+        out.pendingWgmma.emplace_back(wid, mg);
+    }
+  }
+  for (size_t bi = 0; bi < b.pendingWgmma.size(); ++bi) {
+    if (bUsed[bi])
+      continue;
+    Z3Expr mg = notC.land(b.pendingWgmma[bi].second);
+    if (!mg.isFalse())
+      out.pendingWgmma.emplace_back(b.pendingWgmma[bi].first, mg);
+  }
   return out;
 }
 
@@ -103,6 +134,7 @@ SMTOpRegistry::SMTOpRegistry() {
   registerTritonMemSMTOps(*this);
   registerTritonDescSMTOps(*this);
   registerGpuSMTOps(*this);
+  registerNvidiaAsyncSMTOps(*this);
   registerControlFlowSMTOps(*this);
 }
 
@@ -189,6 +221,32 @@ bool SymbolicExecutor::execOp(Operation &op, llvm::DenseMap<Value, SymVal> &env,
   for (Type oty : op.getOperandTypes())
     if (!checkOpTy(oty))
       return false;
+
+  // Reading a register tensor produced by an unwaited async warp_group_dot is UB,
+  // except when passed to warp_group_dot_wait, chained as accumulator (operand C) of
+  // another warp_group_dot, no-op layout-cast/annotate, or forwarded through control flow.
+  bool isNoopLayoutCast = (isa<triton::gpu::ConvertLayoutOp>(op) ||
+                           op.getName().getStringRef() == "gluon.convert_layout") &&
+                          op.getNumOperands() == 1 && op.getNumResults() == 1 &&
+                          op.getOperand(0).getType() == op.getResult(0).getType();
+  if (!pathCond.isFalse() && !isNoopLayoutCast &&
+      !isa<triton::nvidia_gpu::WarpGroupDotWaitOp, triton::AnnotateOp, UnrealizedConversionCastOp,
+           scf::ForOp, scf::IfOp, scf::WhileOp, scf::YieldOp, scf::ConditionOp, cf::BranchOp,
+           cf::CondBranchOp>(op)) {
+    auto wgmmaOp = dyn_cast<triton::nvidia_gpu::WarpGroupDotOp>(op);
+    unsigned wgmmaCOpIdx = wgmmaOp ? wgmmaOp.getCMutable().getOperandNumber() : ~0u;
+    for (unsigned oi = 0; oi < op.getNumOperands(); ++oi) {
+      if (wgmmaOp && oi == wgmmaCOpIdx)
+        continue;
+      auto it = env.find(op.getOperand(oi));
+      if (it == env.end() || !std::holds_alternative<TensorVal>(it->second))
+        continue;
+      const auto &tv = std::get<TensorVal>(it->second);
+      for (const auto &[wid, g] : tv.pendingWgmma)
+        st_.addUB(st_.mem.isWgmmaResultPending(wid, pathCond.land(g)));
+    }
+  }
+
   ExecContext ec{*this, st_, env, pathCond, recorded};
   if (auto res = SMTOpRegistry::instance().dispatch(op, ec))
     return *res;

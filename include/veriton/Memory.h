@@ -115,12 +115,115 @@ struct SharedBuffer {
   Z3Expr alive;
 };
 
+struct PendingGlobalRange {
+  Z3Expr addr;
+  unsigned nbytes = 0;
+  Z3Expr active;
+};
+
 struct PendingAsyncCopy {
+  uint32_t opId = 0;
   int bufId = -1;
   MemDescVal dstView;
   std::vector<SymIdx> flatIndices;
   std::vector<Elem> values;
+  std::vector<PendingGlobalRange> globalReads;
   Z3Expr pathCond;
+};
+
+struct MBarrierKey {
+  int bufId = -1;
+  int64_t slot = 0;
+  auto operator<=>(const MBarrierKey &) const = default;
+};
+
+struct MBarrierState {
+  Z3Expr valid;           // Bool: true after init_barrier, false after inval_barrier
+  Z3Expr initCount;       // BV32: expected arrival count per phase
+  Z3Expr arriveCount;     // BV32: remaining arrivals in current phase
+  Z3Expr expectedTx;      // BV32: expected transaction bytes in current phase
+  Z3Expr issuedTx;        // BV32: completed/issued transaction bytes in current phase
+  Z3Expr phase;           // BV32: current phase parity (0 or 1)
+  Z3Expr completedPhases; // BV32: monotonic count of completed phases
+};
+
+struct PendingMemRead {
+  int bufId = -1;
+  MemDescVal view;
+  std::vector<SymIdx> flatIndices;
+};
+
+struct BarrierPendingWrite {
+  uint32_t opId = 0;
+  MBarrierKey bar;
+  Z3Expr issuePhase; // BV32: barrier.completedPhases at issue time
+  int dstBufId = -1;
+  MemDescVal dstView;
+  std::vector<SymIdx> flatIndices;
+  std::vector<Elem> values;
+  std::vector<PendingGlobalRange> globalReads;
+  Z3Expr pathCond;
+  bool isTcGen5 = false;
+};
+
+struct BarrierPendingRead {
+  uint32_t opId = 0;
+  MBarrierKey bar;
+  Z3Expr issuePhase; // BV32: barrier.completedPhases at issue time
+  int srcBufId = -1;
+  MemDescVal srcView;
+  std::vector<SymIdx> flatIndices;
+  Z3Expr pathCond;
+};
+
+struct TcGen5CommitRecord {
+  MBarrierKey bar;
+  Z3Expr issuePhase; // BV32: barrier.completedPhases at commit time
+  uint32_t cutoffOpId = 0;
+  uint32_t commitSeq = 0;
+  Z3Expr pathCond;
+};
+
+struct CpAsyncBarrierArriveRecord {
+  MBarrierKey bar;
+  Z3Expr issuePhase; // BV32: barrier.completedPhases at arrive issue time
+  Z3Expr pathCond;
+};
+
+struct PendingTcGen5Op {
+  uint32_t opId = 0;
+  int dBufId = -1;
+  MemDescVal dView;
+  std::vector<SymIdx> dIndices;
+  std::vector<Elem> dValues;
+  std::vector<PendingMemRead> smemReads;
+  Z3Expr pathCond;
+};
+
+struct PendingGlobalWrite {
+  Z3Expr addr;
+  Elem val;
+  mlir::Type elemType;
+  Z3Expr active;
+};
+
+struct PendingTmaStore {
+  uint32_t opId = 0;
+  int srcBufId = -1;
+  MemDescVal srcView;
+  std::vector<SymIdx> srcIndices;
+  std::vector<PendingGlobalWrite> globalWrites;
+  Z3Expr pathCond;
+  Z3Expr readPending;  // Bool: SMEM read still in flight (cleared by wait/read_only wait)
+  Z3Expr writePending; // Bool: global write still in flight (cleared by full wait or exit)
+};
+
+struct PendingWgmmaOp {
+  uint32_t wgmmaId = 0;
+  std::vector<PendingMemRead> smemReads;
+  Z3Expr pathCond;
+  Z3Expr smemReadPending; // Bool: SMEM reads still in flight
+  Z3Expr resultPending;   // Bool: register result still in flight
 };
 
 struct WrittenRange {
@@ -186,6 +289,14 @@ struct MemorySnapshot {
   std::map<int, SharedBuffer> smem;
   std::vector<PendingAsyncCopy> curAsyncGroup;
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups;
+  std::map<MBarrierKey, MBarrierState> mbarriers;
+  std::vector<BarrierPendingWrite> barrierPendingWrites;
+  std::vector<BarrierPendingRead> barrierPendingReads;
+  std::vector<PendingTcGen5Op> uncommittedTcGen5;
+  std::vector<TcGen5CommitRecord> tcGen5Commits;
+  std::vector<CpAsyncBarrierArriveRecord> cpAsyncArrives;
+  std::vector<std::vector<PendingTmaStore>> pendingTmaStoreGroups;
+  std::vector<std::vector<PendingWgmmaOp>> pendingWgmmaGroups;
   std::vector<SlotStoreEntry> recentStores;
   bool memHistoryComplete = true;
 };
@@ -216,7 +327,7 @@ public:
   Elem loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, mlir::Type elemTy,
                          const Z3Expr &active, Z3Expr &ubOut);
   void storeBytes(const Z3Expr &addr, const Elem &e, mlir::Type elemTy, const Z3Expr &active,
-                  Z3Expr &ubOut);
+                  Z3Expr &ubOut, uint32_t skipTmaOpId = 0);
 
   bool identicalGlobalTo(const MemoryState &other) const {
     return mem_.raw() == other.mem_.raw() && memNpAllTrue_ == other.memNpAllTrue_ &&
@@ -239,12 +350,66 @@ public:
 
   // ---- Asynchronous global-to-SMEM copy queue ----
   void enqueueAsyncCopy(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,
-                        std::vector<Elem> vals, const Z3Expr &pathCond, Z3Expr &ubOut);
+                        std::vector<Elem> vals, std::vector<PendingGlobalRange> globalReads,
+                        const Z3Expr &pathCond, Z3Expr &ubOut);
   void commitAsyncGroup();
   void waitAsyncGroups(int32_t keepNum);
-  Z3Expr hasPendingWriteTo(int bufId, const Z3Expr &pathCond) const;
+  Z3Expr hasPendingWriteTo(int bufId, const Z3Expr &pathCond,
+                           bool ignoreTcGen5Writes = false) const;
   Z3Expr hasPendingWriteTo(const MemDescVal &md, const Z3Expr &pathCond,
-                           const std::vector<SymIdx> *accessFlatIdxs = nullptr) const;
+                           const std::vector<SymIdx> *accessFlatIdxs = nullptr,
+                           bool ignoreTcGen5Writes = false) const;
+  Z3Expr hasPendingReadFrom(int bufId, const Z3Expr &pathCond) const;
+  Z3Expr hasPendingReadFrom(const MemDescVal &md, const Z3Expr &pathCond,
+                            const std::vector<SymIdx> *accessFlatIdxs = nullptr) const;
+  Z3Expr hasPendingBarrierOpsForBuf(int bufId, const Z3Expr &pathCond) const;
+  Z3Expr hasActiveMBarrierIn(int bufId, const Z3Expr &pathCond) const;
+  Z3Expr hasActiveMBarrierIn(int bufId, const std::vector<SymIdx> &flatIdxs,
+                             const Z3Expr &pathCond) const;
+  Z3Expr viewsMayOverlap(int bufId, const MemDescVal &aView, const std::vector<SymIdx> &aIdxs,
+                         const MemDescVal &bView, const std::vector<SymIdx> *bIdxs) const;
+
+  // ---- Hopper / Blackwell MBarrier, TMA, WGMMA, and Async TCGen5 ----
+  bool resolveBarrierTargets(const MemDescVal &barMd, const Z3Expr &active, Z3Expr &ubOut,
+                             std::vector<std::pair<MBarrierKey, Z3Expr>> &targetsOut,
+                             std::string &errOut) const;
+  bool initBarrier(const MemDescVal &barMd, uint32_t count, const Z3Expr &active, Z3Expr &ubOut,
+                   std::string &errOut);
+  bool invalBarrier(const MemDescVal &barMd, const Z3Expr &active, Z3Expr &ubOut,
+                    std::string &errOut);
+  bool barrierExpect(const MemDescVal &barMd, uint32_t txBytes, uint32_t arriveDec,
+                     const Z3Expr &active, Z3Expr &ubOut, std::string &errOut);
+  bool arriveBarrier(const MemDescVal &barMd, uint32_t count, const Z3Expr &active, Z3Expr &ubOut,
+                     std::string &errOut);
+  bool waitBarrier(const MemDescVal &barMd, const Z3Expr &reqPhase, const Z3Expr &active,
+                   Z3Expr &ubOut, std::string &errOut);
+  bool asyncCopyMbarrierArrive(const MemDescVal &barMd, uint32_t arriveDec, uint32_t peakInc,
+                               const Z3Expr &active, Z3Expr &ubOut, std::string &errOut);
+  bool enqueueTmaLoad(const MemDescVal &dstView, std::vector<SymIdx> flatIdxs,
+                      std::vector<Elem> vals, std::vector<PendingGlobalRange> globalReads,
+                      uint32_t txBytes, const MemDescVal &barMd, const Z3Expr &active,
+                      Z3Expr &ubOut, std::string &errOut);
+  void enqueueTmaStore(const MemDescVal &srcView, std::vector<SymIdx> srcIdxs,
+                       std::vector<PendingGlobalWrite> globalWrites, const Z3Expr &active,
+                       Z3Expr &ubOut);
+  void waitTmaStores(int32_t keepNum, bool readOnly, const Z3Expr &active, Z3Expr &ubOut);
+  void drainAllTmaStores(const Z3Expr &active, Z3Expr &ubOut);
+  uint32_t enqueueWgmma(std::vector<PendingMemRead> smemReads, const Z3Expr &active);
+  void waitWgmma(int32_t keepNum, bool releaseSmemReads, const Z3Expr &active);
+  void releaseCompletedWgmmaSmemReads(const Z3Expr &active);
+  bool hasPendingWgmma() const { return !pendingWgmmaGroups_.empty(); }
+  Z3Expr isWgmmaResultPending(uint32_t wgmmaId, const Z3Expr &active) const;
+  std::vector<Elem> readBufferForPipelinedTcGen5(int bufId, const MemDescVal &md,
+                                                 const std::vector<SymIdx> &flatIdxs,
+                                                 const Z3Expr &active, Z3Expr &ubOut) const;
+  uint32_t enqueueTcGen5Async(const MemDescVal &dView, std::vector<SymIdx> dIdxs,
+                              std::vector<Elem> dVals, std::vector<PendingMemRead> smemReads,
+                              const Z3Expr &active);
+  bool commitTcGen5ToBarriers(llvm::ArrayRef<std::pair<MemDescVal, Z3Expr>> bars, Z3Expr &ubOut,
+                              std::string &errOut);
+  void drainAllTcGen5(const Z3Expr &active);
+  void applyBufferWrite(int bufId, const std::vector<SymIdx> &flatIdxs,
+                        const std::vector<Elem> &vals, const Z3Expr &active);
 
   // ---- Control-flow snapshot / restore / conditional merge ----
   MemorySnapshot snapshot() const;
@@ -254,6 +419,14 @@ public:
 private:
   static void recordUB(Z3Ctx &c, Z3Expr &ubOut, const Z3Expr &cond);
   void applyAsyncCopy(const PendingAsyncCopy &copy);
+  void checkPendingGlobalWriteHazard(const Z3Expr &addr, unsigned nbytes, const Z3Expr &active,
+                                     Z3Expr &ubOut, uint32_t skipTmaOpId = 0) const;
+  void checkPendingGlobalReadHazard(const Z3Expr &addr, unsigned nbytes, const Z3Expr &active,
+                                    Z3Expr &ubOut) const;
+  void commitPendingTmaStore(PendingTmaStore &ps, const Z3Expr &cond, Z3Expr &ubOut);
+  void maybeCompleteBarrierPhase(MBarrierState &bs, const Z3Expr &hit, Z3Expr &ubOut);
+  void mergeAsyncStateFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
+                             const MemorySnapshot &fSnap);
   SharedBuffer mergeSharedBuffer(const Z3Expr &cond, const SharedBuffer &tb,
                                  const SharedBuffer &fb) const;
 
@@ -265,6 +438,17 @@ private:
   int nextBufId_ = 0;
   std::vector<PendingAsyncCopy> curAsyncGroup_;
   std::vector<std::vector<PendingAsyncCopy>> pendingAsyncGroups_;
+  std::map<MBarrierKey, MBarrierState> mbarriers_;
+  std::vector<BarrierPendingWrite> barrierPendingWrites_;
+  std::vector<BarrierPendingRead> barrierPendingReads_;
+  std::vector<PendingTcGen5Op> uncommittedTcGen5_;
+  std::vector<TcGen5CommitRecord> tcGen5Commits_;
+  std::vector<CpAsyncBarrierArriveRecord> cpAsyncArrives_;
+  std::vector<std::vector<PendingTmaStore>> pendingTmaStoreGroups_;
+  std::vector<std::vector<PendingWgmmaOp>> pendingWgmmaGroups_;
+  uint32_t nextAsyncOpId_ = 1;
+  uint32_t nextTcGen5CommitSeq_ = 1;
+  uint32_t nextWgmmaId_ = 1;
   std::vector<WrittenRange> writtenAddrs_;
   std::vector<VolatileEvent> volatileEvents_;
   Z3Expr activeVolCount_;

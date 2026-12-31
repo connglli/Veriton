@@ -220,12 +220,38 @@ static Z3Expr slotsPermitted(Z3Ctx &ctx, const Z3Expr &permArr, const Z3Expr &ba
   return ctx.mkAnd(valids);
 }
 
-static void appendGuardedCopies(std::vector<PendingAsyncCopy> &dst,
-                                const std::vector<PendingAsyncCopy> &src, const Z3Expr &guard) {
-  for (auto c : src) {
-    c.pathCond = guard.land(c.pathCond);
-    if (!c.pathCond.isFalse())
-      dst.push_back(std::move(c));
+static void mergeGuardedCopies(std::vector<PendingAsyncCopy> &dst,
+                               const std::vector<PendingAsyncCopy> &tSrc,
+                               const std::vector<PendingAsyncCopy> &fSrc, const Z3Expr &cond,
+                               const Z3Expr &notCond) {
+  std::vector<bool> fUsed(fSrc.size(), false);
+  for (auto tc : tSrc) {
+    bool matched = false;
+    for (size_t fi = 0; fi < fSrc.size(); ++fi) {
+      if (!fUsed[fi] && fSrc[fi].opId != 0 && fSrc[fi].opId == tc.opId) {
+        fUsed[fi] = true;
+        tc.pathCond = (tc.pathCond.raw() == fSrc[fi].pathCond.raw())
+                          ? tc.pathCond
+                          : cond.land(tc.pathCond).lor(notCond.land(fSrc[fi].pathCond));
+        if (!tc.pathCond.isFalse())
+          dst.push_back(std::move(tc));
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      tc.pathCond = cond.land(tc.pathCond);
+      if (!tc.pathCond.isFalse())
+        dst.push_back(std::move(tc));
+    }
+  }
+  for (size_t fi = 0; fi < fSrc.size(); ++fi) {
+    if (fUsed[fi])
+      continue;
+    auto fc = fSrc[fi];
+    fc.pathCond = notCond.land(fc.pathCond);
+    if (!fc.pathCond.isFalse())
+      dst.push_back(std::move(fc));
   }
 }
 
@@ -240,6 +266,7 @@ Elem MemoryState::loadBytes(const Z3Expr &addr, unsigned nbytes, Type elemTy, co
   assert(nbytes % G == 0 && "load byte width must be a multiple of memory granularity");
   unsigned nSlots = nbytes / G;
   Z3Expr baseSlot = (s == 0) ? addr : addr.extract(pbw - 1, s);
+  checkPendingGlobalWriteHazard(addr, nbytes, active, ubOut);
 
   std::vector<Z3Expr> valids;
   std::vector<Z3Expr> chunks;
@@ -328,6 +355,7 @@ Elem MemoryState::loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, Type el
   assert(nbytes % G == 0 && "volatile load byte width must be a multiple of memory granularity");
   unsigned nSlots = nbytes / G;
   Z3Expr baseSlot = (s == 0) ? addr : addr.extract(pbw - 1, s);
+  checkPendingGlobalWriteHazard(addr, nbytes, active, ubOut);
   recordUB(ctx(), ubOut,
            active.land(slotsPermitted(ctx(), env_.validRead, baseSlot, nSlots, slotBits).lnot()));
   Z3Expr curIdx = allPriorVolTrue_ ? ctx().bvVal(static_cast<uint64_t>(volatileEvents_.size()), 32)
@@ -351,7 +379,7 @@ Elem MemoryState::loadVolatileBytes(const Z3Expr &addr, unsigned nbytes, Type el
 }
 
 void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy, const Z3Expr &active,
-                             Z3Expr &ubOut) {
+                             Z3Expr &ubOut, uint32_t skipTmaOpId) {
   if (active.isFalse())
     return;
   unsigned nbytes = mlirScalarByteWidth(elemTy);
@@ -362,6 +390,8 @@ void MemoryState::storeBytes(const Z3Expr &addr, const Elem &e, Type elemTy, con
   assert(nbytes % G == 0 && "store byte width must be a multiple of memory granularity");
   unsigned nSlots = nbytes / G;
   Z3Expr baseSlot = (s == 0) ? addr : addr.extract(pbw - 1, s);
+  checkPendingGlobalWriteHazard(addr, nbytes, active, ubOut, skipTmaOpId);
+  checkPendingGlobalReadHazard(addr, nbytes, active, ubOut);
   recordUB(ctx(), ubOut,
            active.land(slotsPermitted(ctx(), env_.validWrite, baseSlot, nSlots, slotBits).lnot()));
   bool dupRange = false;
@@ -540,10 +570,22 @@ Z3Expr MemoryState::buildVolatileMismatch(const MemoryState &tgt) const {
 // (SMEM/TMEM buffer and async copy methods live in SharedMemory.cpp.)
 
 MemorySnapshot MemoryState::snapshot() const {
-  return MemorySnapshot{mem_,           memNp_,
-                        memNpAllTrue_,  smem_,
-                        curAsyncGroup_, pendingAsyncGroups_,
-                        recentStores_,  memHistoryComplete_};
+  return MemorySnapshot{mem_,
+                        memNp_,
+                        memNpAllTrue_,
+                        smem_,
+                        curAsyncGroup_,
+                        pendingAsyncGroups_,
+                        mbarriers_,
+                        barrierPendingWrites_,
+                        barrierPendingReads_,
+                        uncommittedTcGen5_,
+                        tcGen5Commits_,
+                        cpAsyncArrives_,
+                        pendingTmaStoreGroups_,
+                        pendingWgmmaGroups_,
+                        recentStores_,
+                        memHistoryComplete_};
 }
 
 void MemoryState::restore(const MemorySnapshot &s) {
@@ -553,6 +595,14 @@ void MemoryState::restore(const MemorySnapshot &s) {
   smem_ = s.smem;
   curAsyncGroup_ = s.curAsyncGroup;
   pendingAsyncGroups_ = s.pendingAsyncGroups;
+  mbarriers_ = s.mbarriers;
+  barrierPendingWrites_ = s.barrierPendingWrites;
+  barrierPendingReads_ = s.barrierPendingReads;
+  uncommittedTcGen5_ = s.uncommittedTcGen5;
+  tcGen5Commits_ = s.tcGen5Commits;
+  cpAsyncArrives_ = s.cpAsyncArrives;
+  pendingTmaStoreGroups_ = s.pendingTmaStoreGroups;
+  pendingWgmmaGroups_ = s.pendingWgmmaGroups;
   recentStores_ = s.recentStores;
   memHistoryComplete_ = s.memHistoryComplete;
 }
@@ -597,8 +647,7 @@ void MemoryState::mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
 
   Z3Expr notCond = cond.lnot();
   curAsyncGroup_.clear();
-  appendGuardedCopies(curAsyncGroup_, tSnap.curAsyncGroup, cond);
-  appendGuardedCopies(curAsyncGroup_, fSnap.curAsyncGroup, notCond);
+  mergeGuardedCopies(curAsyncGroup_, tSnap.curAsyncGroup, fSnap.curAsyncGroup, cond, notCond);
   // Align pending async groups from the back because async_wait(num) retains
   // the newest `num` committed groups and drains older groups from the front.
   size_t tSz = tSnap.pendingAsyncGroups.size();
@@ -606,11 +655,13 @@ void MemoryState::mergeFromIf(const Z3Expr &cond, const MemorySnapshot &tSnap,
   size_t mSz = std::max(tSz, fSz);
   pendingAsyncGroups_.clear();
   pendingAsyncGroups_.resize(mSz);
-  for (size_t gi = 0; gi < tSz; ++gi)
-    appendGuardedCopies(pendingAsyncGroups_[(mSz - tSz) + gi], tSnap.pendingAsyncGroups[gi], cond);
-  for (size_t gi = 0; gi < fSz; ++gi)
-    appendGuardedCopies(pendingAsyncGroups_[(mSz - fSz) + gi], fSnap.pendingAsyncGroups[gi],
-                        notCond);
+  const std::vector<PendingAsyncCopy> emptyGrp;
+  for (size_t gi = 0; gi < mSz; ++gi) {
+    const auto &tg = (gi >= mSz - tSz) ? tSnap.pendingAsyncGroups[gi - (mSz - tSz)] : emptyGrp;
+    const auto &fg = (gi >= mSz - fSz) ? fSnap.pendingAsyncGroups[gi - (mSz - fSz)] : emptyGrp;
+    mergeGuardedCopies(pendingAsyncGroups_[gi], tg, fg, cond, notCond);
+  }
+  mergeAsyncStateFromIf(cond, tSnap, fSnap);
 }
 
 } // namespace veriton

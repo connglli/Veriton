@@ -22,6 +22,8 @@ struct TensorVal {
   llvm::SmallVector<int64_t, 4> shape;
   mlir::Type elemType;
   std::vector<Elem> elems;
+  std::vector<std::pair<uint32_t, Z3Expr>>
+      pendingWgmma; // (wgmmaId, guard) if produced by async WGMMA
 
   size_t numel() const { return elems.size(); }
 };

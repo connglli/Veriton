@@ -14,6 +14,7 @@ set(VERITON_SMT_SOURCES
   "${VERITON_SOURCES_ROOT}/lib/SMT/MemoryAnalysis.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/Memory.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/SharedMemory.cpp"
+  "${VERITON_SOURCES_ROOT}/lib/SMT/NvidiaAsyncMemory.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/ControlFlow.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/CFGExecutor.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/Semantics.cpp"
@@ -27,6 +28,7 @@ set(VERITON_SMT_SOURCES
   "${VERITON_SOURCES_ROOT}/lib/SMT/Ops/TritonMemOps.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/Ops/TritonDescOps.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/Ops/GpuOps.cpp"
+  "${VERITON_SOURCES_ROOT}/lib/SMT/Ops/NvidiaAsyncOps.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/Verifier.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/AxisInfoVerifier.cpp"
   "${VERITON_SOURCES_ROOT}/lib/SMT/SingleExec.cpp"
@@ -34,6 +36,7 @@ set(VERITON_SMT_SOURCES
 
 set(VERITON_EVAL_SOURCES
   "${VERITON_SOURCES_ROOT}/lib/Eval/EvalState.cpp"
+  "${VERITON_SOURCES_ROOT}/lib/Eval/NvidiaAsyncState.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/EvalControlFlow.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/EvalCompare.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/Ops/ArithIntOps.cpp"
@@ -43,5 +46,6 @@ set(VERITON_EVAL_SOURCES
   "${VERITON_SOURCES_ROOT}/lib/Eval/Ops/TritonReduceDotOps.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/Ops/TritonMemDescOps.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/Ops/GpuOps.cpp"
+  "${VERITON_SOURCES_ROOT}/lib/Eval/Ops/NvidiaAsyncOps.cpp"
   "${VERITON_SOURCES_ROOT}/lib/Eval/ConcretePrecheck.cpp"
 )
